@@ -293,6 +293,15 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
     public Task<LinkRowsReply> QualityRunAsync(CancellationToken ct = default)
         => VerbAsync(new LinkVerbRequest(LinkVerb.QualityRun), ct);
 
+    /// <summary>
+    /// First party only: tell the service the person has just passed the device lock in a
+    /// foreground screen, so the brain's answers may leave the phone again this session.
+    /// An ok reply with no rows; an older service answers "unknown verb" and the caller
+    /// carries on (it ungated itself).
+    /// </summary>
+    public Task<LinkRowsReply> UnlockAsync(CancellationToken ct = default)
+        => VerbAsync(new LinkVerbRequest(LinkVerb.Unlock), ct);
+
     /// <summary>Stop the setup run; downloaded bytes are kept.</summary>
     public Task<LinkRowsReply> SetupCancelAsync(CancellationToken ct = default)
         => VerbAsync(new LinkVerbRequest(LinkVerb.SetupCancel), ct);

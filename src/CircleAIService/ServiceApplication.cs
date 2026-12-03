@@ -857,6 +857,20 @@ public sealed partial class ServiceApplication : Application
         CircleNeuronLinkService.Memory = new MemoryService(
             System.IO.Path.Combine(FilesDir!.AbsolutePath, "CircleAI", "memory"));
 
+        // THE PERSON-AT-THE-DEVICE-LOCK GATE. The brain's answers do not leave the phone
+        // until the person has proved it is them at the lock — and not at all on a phone
+        // with no lock. KeyguardManager.isDeviceSecure is read live, so taking the lock
+        // off closes the gate again rather than leaving a stale "yes". A background
+        // service cannot raise the sheet: the app head (or an app-link approval) raises it
+        // and sends LinkVerb.Unlock. Setup, the index build and every status poll are not
+        // egress and run regardless — the engine keeps improving itself on the charger
+        // with nobody there to authenticate.
+        var keyguard = GetSystemService(KeyguardService) as global::Android.App.KeyguardManager;
+        CircleNeuronLinkService.Gate = new CircleAI.Linking.PersonGate(() => keyguard?.IsDeviceSecure == true);
+        global::Android.Util.Log.Info("CircleAI.Setup", keyguard is null
+            ? "lock gate: no KeyguardManager on this device; the brain is left ungated"
+            : "lock gate: the brain's answers wait for the person at the device lock");
+
         // THE PHONEMISER, OR THIS PROCESS CAN HEAR AND THINK BUT NEVER SPEAK. Every
         // voice trained on espeak IPA needs it - which is every language here except
         // Japanese - and without this call CircleAISpeaker.MobilePhonemizerFactory

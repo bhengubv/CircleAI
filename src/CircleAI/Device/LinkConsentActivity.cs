@@ -97,6 +97,11 @@ public sealed class LinkConsentActivity : Activity
                     : $"consent: not granted - {why ?? "the person declined"}");
             SetResult(grant is not null ? Result.Ok : Result.Canceled);
 
+            // ONE GATE, EITHER DOOR. The person just passed the device lock to approve
+            // this app, so that same proof re-opens the egress gate for the session — they
+            // are not asked a second time to see an answer they just unlocked an app for.
+            if (grant is not null) CircleNeuronLinkService.Gate?.MarkUnlocked();
+
             // AND THE MICROPHONE, WHILE THIS SCREEN IS IN FRONT ANYWAY.
             //
             // CircleAI declares RECORD_AUDIO and had never been granted it: a runtime

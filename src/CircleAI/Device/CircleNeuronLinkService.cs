@@ -55,6 +55,15 @@ public sealed class CircleNeuronLinkService : Service
     public static TimeSpan GrantLifetime { get; set; } = TimeSpan.Zero;
 
     /// <summary>
+    /// The person-at-the-device-lock gate. The host wires it to the phone's own
+    /// KeyguardManager; the egress serve paths hold an answer back until the person
+    /// has proved it is them at the lock (the <see cref="LinkVerb.Unlock"/> verb, or an
+    /// app-link approval). Null leaves the brain ungated — a host with no lock screen,
+    /// such as the Windows service, serves exactly as before.
+    /// </summary>
+    public static CircleAI.Linking.PersonGate? Gate { get; set; }
+
+    /// <summary>
     /// The person's long-term memory, for the recall / remember verbs. The host wires
     /// this to the SAME store the app itself uses, so a linked app recalls and writes
     /// the person's real memory — not a second copy. Null means the memory verbs
@@ -529,6 +538,10 @@ public sealed class CircleNeuronLinkService : Service
         var denied = await AuthorizeAsync(uid, LinkScope.Chat).ConfigureAwait(false);
         if (denied is not null) { Log.Info(Tag, "serve: denied - " + denied); return LinkTurnReply.Failure(denied); }
 
+        // AND THE PERSON MUST BE PRESENT. An answer is egress; a locked or unsecured
+        // phone gets the sentence that says what to do, not a reply.
+        if (Gate?.RefuseEgress() is { } locked) { Log.Info(Tag, "serve: held - the person has not passed the device lock"); return LinkTurnReply.Failure(locked); }
+
         // AN OLDER APP'S BLOCKING ASK IS STILL A RECORD. It is submitted like every
         // other question - saved, queued, answered by the same worker - and this
         // thread waits for it, as that app expects. If the wait runs out, the ask is
@@ -691,6 +704,12 @@ public sealed class CircleNeuronLinkService : Service
 
         if (LinkVerbs.FirstPartyOnly(req.Verb) && !IsFirstParty(uid))
             return LinkRowsReply.Failure("only Circle AI's own apps may do that");
+
+        // THE EGRESS VERBS WAIT FOR THE PERSON. Reading a question's answer or the
+        // person's memory is data leaving the phone; setup, status and listening control
+        // are not, and run with nobody there (LinkVerbs.IsEgress).
+        if (LinkVerbs.IsEgress(req.Verb) && Gate?.RefuseEgress() is { } locked)
+            return LinkRowsReply.Failure(locked);
 
         switch (req.Verb)
         {
@@ -1141,6 +1160,17 @@ public sealed class CircleNeuronLinkService : Service
                 return LinkRowsReply.Success(new[] { LinkTranslateRows.Row(result.TranslatedText, from, to!) });
             }
 
+            case LinkVerb.Unlock:
+            {
+                // THE PERSON JUST PASSED THE DEVICE LOCK IN A FOREGROUND SCREEN — the app
+                // head, or an app-link approval. First party only (checked above), because
+                // a third-party app cannot vouch that the person is present. Re-open the
+                // egress gate for this session; it carries and answers nothing.
+                Gate?.MarkUnlocked();
+                Log.Info(Tag, "unlock: the person passed the device lock; egress open for this session");
+                return LinkRowsReply.Success(Array.Empty<IReadOnlyList<string>>());
+            }
+
             default:
                 return LinkRowsReply.Failure("unknown verb");
         }
@@ -1281,6 +1311,9 @@ public sealed class CircleNeuronLinkService : Service
     {
         var denied = await AuthorizeAsync(uid, LinkScope.Chat).ConfigureAwait(false);
         if (denied is not null) return LinkRowsReply.Failure(denied);
+
+        // A PICTURE'S ANSWER IS EGRESS. Held until the person has passed the device lock.
+        if (Gate?.RefuseEgress() is { } locked) return LinkRowsReply.Failure(locked);
 
         var images = Images;
         var asks = CircleNeuronService.Asks;
@@ -1698,6 +1731,10 @@ public sealed class CircleNeuronLinkService : Service
     {
         var denied = await AuthorizeAsync(uid, LinkScope.Voice).ConfigureAwait(false);
         if (denied is not null) return LinkAudioReply.Failure(denied);
+
+        // VOICE IS EGRESS TOO: a transcript is what the microphone heard, and a spoken
+        // answer is an answer. Held until the person has passed the device lock.
+        if (Gate?.RefuseEgress() is { } locked) return LinkAudioReply.Failure(locked);
 
         var speech = Speech;
         if (speech is null)

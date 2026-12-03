@@ -87,6 +87,79 @@ public class MainActivity : MauiAppCompatActivity
     {
         base.OnResume();
         CircleAI.Assistant.AppLifecycle.RaiseResumed();
+        EnsureUnlocked();
+    }
+
+    // ── THE PERSON-AT-THE-DEVICE-LOCK GATE, THE APP HEAD'S SIDE ────────────────
+    //
+    // The service holds the brain's ANSWERS back until the person has proved it is
+    // them at the phone's own lock (PersonGate). A background service cannot raise
+    // that sheet, so the proving happens HERE, in a foreground Activity, and the
+    // success is sent to the service (LinkVerb.Unlock). Once per process: a fresh
+    // launch re-asks, a rotation or a return from the background does not.
+    //
+    // FIRST PARTY HAS NO CONSENT SCREEN, WHICH IS THE HOLE THIS CLOSES. Our own app is
+    // approved by signing key with no sheet (LinkConsentActivity is for third parties),
+    // so until now the person was never asked at all. An unsecured phone is left to the
+    // service's own "set a screen lock" answer — there is nothing to prompt for, and
+    // setup, the index build and every status poll are not egress and never wait on it.
+    private static int _unlocked;     // 1 once the person has passed the lock this process
+    private volatile bool _asking;    // a sheet is up on this Activity right now
+
+    private void EnsureUnlocked()
+    {
+        if (System.Threading.Volatile.Read(ref _unlocked) == 1 || _asking) return;
+
+        var keyguard = GetSystemService(KeyguardService) as Android.App.KeyguardManager;
+        if (keyguard?.IsDeviceSecure != true) return;                        // no lock: the service says what to do
+        if (!CircleAI.Client.CircleAiLinkClient.IsInstalled(this)) return;   // nothing to unlock yet
+
+        _asking = true;
+        _ = UnlockAsync();
+    }
+
+    private async System.Threading.Tasks.Task UnlockAsync()
+    {
+        try
+        {
+            using var client = await CircleAI.Client.CircleAiLinkClient.ConnectAsync(this).ConfigureAwait(false);
+            if (client is null) return;
+
+            // THE SHEET IS RAISED ON THE MAIN THREAD, as LinkConsentActivity raises it.
+            var outcome = await Microsoft.Maui.ApplicationModel.MainThread.InvokeOnMainThreadAsync(() =>
+                new CircleAI.Device.AndroidAuthChallenge(() => this).ChallengeAsync(
+                    CircleAI.Aether.AuthChallengeReason.OsLevelToggle,
+                    CircleAI.Aether.AuthMethod.BiometricAndDeviceAdmin,
+                    "Unlock Circle AI",
+                    System.Threading.CancellationToken.None)).ConfigureAwait(false);
+
+            if (!outcome.Succeeded)
+            {
+                Android.Util.Log.Info("CircleAI.Lock",
+                    "device-lock challenge not passed: " + (outcome.FailureReason ?? "declined"));
+                return;
+            }
+
+            var reply = await client.UnlockAsync().ConfigureAwait(false);
+            if (reply.Ok)
+            {
+                System.Threading.Volatile.Write(ref _unlocked, 1);
+                Android.Util.Log.Info("CircleAI.Lock",
+                    "the person passed the device lock; the brain's answers are open this session");
+            }
+            else
+            {
+                Android.Util.Log.Warn("CircleAI.Lock", "unlock not accepted by the service: " + (reply.Error ?? "unknown"));
+            }
+        }
+        catch (System.Exception ex)
+        {
+            Android.Util.Log.Warn("CircleAI.Lock", "device-lock challenge failed: " + ex.GetType().Name);
+        }
+        finally
+        {
+            _asking = false;
+        }
     }
 
     /// <summary>

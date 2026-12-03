@@ -276,6 +276,21 @@ public enum LinkVerb
     /// a summary row with an empty title whose detail is the sentence to say.
     /// </summary>
     CanDoNow,
+
+    /// <summary>
+    /// First party only: the person has just passed the device lock in a foreground
+    /// screen, so the brain's answers may leave the phone again this session. Carries
+    /// nothing and reads nothing; it flips the <see cref="PersonGate"/> the egress verbs
+    /// are held behind.
+    /// </summary>
+    /// <remarks>
+    /// THE SERVICE CANNOT RAISE THE LOCK SCREEN ITSELF — a biometric sheet needs a
+    /// foreground Activity — so the app head (or an app-link approval) does the proving
+    /// and sends this. Appended, so an older service answers "unknown verb" and a newer
+    /// client learns it is an older one; first party only, because a third-party app
+    /// cannot vouch that the person is present.
+    /// </remarks>
+    Unlock,
 }
 
 /// <summary>One structured call across the link. Flat and string-shaped for the Bundle hop.</summary>
@@ -408,6 +423,11 @@ public static class LinkVerbs
         LinkVerb.AbilitySet     => LinkScope.Settings,
         LinkVerb.CanDoNow       => LinkScope.Settings,
 
+        // THE PROOF THAT THE PERSON IS PRESENT, not a reach for their data. First party
+        // only (FirstPartyOnly), otherwise the chat floor: it carries nothing and reads
+        // nothing; it only re-opens the egress gate for this session.
+        LinkVerb.Unlock         => LinkScope.Chat,
+
         _                       => null,
     };
 
@@ -419,7 +439,21 @@ public static class LinkVerbs
     /// a test instrument, not a feature, and a third party has no business occupying
     /// the brain with it.
     /// </remarks>
-    public static bool FirstPartyOnly(LinkVerb verb) => verb is LinkVerb.QualityRun or LinkVerb.HealingSet;
+    public static bool FirstPartyOnly(LinkVerb verb) => verb is LinkVerb.QualityRun or LinkVerb.HealingSet or LinkVerb.Unlock;
+
+    /// <summary>
+    /// Whether a verb produces an ANSWER or reads the person's own data — the output the
+    /// <see cref="PersonGate"/> holds back until the person has passed the device lock.
+    /// Setup, status, listening control, translating or embedding the caller's own text,
+    /// and the honest manifest are NOT egress: the engine's upkeep must run with nobody
+    /// there to authenticate.
+    /// </summary>
+    public static bool IsEgress(LinkVerb verb) => verb switch
+    {
+        LinkVerb.AskSubmit or LinkVerb.AskStatus or LinkVerb.AskList or LinkVerb.AskCancel => true,
+        LinkVerb.Recall => true,
+        _ => false,
+    };
 }
 
 /// <summary>The translate verb's arguments and its one row: <c>[translation, from, to]</c>.</summary>
