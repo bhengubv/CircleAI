@@ -30,6 +30,19 @@
 	-->
 	<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 	<!--
+	    USE_BIOMETRIC, because the device-lock gate raises the system prompt HERE now.
+	    The brain's answers do not leave the phone until the person has proved it is
+	    them at the device lock (PersonGate), and a biometric sheet can only be shown
+	    from a foreground Activity - this one. MainActivity.EnsureUnlocked raises it
+	    through AndroidAuthChallenge (the platform BiometricPrompt, biometric or device
+	    PIN/pattern/password). The service head has carried this permission for
+	    LinkConsentActivity's own prompt; a biometric call is new to THIS head, and a
+	    permission that stayed behind in a split app is silent - until a secured phone
+	    sits with chat refused because the challenge could never be shown.
+	    Caught on the P30 on 2026-12-04: "Must have USE_BIOMETRIC permission".
+	-->
+	<uses-permission android:name="android.permission.USE_BIOMETRIC" />
+	<!--
 	    SEVEN PERMISSIONS LEFT WITH THE RESIDENT LISTENER AND THE DECLARATIONS DID NOT.
 
 	    This head used to run the foreground service, hold the wake lock, post the
