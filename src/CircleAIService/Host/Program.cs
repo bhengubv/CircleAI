@@ -495,6 +495,12 @@ public static class Program
                         : "housekeeping: no abandoned downloads to sweep");
                     var emptied = CatalogueHousekeeping.SweepEmptyFolders(store, TimeSpan.FromHours(1));
                     if (emptied > 0) Say($"housekeeping: removed {emptied} empty model folder(s) a stopped download left");
+
+                    // AND A FOLDER WITH SOME FILES BUT NO COMPLETE MODEL THAT NOTHING IS RESUMING (OPEN-GAPS F4):
+                    // ModelPresent is the one reader the plan, census and readiness share; an unknown name is left alone.
+                    var orphaned = CatalogueHousekeeping.SweepIncompleteOrphans(store, TimeSpan.FromHours(1),
+                        keepModel: name => registry.GetLatestModel(name) is null || loader.ModelPresent(name));
+                    if (orphaned > 0) Say($"housekeeping: swept {orphaned} bytes of an incomplete model folder nothing was finishing");
                 }
                 catch (OperationCanceledException) { /* asked to stop */ }
                 catch (Exception ex) { Say("setup failed: " + ex.Message); }

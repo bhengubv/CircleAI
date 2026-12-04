@@ -412,6 +412,90 @@ public static class CatalogueHousekeeping
     }
 
     /// <summary>
+    /// Remove a model folder under <paramref name="modelsDirectory"/> that holds files but no
+    /// complete model and no download in flight — an orphan nothing will ever finish or load —
+    /// and report the bytes freed.
+    /// </summary>
+    /// <param name="modelsDirectory">The model store.</param>
+    /// <param name="idleFor">How long the folder must have gone untouched before it counts as an orphan.</param>
+    /// <param name="keepModel">
+    /// Returns true to keep a folder's model whatever its contents — a complete model, or one this
+    /// store should not judge. The one owner of "is it here" answers it (BundleModelLoader.ModelPresent),
+    /// so this sweep can never disagree with the plan, the census or readiness; the caller also keeps a
+    /// name the registry does not know, because a folder nothing catalogues is not this rule's to delete.
+    /// </param>
+    /// <remarks>
+    /// THE GAP BETWEEN THE OTHER TWO SWEEPS (OPEN-GAPS F4). SweepEmptyFolders removes the folder a
+    /// download left before its first byte; SweepAbandoned removes the .tmp a cancelled download left.
+    /// Neither touches a folder that holds a FEW finished files and then stopped — renamed into place,
+    /// so no .tmp, yet not the whole model, and nothing resuming it. On the P30 a Ternary-Bonsai-2-2B
+    /// folder sat exactly there: the engine check looked there first and the worker answered
+    /// NotInstalled, while every ModelPresent-based reader saw the complete brain elsewhere and the
+    /// setup line said "nothing to fetch". One folder, two answers.
+    /// <para>
+    /// THREE GUARDS, EACH A SWEEP THAT WENT WRONG ONCE. Not a model worth keeping
+    /// (<paramref name="keepModel"/>); not a download in flight or resumable — no .tmp and no sidecar
+    /// beneath it, the 8.6 GB lesson SweepAbandoned paid; and idle for <paramref name="idleFor"/>,
+    /// because an install renames its parts into place one at a time and a folder written to this
+    /// minute is not an orphan. An EMPTY folder is SweepEmptyFolders' job; this is about the bytes a
+    /// folder DOES hold.
+    /// </para>
+    /// </remarks>
+    public static long SweepIncompleteOrphans(
+        string modelsDirectory, TimeSpan idleFor, Func<string, bool> keepModel)
+    {
+        ArgumentNullException.ThrowIfNull(keepModel);
+        if (string.IsNullOrWhiteSpace(modelsDirectory) || !Directory.Exists(modelsDirectory))
+            return 0;
+
+        var cutoff = DateTime.UtcNow - idleFor;
+        long freed = 0;
+        try
+        {
+            foreach (var folder in Directory.EnumerateDirectories(modelsDirectory))
+            {
+                try
+                {
+                    // A COMPLETE MODEL, OR ONE THIS STORE SHOULD NOT JUDGE, IS LEFT ALONE. Asked of the
+                    // one predicate every reader uses, so this can never disagree with the plan, the
+                    // census or readiness about whether a model is here.
+                    if (keepModel(Path.GetFileName(folder))) continue;
+
+                    var files = Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).ToList();
+
+                    // EMPTY IS SweepEmptyFolders' JOB. Nothing to reclaim here.
+                    if (files.Count == 0) continue;
+
+                    // RESUMABLE OR IN FLIGHT IS OFF LIMITS — the 8.6 GB lesson. A .tmp is a live or
+                    // resumable download; a sidecar is its progress even while the .tmp is mid-rename.
+                    // Either means somebody's bytes, not an orphan's.
+                    if (files.Any(f => f.EndsWith(DownloadSidecar.TempSuffix, StringComparison.OrdinalIgnoreCase)
+                                    || f.EndsWith(DownloadSidecar.Suffix, StringComparison.OrdinalIgnoreCase)))
+                        continue;
+
+                    // IDLE, as the other sweeps are: a folder — or any file in it — touched inside the
+                    // window may be an install renaming its parts into place.
+                    if (Directory.GetLastWriteTimeUtc(folder) > cutoff) continue;
+                    if (files.Any(f => File.GetLastWriteTimeUtc(f) > cutoff)) continue;
+
+                    long size = 0;
+                    foreach (var f in files)
+                    {
+                        try { size += new FileInfo(f).Length; } catch { /* vanished: do not count it */ }
+                    }
+
+                    Directory.Delete(folder, recursive: true);
+                    freed += size;
+                }
+                catch { /* gained a file, in use or vanished: leave it */ }
+            }
+        }
+        catch { /* the walk failing is not fatal */ }
+
+        return freed;
+    }
+
+    /// <summary>
     /// Reclaim the superseded models under <paramref name="modelsDirectory"/>: delete
     /// each planned model's folder (only when its <c>installed.json</c> marks it a
     /// COMPLETE download — a partial download is left for the downloader to resume)

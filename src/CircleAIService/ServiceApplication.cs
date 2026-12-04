@@ -1504,6 +1504,22 @@ public sealed partial class ServiceApplication : Application
                 var emptied = CircleAI.Inference.CatalogueHousekeeping.SweepEmptyFolders(ModelStore.Path, TimeSpan.FromHours(1));
                 if (emptied > 0)
                     global::Android.Util.Log.Info("CircleAI.Housekeeping", $"removed {emptied} empty model folder(s) a stopped download left");
+
+                // AND A FOLDER THAT HOLDS SOME FILES BUT NO COMPLETE MODEL, THAT NOTHING IS RESUMING
+                // (OPEN-GAPS F4): the engine looked there first and answered NotInstalled while every
+                // ModelPresent reader saw the real brain elsewhere. ModelPresent is that one reader, so
+                // the sweep agrees with the plan, the census and readiness; a name the registry does not
+                // know is left alone.
+                using (var registry = new CircleAI.Core.Models.ModelRegistryService())
+                using (var loader = new CircleAI.Inference.BundleModelLoader(ModelStore.Path, registry))
+                {
+                    var orphaned = CircleAI.Inference.CatalogueHousekeeping.SweepIncompleteOrphans(
+                        ModelStore.Path, TimeSpan.FromHours(1),
+                        keepModel: name => registry.GetLatestModel(name) is null || loader.ModelPresent(name));
+                    if (orphaned > 0)
+                        global::Android.Util.Log.Info("CircleAI.Housekeeping",
+                            $"swept {CircleAI.Assistant.MemoryBudget.Human(orphaned)} of an incomplete model folder nothing was finishing");
+                }
             }
             catch (Exception ex)
             {

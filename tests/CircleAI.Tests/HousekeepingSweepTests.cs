@@ -43,6 +43,20 @@ public class HousekeepingSweepTests : IDisposable
         return path;
     }
 
+    private string Orphan(string folder, TimeSpan age, params (string Name, long Bytes)[] files)
+    {
+        var dir = Path.Combine(_dir, folder);
+        Directory.CreateDirectory(dir);
+        foreach (var (name, bytes) in files)
+        {
+            var path = Path.Combine(dir, name);
+            File.WriteAllBytes(path, new byte[bytes]);
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow - age);
+        }
+        Directory.SetLastWriteTimeUtc(dir, DateTime.UtcNow - age);
+        return dir;
+    }
+
     [Fact]
     public void An_abandoned_download_is_swept()
     {
@@ -174,5 +188,96 @@ public class HousekeepingSweepTests : IDisposable
 
         Assert.False(File.Exists(orphan), "left a resume marker for bytes that are gone");
         Assert.True(freed > 0);
+    }
+
+    [Fact]
+    public void An_incomplete_orphan_folder_nothing_is_finishing_is_swept()
+    {
+        // OPEN-GAPS F4: a few finished files, no .tmp, not the whole model, nothing resuming it.
+        // The engine looked there first and answered NotInstalled while the real brain sat elsewhere.
+        var orphan = Orphan("Ternary-Bonsai-2-2B", TimeSpan.FromHours(6),
+            ("tokenizer.json", 512), ("config.json", 256));
+
+        var freed = CatalogueHousekeeping.SweepIncompleteOrphans(
+            _dir, TimeSpan.FromHours(1), keepModel: _ => false);
+
+        Assert.Equal(768, freed);
+        Assert.False(Directory.Exists(orphan));
+    }
+
+    [Fact]
+    public void A_complete_model_is_never_swept_as_an_orphan()
+    {
+        // keepModel is the one owner of "is it here" (ModelPresent). It says keep; the bytes stay.
+        var model = Orphan("Qwen3.5-0.8B-MNN", TimeSpan.FromDays(30),
+            ("llm.mnn.weight", 4096), ("config.json", 256));
+
+        var freed = CatalogueHousekeeping.SweepIncompleteOrphans(
+            _dir, TimeSpan.FromHours(1), keepModel: name => name == "Qwen3.5-0.8B-MNN");
+
+        Assert.Equal(0, freed);
+        Assert.True(Directory.Exists(model));
+    }
+
+    [Fact]
+    public void An_incomplete_folder_with_a_resumable_partial_is_left_alone()
+    {
+        // THE 8.6 GB LESSON, AGAIN. A paused multi-file download: a finished file beside the
+        // in-progress .tmp and its sidecar, all old enough that only the guard — not the clock —
+        // saves it. Incomplete per keepModel, and still not an orphan.
+        var dir = Orphan("Ternary-Bonsai-2-4B", TimeSpan.FromDays(2), ("mmproj.gguf", 1024));
+        var tmp = Path.Combine(dir, "model.gguf.tmp");
+        File.WriteAllBytes(tmp, new byte[2048]);
+        File.SetLastWriteTimeUtc(tmp, DateTime.UtcNow - TimeSpan.FromDays(2));
+        File.WriteAllText(DownloadSidecar.For(tmp), "0,1024,2047\n");
+        File.SetLastWriteTimeUtc(DownloadSidecar.For(tmp), DateTime.UtcNow - TimeSpan.FromDays(2));
+
+        var freed = CatalogueHousekeeping.SweepIncompleteOrphans(
+            _dir, TimeSpan.FromHours(1), keepModel: _ => false);
+
+        Assert.Equal(0, freed);
+        Assert.True(Directory.Exists(dir), "deleted a download that could have been resumed");
+    }
+
+    [Fact]
+    public void A_folder_written_to_this_minute_is_left_alone()
+    {
+        // An install renaming its parts into place: incomplete right now, but not an orphan.
+        var dir = Orphan("Ternary-Bonsai-2-2B", TimeSpan.FromSeconds(5), ("config.json", 256));
+
+        var freed = CatalogueHousekeeping.SweepIncompleteOrphans(
+            _dir, TimeSpan.FromHours(1), keepModel: _ => false);
+
+        Assert.Equal(0, freed);
+        Assert.True(Directory.Exists(dir));
+    }
+
+    [Fact]
+    public void An_unknown_folder_the_store_should_not_judge_is_kept()
+    {
+        // keepModel returns true for a name the registry does not know: a folder nothing
+        // catalogues — a sideloaded model, say — is not this rule's to delete.
+        var dir = Orphan("something-sideloaded", TimeSpan.FromDays(5), ("weights.bin", 4096));
+
+        var freed = CatalogueHousekeeping.SweepIncompleteOrphans(
+            _dir, TimeSpan.FromHours(1), keepModel: name => name == "something-sideloaded");
+
+        Assert.Equal(0, freed);
+        Assert.True(Directory.Exists(dir));
+    }
+
+    [Fact]
+    public void An_empty_folder_is_left_to_the_other_sweep()
+    {
+        // Empty is SweepEmptyFolders' job; this sweep is about the bytes a folder DOES hold.
+        var empty = Path.Combine(_dir, "Ternary-Bonsai-2-2B");
+        Directory.CreateDirectory(empty);
+        Directory.SetLastWriteTimeUtc(empty, DateTime.UtcNow - TimeSpan.FromHours(6));
+
+        var freed = CatalogueHousekeeping.SweepIncompleteOrphans(
+            _dir, TimeSpan.FromHours(1), keepModel: _ => false);
+
+        Assert.Equal(0, freed);
+        Assert.True(Directory.Exists(empty));
     }
 }
