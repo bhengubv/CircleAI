@@ -39,6 +39,7 @@ public sealed class InferenceWorkerService : global::Android.App.Service
     private static InProcessBrainWorker? _brain;
     private static WorkerLoadRequest? _loaded;
     private static Job? _job;
+    private static Task? _releasing;   // the brain being let go off the binder thread (OpRelease); a load waits on it
     private static int _trim;
 
     private sealed class Job
@@ -145,9 +146,20 @@ public sealed class InferenceWorkerService : global::Android.App.Service
                 return res;
 
             case WorkerWire.OpRelease:
-                InProcessBrainWorker? rb;
-                lock (Gate) rb = _brain;
-                if (rb is not null) rb.ReleaseAsync(CancellationToken.None).GetAwaiter().GetResult();
+                // NEVER ON THE BINDER THREAD. ReleaseAsync waits on the one-answer semaphore and then frees the model
+                // natively; blocking the binder thread on that parked it under a running or wedged answer, and the
+                // service's Transact cannot be cancelled once begun. Let go on our own thread - the caller polls
+                // OpStatus until the model is no longer Ready, the same start-and-poll shape a load uses.
+                lock (Gate)
+                {
+                    var rb = _brain;
+                    if (rb is not null && (_releasing is null || _releasing.IsCompleted))
+                        _releasing = Task.Run(async () =>
+                        {
+                            try { await rb.ReleaseAsync(CancellationToken.None).ConfigureAwait(false); }
+                            catch (Exception ex) { global::Android.Util.Log.Warn(Tag, "release failed: " + ex.GetType().Name); }
+                        });
+                }
                 return res;
 
             default:
@@ -196,6 +208,12 @@ public sealed class InferenceWorkerService : global::Android.App.Service
         // NEVER ON THE BINDER THREAD. A load is 13-23 s on the P30; the caller polls.
         _ = Task.Run(async () =>
         {
+            // A BRAIN BEING LET GO FINISHES FIRST. OpRelease now frees the model on its own thread, and two brains'
+            // worth of memory does not fit this phone, so the next load waits for an outstanding release to complete.
+            Task? releasing;
+            lock (Gate) releasing = _releasing;
+            if (releasing is not null) { try { await releasing.ConfigureAwait(false); } catch { /* its own line said why */ } }
+
             if (previous is not null)
             {
                 await previous.DisposeAsync().ConfigureAwait(false);

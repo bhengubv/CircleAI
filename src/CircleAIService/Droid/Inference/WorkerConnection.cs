@@ -20,6 +20,7 @@ public sealed class WorkerConnection : IAsyncDisposable
 {
     private const string Tag = "CircleAI.Supervisor";
     private static readonly TimeSpan ConnectWait = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan ReleaseWait = TimeSpan.FromSeconds(20);
 
     private readonly Context _context;
     private readonly Action<string> _log;
@@ -226,11 +227,30 @@ public sealed class WorkerConnection : IAsyncDisposable
         }
     }
 
-    /// <summary>Let the model go.</summary>
+    /// <summary>Let the model go. Returns once the worker has freed it, or the wait runs out.</summary>
     public async Task ReleaseAsync(CancellationToken ct)
     {
         if (!IsConnected) return;
         await CallAsync(new() { [WorkerWire.Op] = WorkerWire.OpRelease }, WorkPhase.Idle, ct).ConfigureAwait(false);
+
+        // THE WORKER LETS GO ON ITS OWN THREAD (InferenceWorkerService OpRelease), not the binder thread it was asked
+        // on. Poll until the model is no longer resident, so this keeps its old meaning - returning once the brain is
+        // released - with no binder thread parked on the native teardown. Bounded: a teardown that outruns the wait
+        // finishes on its own, and a wedged answer is the supervisor's process to end.
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(ReleaseWait);
+        try
+        {
+            while (true)
+            {
+                var status = WorkerWire.GetStatus(
+                    await CallAsync(new() { [WorkerWire.Op] = WorkerWire.OpStatus }, WorkPhase.Idle, budget.Token).ConfigureAwait(false),
+                    DateTimeOffset.UtcNow);
+                if (status.Phase != BrainPhase.Ready) break;
+                await Task.Delay(100, budget.Token).ConfigureAwait(false);
+            }
+        }
+        catch (System.OperationCanceledException) when (!ct.IsCancellationRequested) { /* teardown outran the wait */ }
         lock (_gate) _model = null;
     }
 
