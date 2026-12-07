@@ -54,12 +54,105 @@ public sealed class LinkedResidentAssistant(LinkedBrain brain, Func<Android.App.
 
     private volatile bool _listening;
 
+    /// <summary>How often the wake poll asks the service whether its name has been heard.</summary>
+    /// <remarks>
+    /// A SECOND IS WHAT A WAKE FEELS LIKE — the cadence <see cref="LinkedWakeWord"/>
+    /// follows, for the same reason: slower and the turn starts noticeably after the
+    /// person has stopped speaking.
+    /// </remarks>
+    private static readonly TimeSpan WakePollCadence = TimeSpan.FromSeconds(1);
+
+    private readonly object _wokeGate = new();
+    private EventHandler<string>? _woke;
+    private CancellationTokenSource? _pollCts;
+
     /// <inheritdoc />
     /// <remarks>
-    /// Declared to satisfy the interface, never raised: the wake word fires in the
-    /// service's process and there is no verb that pushes an event back.
+    /// IT USED TO BE A DEAD STUB — <c>{ add { } remove { } }</c>, "declared to satisfy
+    /// the interface, never raised". So the one subscriber, <c>MainLayout</c>, waited on
+    /// a wake that could never arrive: saying the phone's name was detected on the wake
+    /// screen and started no spoken turn. The hand-off was reachable only where the
+    /// resident runs in THIS process (<c>DeviceWakeWord</c>), never across the link.
+    /// <para>
+    /// A BINDER CANNOT PUSH, so this follows the wake the only way a client can — by
+    /// watching the service's monotonic wake COUNT, the same reading
+    /// <see cref="LinkedWakeWord"/> makes (the <c>Heard</c> field the status reply
+    /// carries). The poll runs ONLY while something is subscribed: it starts on the
+    /// first handler and stops on the last, so a layout that is torn down leaves no loop
+    /// behind.
+    /// </para>
+    /// <para>
+    /// Raised OFF the UI thread, as the contract asks — the poll is a background task.
+    /// The payload is empty: the service's <c>OnWoke</c> increments the count and drops
+    /// the phrase, so the words do not cross the link, and the subscriber starts a turn
+    /// without reading them.
+    /// </para>
     /// </remarks>
-    public event EventHandler<string>? Woke { add { } remove { } }
+    public event EventHandler<string>? Woke
+    {
+        add
+        {
+            lock (_wokeGate)
+            {
+                _woke += value;
+                if (_pollCts is null && _woke is not null)
+                {
+                    _pollCts = new CancellationTokenSource();
+                    _ = PollForWakesAsync(_pollCts.Token);
+                }
+            }
+        }
+        remove
+        {
+            lock (_wokeGate)
+            {
+                _woke -= value;
+                if (_woke is null)
+                {
+                    _pollCts?.Cancel();
+                    _pollCts?.Dispose();
+                    _pollCts = null;
+                }
+            }
+        }
+    }
+
+    /// <summary>Watch the service's wake count and raise <see cref="Woke"/> each time it climbs.</summary>
+    /// <remarks>
+    /// The first pass only establishes where the counter already stood — a service that
+    /// has been listening all day must not fire a turn the instant a screen subscribes.
+    /// A dropped poll is retried on the next tick; nothing here is worth taking the app
+    /// down for.
+    /// </remarks>
+    private async Task PollForWakesAsync(CancellationToken ct)
+    {
+        var seen = -1;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    if (brain.ServiceInstalled
+                        && await brain.LinkAsync(ct).ConfigureAwait(false) is { } client)
+                    {
+                        var reply = await client.ResidentStatusAsync(ct).ConfigureAwait(false);
+                        if (reply.Ok && reply.Rows.Count > 0)
+                        {
+                            var heard = (int)LinkSetupRows.Number(reply.Rows[0], 3);
+                            if (seen >= 0 && heard > seen) _woke?.Invoke(this, string.Empty);
+                            seen = heard;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { /* a dropped poll is retried on the next tick */ }
+
+                await Task.Delay(WakePollCadence, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) { /* the last subscriber left */ }
+    }
 
     /// <inheritdoc />
     /// <remarks>

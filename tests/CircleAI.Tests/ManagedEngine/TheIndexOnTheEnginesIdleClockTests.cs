@@ -802,8 +802,14 @@ public sealed class TheIndexOnTheEnginesIdleClockTests : IDisposable
         Assert.True(ready.Waiting is null && ready.Said is null);
         Assert.Empty(Housekeeping());   // it has not answered here yet, so the 2B stays
 
-        // It has answered here: it has taken over, the climb has passed its step, and the 2B is the old LLM.
+        // It has answered, but at under a token a second: a word every ~2.5 s is not taking over, so the climb's step is
+        // not passed and the 2B the phone answers on stays (CapabilityLadder's serve floor, >= 1 tok/s).
         answeredAt = 0.4;
+        Assert.Equal(StepState.Underway, BrainInWaiting.StepOf(best, phone, present: true, proven: true, Index(best), measuredSpeed: answeredAt));
+        Assert.Empty(Housekeeping());
+
+        // It has answered here at a usable rate: it has taken over, the climb has passed its step, and the 2B is the old LLM.
+        answeredAt = 1.5;
         Assert.Equal(StepState.Passed, BrainInWaiting.StepOf(best, phone, present: true, proven: true, Index(best), measuredSpeed: answeredAt));
         var gone = Assert.Single(Housekeeping());
         Assert.Equal(small.Name, gone.Id);
@@ -904,8 +910,12 @@ public sealed class TheIndexOnTheEnginesIdleClockTests : IDisposable
         Assert.True(ready.Waiting is null && ready.Said is null);
         Assert.Empty(Housekeeping());
 
-        // It has answered here: it has taken over, and the 2B is the old LLM.
+        // It has answered, but at under a token a second: that is not taking over, so the 2B the phone answers on stays.
         answeredAt = 0.4;
+        Assert.Empty(Housekeeping());
+
+        // It has answered here at a usable rate: it has taken over, and the 2B is the old LLM.
+        answeredAt = 1.5;
         var gone = Assert.Single(Housekeeping());
         Assert.Equal(small.Name, gone.Id);
         Assert.Contains(best.Name, gone.Reason, StringComparison.Ordinal);

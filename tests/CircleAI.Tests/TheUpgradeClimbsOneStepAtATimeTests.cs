@@ -442,7 +442,8 @@ public sealed class TheUpgradeClimbsOneStepAtATimeTests : IDisposable
         Assert.Equal(StepState.Underway, Of(present: true, new IndexingStatus(27, 71)));
         Assert.Equal(StepState.Underway, Of(present: true, new IndexingStatus(71, 71)));            // its check is still to run
         Assert.Equal(StepState.Underway, Of(present: true, new IndexingStatus(71, 71, 950)));       // passed, and has answered nobody yet
-        Assert.Equal(StepState.Passed, Of(present: true, new IndexingStatus(71, 71, 950), speed: 0.4));
+        Assert.Equal(StepState.Underway, Of(present: true, new IndexingStatus(71, 71, 950), speed: 0.4)); // answered, but a word every ~2.5 s is not taking over
+        Assert.Equal(StepState.Passed, Of(present: true, new IndexingStatus(71, 71, 950), speed: 2.0));   // answered at a usable rate: passed
 
         // "NO MODELS SHOULD BE BLOCKED - IF IT FAILS THEN CHECK WHY IT FAILED. CLEAN UP AND TRY AGAIN" (the owner,
         // 2026-11-15). That P30's 25.0%, at fifteen in a hundred of its neurons, is a reason with a remedy: the next index

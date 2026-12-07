@@ -22,11 +22,19 @@
 {
     <section class="optimising" aria-labelledby="optimising-title">
         <div class="optimising-title" id="optimising-title">Optimising the brain</div>
-        <div class="optimising-bar"><span style="width:@($"{Math.Clamp(ix.Percent, 0, 100)}%")"></span></div>
-        <div class="optimising-line">@ix.Line</div>
-        @if (ix.OnHold && ix.HoldReason is { Length: > 0 })
+        @if (ix.Failed)
         {
-            <div class="optimising-hold">@ix.HoldReason</div>
+            @* The optimise finished but did not pass its check: no bar, just the honest line. *@
+            <div class="optimising-line optimising-failed">@ix.Line</div>
+        }
+        else
+        {
+            <div class="optimising-bar"><span style="width:@($"{Math.Clamp(ix.Percent, 0, 100)}%")"></span></div>
+            <div class="optimising-line">@ix.Line</div>
+            @if (ix.OnHold && ix.HoldReason is { Length: > 0 })
+            {
+                <div class="optimising-hold">@ix.HoldReason</div>
+            }
         }
     </section>
 }

@@ -123,10 +123,12 @@ public sealed class TheServiceAndTheBrainInWaitingTests : IDisposable
         Assert.Equal(TwentySevenB, passed.Answers.Name);
         Assert.True(passed.Waiting is null && passed.WaitingFile is null && passed.Said is null);
 
-        // "a mini cooper must do the best it can do with what it has": nothing else here, so it answers as well as it can.
+        // NOTHING ELSE HERE TO STAND IN: it cannot serve usefully (CannotServe), so the answer path fails soft - but its
+        // index is STILL scheduled to build while the phone is idle (Waiting), so it can take over once that is done.
         var alone = PlanWith(null);
         Assert.Equal(TwentySevenB, alone.Answers.Name);
-        Assert.True(alone.Waiting is null && alone.Said is null);
+        Assert.Equal(TwentySevenB, alone.Waiting?.Name);
+        Assert.True(alone.CannotServe, "with nothing to stand in, the chosen brain cannot serve usefully and the answer path fails soft");
 
         // And a brain the phone keeps in RAM never waits.
         var kept = BrainInWaiting.Plan(Small, [Big], P30(), _ => null);
@@ -210,6 +212,49 @@ public sealed class TheServiceAndTheBrainInWaitingTests : IDisposable
 
         Assert.Equal(SittingMove.LetGoFailed, Move(sitting, failed: true));
         Assert.Equal(SittingMove.LetGoFailed, Move(sitting with { PhoneIdle = false }, failed: true));
+    }
+
+    // THE DEEP SLOT (the owner, 2026-12-05: "build concurrently too"). Its index is built WHILE the person converses,
+    // not only when the phone is idle: it loads for its index whatever the phone is doing, and is never let go for a
+    // live turn - it yields speed, not its place - while the failure back-offs still hold.
+    [Fact]
+    public void The_deep_slot_builds_its_index_even_while_the_phone_is_in_use()
+    {
+        // The floor waits for an idle phone; the deep slot does not.
+        Assert.Equal(SittingMove.Nothing, Move(Quiet() with { PhoneIdle = false }));
+        Assert.Equal(SittingMove.LoadForItsIndex, Move(Quiet() with { PhoneIdle = false, Concurrent = true }));
+
+        // Nor does it wait out SitAfter: a turn a moment ago does not hold it back.
+        Assert.Equal(SittingMove.Nothing, Move(Quiet() with { SinceLastTurn = TimeSpan.Zero }));
+        Assert.Equal(SittingMove.LoadForItsIndex, Move(Quiet() with { SinceLastTurn = TimeSpan.Zero, Concurrent = true }));
+    }
+
+    [Fact]
+    public void The_deep_slot_is_never_let_go_when_the_phone_is_picked_up()
+    {
+        var sitting = Quiet(running: TwentySevenB);   // loaded for its index (running == waiting)
+        Assert.Equal(SittingMove.LetGoInUse, Move(sitting with { PhoneIdle = false }));                  // the floor lets go
+        Assert.Equal(SittingMove.Nothing, Move(sitting with { PhoneIdle = false, Concurrent = true }));  // the deep keeps building
+    }
+
+    [Fact]
+    public void The_deep_slot_still_holds_off_after_a_setback_and_until_its_backoff()
+    {
+        // Concurrency is not recklessness: a setback still holds it off, and a failed load's wait still governs.
+        Assert.Equal(SittingMove.Nothing, Move(Quiet() with { PhoneIdle = false, Concurrent = true }, heldOff: true));
+
+        var failedAt = Noon;
+        var notBefore = failedAt + BrainInWaiting.SitAgainAfter(1);
+        Assert.Equal(SittingMove.Nothing, Move(Quiet() with { PhoneIdle = false, Concurrent = true, Now = failedAt.AddMinutes(9), NotBefore = notBefore }));
+        Assert.Equal(SittingMove.LoadForItsIndex, Move(Quiet() with { PhoneIdle = false, Concurrent = true, Now = failedAt.AddMinutes(10), NotBefore = notBefore }));
+    }
+
+    // A failed check still lets the deep slot go, concurrent or not: there is nothing left to build.
+    [Fact]
+    public void The_deep_slots_failed_check_still_lets_it_go()
+    {
+        var sitting = Quiet(running: TwentySevenB) with { Concurrent = true, PhoneIdle = false };
+        Assert.Equal(SittingMove.LetGoFailed, Move(sitting, failed: true));
     }
 
     // Each question is asked only when its answer decides something: a record is read from flash to answer two of them.
@@ -676,7 +721,9 @@ public sealed class TheServiceAndTheBrainInWaitingTests : IDisposable
         Assert.Contains("IndexingWhen.InUse(lit, lit && KeptLitWhileItCharges())", application, StringComparison.Ordinal);
         Assert.Contains("IndexingWhen.KeptLit(stayOn, plugged)", application, StringComparison.Ordinal);
         Assert.Contains("DeviceContext.LowMemoryLineProbe = LowMemoryLine;", application, StringComparison.Ordinal);
-        Assert.Contains("supervisor.SitWithTheBrainInWaitingAsync(CancellationToken.None)", application, StringComparison.Ordinal);
+        // THE INDEX IS BUILT ON THE DEEP SLOT now (gate 2, the owner's "build concurrently too"): the service runs
+        // the library's idle/index clock on the deep supervisor (":inference2"), beside the floor, not on the floor.
+        Assert.Contains("deepSupervisor.SitWithTheBrainInWaitingAsync(CancellationToken.None)", application, StringComparison.Ordinal);
 
         // The background fetcher takes the upgrade's next step from the library, tells it how each brain's step has gone
         // here and what the flash measured, and says what was decided. No brain is refused any more (the owner, 2026-11-15:

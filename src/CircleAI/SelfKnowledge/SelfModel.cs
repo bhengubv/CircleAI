@@ -103,6 +103,35 @@ public sealed class SelfModel
     }
 
     /// <summary>
+    /// This device's measured answers as <see cref="CircleAI.Inference.Residency.ModelTrial"/>s, for the capability
+    /// ladder (CapabilityLadder.BestKnownGood/NextToTry): a model this device answered with becomes a Loaded trial, or
+    /// TooSlow when it answered below the usable floor. The ladder reads these so the device answers with a brain it has
+    /// ACTUALLY run at a usable speed, not one it merely could own.
+    /// </summary>
+    /// <remarks>
+    /// SPEED IS THE EVIDENCE. A measured TokensPerSecond means the model loaded AND answered here; at or above
+    /// CapabilityLadder.UselesslySlowTokensPerSecond (1 tok/s) it is proven usable, below it is TooSlow - a durable
+    /// property of the pairing, not a bad moment. Memory kills are a separate, conditional signal and live in
+    /// CrashVerdict / the supervisor's setback, read where the retry decision is made.
+    /// </remarks>
+    public IReadOnlyList<CircleAI.Inference.Residency.ModelTrial> Trials()
+    {
+        lock (_gate)
+            return _models.Values
+                .Where(m => m.TokensPerSecond is > 0)
+                .Select(m => new CircleAI.Inference.Residency.ModelTrial(
+                    m.ModelId,
+                    m.TokensPerSecond >= CircleAI.Inference.Residency.CapabilityLadder.UselesslySlowTokensPerSecond
+                        ? CircleAI.Inference.Residency.TrialOutcome.Loaded
+                        : CircleAI.Inference.Residency.TrialOutcome.TooSlow,
+                    m.LastSeenUtc ?? DateTimeOffset.UtcNow,
+                    FreeRamGbAtStart: 0,
+                    PeakResidentGb: m.ResidentGb ?? 0,
+                    TokensPerSecond: m.TokensPerSecond ?? 0))
+                .ToList();
+    }
+
+    /// <summary>
     /// How many steps of reasoning effort this device has learned to add to (positive) or take from
     /// (negative) questions of this weight: one for every two re-asks more than cancels, among the
     /// latest <see cref="EffortWindow"/>, at most two either way.

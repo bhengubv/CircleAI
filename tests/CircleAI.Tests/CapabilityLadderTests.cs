@@ -198,4 +198,88 @@ public sealed class CapabilityLadderTests
         Assert.Null(CapabilityLadder.NextToTry([], [], P30(1.2)));
         Assert.Null(CapabilityLadder.BestKnownGood([], []));
     }
+
+    // ── served is not the same as loaded ─────────────────────────────────────
+
+    [Fact]
+    public void A_brain_that_answered_at_a_usable_rate_has_served_here()
+    {
+        Assert.True(CapabilityLadder.HasServed("qwen-2b", [Worked("qwen-2b", tps: 1.7)]));
+    }
+
+    [Fact]
+    public void Loaded_is_not_served_when_it_only_crawled_or_died()
+    {
+        // The P30's dense 27B LOADED and wrote a word every 25 seconds: that is
+        // evidence it loaded, not that it served. Assessment.Proven (LoadedAt) cannot
+        // tell the two apart; HasServed can, because it reads the speed the device
+        // measured - the whole point of the servable-floor invariant.
+        Assert.False(CapabilityLadder.HasServed("qwen-4b", [Worked("qwen-4b", tps: 0.3)]));
+        Assert.False(CapabilityLadder.HasServed("qwen-2b", [Killed("qwen-2b", 0.9)]));
+        Assert.False(CapabilityLadder.HasServed("qwen-2b", []));                    // never tried here
+        Assert.False(CapabilityLadder.HasServed("not-installed", [Worked("qwen-2b")]));
+    }
+
+    // ── the cold start: a floorless phone still answers ──────────────────────
+
+    [Fact]
+    public void A_floorless_phone_answers_with_the_smallest_ram_fit_brain()
+    {
+        // Nothing has served yet, so BestKnownGood is null - but the phone is not
+        // helpless: the smallest brain it can hold in RAM answers at once and, in
+        // answering, records the first trial that becomes the floor. The smallest,
+        // not the best, for the same reason NextToTry starts at the bottom.
+        Assert.Equal("qwen-0.6b", CapabilityLadder.ColdStartFloor(Rungs, [], P30(1.2), _ => true));
+    }
+
+    [Fact]
+    public void The_cold_start_offers_only_a_brain_it_can_hold_in_ram()
+    {
+        // The P30's shape: the chosen 27B reads from flash and waits on its index,
+        // the 2B fits in RAM. A cold start cannot wait on an index - the whole point
+        // is an answer now - so a flash-read brain is never the stand-in.
+        var installed = new List<ModelEntry> { M("qwen-2b", 30), M("qwen-27b", 90) };
+        Assert.Equal("qwen-2b",
+            CapabilityLadder.ColdStartFloor(installed, [], P30(1.2), e => e.Name == "qwen-2b"));
+    }
+
+    [Fact]
+    public void A_served_phone_is_not_a_cold_start_and_this_steps_aside()
+    {
+        // Once anything has served, BestKnownGood owns the answer; ColdStartFloor
+        // must not second-guess it, or a one-off stand-in would override the floor.
+        var trials = new List<ModelTrial> { Worked("qwen-2b") };
+        Assert.Null(CapabilityLadder.ColdStartFloor(Rungs, trials, P30(1.2), _ => true));
+    }
+
+    [Fact]
+    public void The_cold_start_skips_a_brain_already_ruled_out_here()
+    {
+        // A RAM-fit brain the device has already measured too slow is no better a
+        // stand-in cold than warm; the cold start climbs to the next one that fits,
+        // exactly as IsWorthAttempting dictates for the climb.
+        var installed = new List<ModelEntry> { M("qwen-2b", 30), M("qwen-4b", 40) };
+        var trials = new List<ModelTrial>
+        {
+            new("qwen-2b", TrialOutcome.TooSlow, Now, 1.2, 0.9, 0.3),
+        };
+        Assert.Equal("qwen-4b", CapabilityLadder.ColdStartFloor(installed, trials, P30(1.5), _ => true));
+    }
+
+    [Fact]
+    public void A_phone_whose_only_brain_cannot_fit_in_ram_gets_no_cold_stand_in()
+    {
+        // The genuine brand-new-phone case the fail-soft "still setting up" is for:
+        // the only brain present reads from flash and has no index yet, so there IS
+        // nothing that can answer now. ColdStartFloor says so (null) rather than
+        // pretend a flash-read giant can stand in.
+        var installed = new List<ModelEntry> { M("qwen-27b", 90) };
+        Assert.Null(CapabilityLadder.ColdStartFloor(installed, [], P30(1.2), _ => false));
+    }
+
+    [Fact]
+    public void The_cold_start_on_an_empty_phone_asks_for_nothing_rather_than_throwing()
+    {
+        Assert.Null(CapabilityLadder.ColdStartFloor([], [], P30(1.2), _ => true));
+    }
 }

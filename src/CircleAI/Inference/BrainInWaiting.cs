@@ -32,7 +32,12 @@ namespace CircleAI.Inference;
 /// <param name="Waiting">The chosen brain, when it waits on its index and is loaded while the device is idle; else null.</param>
 /// <param name="WaitingFile">Its file, which the engine's record of its indexing is named for; null when none waits.</param>
 /// <param name="Said">What is said of it, for the log; null when the chosen brain answers.</param>
-public readonly record struct WaitingPlan(ModelEntry Answers, ModelEntry? Waiting, string? WaitingFile, string? Said);
+/// <param name="CannotServe">
+/// True when <see cref="Answers"/> cannot answer usefully on this device now - it waits on its index and nothing here
+/// can stand in - so the answer path should fail soft (say it is still optimising) rather than stream it 26-74 s a word.
+/// False whenever a brain that is ready, or a stand-in, answers.
+/// </param>
+public readonly record struct WaitingPlan(ModelEntry Answers, ModelEntry? Waiting, string? WaitingFile, string? Said, bool CannotServe = false);
 
 /// <summary>What the service's clock does about the brain in waiting.</summary>
 public enum SittingMove
@@ -75,8 +80,14 @@ public enum TakeUpMove
 /// <param name="SinceLastTurn">How long since anything was last asked.</param>
 /// <param name="Now">The time.</param>
 /// <param name="NotBefore">After a load for the index that failed: no other before this.</param>
+/// <param name="Concurrent">
+/// The deep slot: its index is built WHILE the person converses, not only when the phone is idle (the owner,
+/// 2026-12-05, "build concurrently too"). It is loaded for its index whatever the phone is doing, and is never let
+/// go for a live turn - it yields speed, not its place - while the failure back-offs (heldOff, and
+/// <paramref name="NotBefore"/>) still hold. False is the floor's old idle-gated brain-in-waiting, unchanged.
+/// </param>
 public readonly record struct SittingNow(string? Waiting, string? Running, bool Loading, bool NobodyAsking, bool PhoneIdle,
-    TimeSpan SinceLastTurn, DateTimeOffset Now, DateTimeOffset NotBefore);
+    TimeSpan SinceLastTurn, DateTimeOffset Now, DateTimeOffset NotBefore, bool Concurrent = false);
 
 /// <summary>Whether a device's chosen brain is ready to answer, and which brain answers while it is not.</summary>
 public static class BrainInWaiting
@@ -119,7 +130,13 @@ public static class BrainInWaiting
     {
         if (!Ready(brain, probe, index)) return false;
         if (!ModelFit.ReadFromFlash(brain, probe) || ModelFit.CouldKeepInRam(brain, probe)) return true;
-        return measuredSpeed is > 0;
+
+        // A USABLE ANSWER, NOT ANY ANSWER. A flash-read brain that writes a token every
+        // 25 seconds (0.04 tok/s on the P30's dense 27B) has not taken over: the brain
+        // beside it is still what the phone answers with. The bar is the same rate below
+        // which a brain is not worth having at all (CapabilityLadder's serve floor), so a
+        // slow-but-complete index cannot evict the small brain this phone truly answers on.
+        return measuredSpeed >= CircleAI.Inference.Residency.CapabilityLadder.UselesslySlowTokensPerSecond;
     }
 
     /// <summary>
@@ -377,16 +394,27 @@ public static class BrainInWaiting
     {
         ArgumentNullException.ThrowIfNull(best);
         ArgumentNullException.ThrowIfNull(index);
-        if (StandIn(best, others, probe, index) is not { } standIn) return new WaitingPlan(best, null, null, null);
+        var standIn = StandIn(best, others, probe, index);   // null when best is ready, or when nothing here can stand in
+
+        // BEST IS READY - it answers and nothing waits. (StandIn is null for a ready brain.)
+        if (standIn is null && Ready(best, probe, index(best))) return new WaitingPlan(best, null, null, null);
+
+        // BEST CANNOT ANSWER YET: it waits on its index. A stand-in answers while best is loaded idle to build its index;
+        // with NONE here (standIn null), the answer path cannot serve usefully - CannotServe tells it to fail soft rather
+        // than stream best 26-74 s a word - but best is STILL loaded idle so its index gets built and it can take over.
+        // Either way best (the selection) is unchanged; only who answers meanwhile, and whether that answer is real, differ.
+        var cannotServe = standIn is null;
+        var answers = standIn ?? best;
+        var indexed = index(best);
 
         // AN INDEX OF EVERY NEURON THAT FAILED ITS CHECK LEAVES NOTHING TO BUILD (IndexingStatus.NothingLeftToTry): the
-        // brain does not answer here and is not loaded for it until the engine changes - the brain beside it answers, and
-        // that is said as what it is.
-        var indexed = index(best);
+        // brain does not answer here and is not loaded for it until the engine changes - whoever answers is said as what it is.
         if (indexed is { NothingLeftToTry: true } spent)
         {
-            return new WaitingPlan(standIn, null, null, string.Create(CultureInfo.InvariantCulture,
-                $"{best.Name} is this phone's brain by rank, and its index failed its check with every neuron listed: the same top word as every neuron {(spent.Agreement ?? 0) / 10.0:0.0}% of the time, of the {IndexingStatus.LeastAgreement / 10.0:0}% it must reach - the engine's fault, not this phone's. It does not answer here until the engine changes; {standIn.Name} answers"));
+            var who = standIn is not null ? $"{standIn.Name} answers" : "it answers as well as it can";
+            return new WaitingPlan(answers, null, null, string.Create(CultureInfo.InvariantCulture,
+                $"{best.Name} is this phone's brain by rank, and its index failed its check with every neuron listed: the same top word as every neuron {(spent.Agreement ?? 0) / 10.0:0.0}% of the time, of the {IndexingStatus.LeastAgreement / 10.0:0}% it must reach - the engine's fault, not this phone's. It does not answer here until the engine changes; {who}"),
+                CannotServe: cannotServe);
         }
 
         // ONE THAT FAILED AT A SMALLER SHARE IS FOLLOWED BY ONE LISTING MORE OF ITS NEURONS (IndexingRungs), built while
@@ -396,9 +424,12 @@ public static class BrainInWaiting
             : indexed is { Complete: true } ? "built and its check is still to run"
             : indexed is { Total: > 0 } begun ? string.Create(CultureInfo.InvariantCulture, $"{begun.Percent}% built")
             : "not begun";
-        return new WaitingPlan(standIn, best, FileOf(best),
-            $"{best.Name} is this phone's brain and cannot answer yet: its index is {built}. {standIn.Name} answers until it is complete, "
-            + $"and {best.Name} is loaded while the phone is idle so that it gets built");
+        var said = standIn is not null
+            ? $"{best.Name} is this phone's brain and cannot answer yet: its index is {built}. {standIn.Name} answers until it is complete, "
+                + $"and {best.Name} is loaded while the phone is idle so that it gets built"
+            : $"{best.Name} is this phone's brain and cannot answer yet: its index is {built}. Nothing here can stand in, so it holds "
+                + $"while {best.Name} is loaded idle so its index gets built";
+        return new WaitingPlan(answers, best, FileOf(best), said, CannotServe: cannotServe);
     }
 
     /// <summary>
@@ -423,11 +454,16 @@ public static class BrainInWaiting
             if (failedItsCheck()) return SittingMove.LetGoFailed;
 
             // PICKED UP AGAIN: the brain that answers is brought back before anything is asked. Once its index is
-            // complete and passed, the brain in waiting is the brain, and it stays.
-            return now.PhoneIdle || readyToAnswer() ? SittingMove.Nothing : SittingMove.LetGoInUse;
+            // complete and passed, the brain in waiting is the brain, and it stays. THE DEEP SLOT (Concurrent) is not
+            // let go for a live turn - it keeps building while the person talks, yielding speed, not its place.
+            return now.PhoneIdle || now.Concurrent || readyToAnswer() ? SittingMove.Nothing : SittingMove.LetGoInUse;
         }
 
-        if (!now.PhoneIdle || now.SinceLastTurn < SitAfter || heldOff()) return SittingMove.Nothing;
+        // NOT LOADED YET. Idle-gated (the floor): only once the phone is idle and nothing was asked for SitAfter. THE
+        // DEEP SLOT (Concurrent): loaded now whatever the phone is doing - built while the person converses (the owner,
+        // 2026-12-05, "build concurrently too") - still held off after a setback and until a failed load's time.
+        if (!now.Concurrent && (!now.PhoneIdle || now.SinceLastTurn < SitAfter)) return SittingMove.Nothing;
+        if (heldOff()) return SittingMove.Nothing;
         return now.Now < now.NotBefore ? SittingMove.Nothing : SittingMove.LoadForItsIndex;
     }
 

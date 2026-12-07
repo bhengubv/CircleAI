@@ -447,7 +447,9 @@ public sealed class IndexingQueueTests
                 Assert.Equal(queue.Status, IndexingQueue.ReadStatus(directory));
                 Assert.Equal(queue.Status, IndexingQueue.ReadStatus(directory, Path.GetFileName(file.FilePath)));
             }
-            Assert.Null(IndexReadiness.Read(directory, now));   // nothing is said of an index that serves nobody
+            var saidFailed = IndexReadiness.Read(directory, now);   // a failed-check index is now surfaced as unusable, not hidden
+            Assert.True(saidFailed is { Phase: BrainPhase.Failed } && saidFailed.Detail == ReadinessSentences.IndexUnusable,
+                $"a failed-check index is said as unusable, not silent: {saidFailed?.Phase.ToString() ?? "null"}");
 
             // Started again: the work stands, its measure with it, and the check is not run a second time.
             using (var queue = IndexingQueue.Open(file, directory, Plan(groups: 4, list: 96)))
@@ -521,7 +523,9 @@ public sealed class IndexingQueueTests
                     $"checked again on the new pieces, the index says {queue.Status}");
                 Assert.Equal(2, host.Checked);
             }
-            Assert.Null(IndexReadiness.Read(directory, now));
+            var saidFailedAgain = IndexReadiness.Read(directory, now);
+            Assert.True(saidFailedAgain is { Phase: BrainPhase.Failed } && saidFailedAgain.Detail == ReadinessSentences.IndexUnusable,
+                $"a re-checked failed index is surfaced as unusable: {saidFailedAgain?.Phase.ToString() ?? "null"}");
 
             // THAT CHECK FAILED, SO THE QUEUE REMOVED WHAT THE INDEX LEFT - by its own hand, which is not "files gone from
             // flash" (2026-11-14): the record stands with its measure, and the index is not built again into the same
@@ -750,7 +754,7 @@ public sealed class IndexingQueueTests
     // "user stays updated" - and is not left reading the share of an index that then failed its check. The line said
     // while the index was built is taken back when the check says it serves nobody.
     [Fact]
-    public void The_line_said_while_an_index_was_built_is_taken_back_when_its_check_fails()
+    public void A_failed_index_check_is_surfaced_as_unusable_not_taken_back()
     {
         WithModel(435, (file, directory) =>
         {
@@ -768,8 +772,11 @@ public sealed class IndexingQueueTests
             Assert.True(queue.RunNext(host));   // the check: one word in four
             Assert.True(queue.Complete && !queue.Status.Serves);
             IndexReadiness.Report(tracker, directory, now, name);
-            Assert.Equal(string.Empty, IndexReadiness.Caption(tracker.Current));
-            Assert.DoesNotContain(tracker.Current.Components, c => c.Component == ReadinessComponents.Index && c.Detail.Length > 0);
+            // THE FAILURE IS NOW SAID, NOT TAKEN BACK: a brain that could not be optimised here surfaces the unusable
+            // notice (a smaller brain answers), where before the line went silent and read as "working, just slow".
+            Assert.Equal(ReadinessSentences.IndexUnusable, IndexReadiness.Caption(tracker.Current));
+            Assert.Contains(tracker.Current.Components, c => c.Component == ReadinessComponents.Index
+                && c.Phase == BrainPhase.Failed && c.Detail == ReadinessSentences.IndexUnusable);
         });
     }
 

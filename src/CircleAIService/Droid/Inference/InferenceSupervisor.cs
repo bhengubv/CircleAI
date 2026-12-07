@@ -34,6 +34,10 @@ public sealed class InferenceSupervisor : IBrainWorker
         { TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5) };
     private static readonly TimeSpan NoProgress = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan LoadLimit = TimeSpan.FromMinutes(3);
+    // A LOAD FOR THE INDEX WARMS NOBODY AND NOBODY WAITS ON IT (BrainInWaiting): reading a big flash brain's weights
+    // on a phone under swap can outrun an answer-load's three-minute step, and killing that load kills the one load
+    // that would build the index. It runs only while the phone is idle, so give it room rather than the answer budget.
+    private static readonly TimeSpan IndexLoadLimit = TimeSpan.FromMinutes(15);
     private const string HeldOffEvidence = "held-off";
 
     private readonly Context _context;
@@ -45,6 +49,7 @@ public sealed class InferenceSupervisor : IBrainWorker
     private readonly Func<AIOptions> _options;
     private readonly Action<string, bool> _announce;
     private readonly Action<string> _log;
+    private readonly bool _deepSlot;   // the deep slot (":inference2"): its index builds concurrently, never idle-gated (BrainInWaiting.Sitting Concurrent)
     private readonly object _gate = new();
 
     private BrainWorkerStatus _status;
@@ -61,6 +66,7 @@ public sealed class InferenceSupervisor : IBrainWorker
     private string? _inWaiting;       // the brain this phone chose that cannot answer yet, while another answers for it
     private string? _inWaitingFile;   // its file, which is what the engine's record of its indexing is named for
     private bool _loadedForIndex;     // the brain loaded now was loaded for its index: built small, not warmed, and it answers nobody
+    private bool _cannotServe;        // the chosen brain waits on its index and nothing here can stand in: answers fail soft, not dense (BrainInWaiting.WaitingPlan.CannotServe)
     private bool _nothingRunnable;
     private DateTimeOffset _lastUse = DateTimeOffset.UtcNow;
     private DateTimeOffset _lastTurn = DateTimeOffset.MinValue;      // the last time it was asked anything
@@ -77,7 +83,8 @@ public sealed class InferenceSupervisor : IBrainWorker
         string modelStoreDirectory,
         Func<AIOptions> optionsFactory,
         Action<string, bool>? announce = null,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        bool deepSlot = false)
     {
         _context = context.ApplicationContext ?? context;
         _connection = connection;
@@ -88,6 +95,7 @@ public sealed class InferenceSupervisor : IBrainWorker
         _options = optionsFactory;
         _announce = announce ?? ((_, _) => { });
         _log = log ?? (line => global::Android.Util.Log.Info(Tag, line));
+        _deepSlot = deepSlot;
         _status = BrainWorkerStatus.NotStarted(DateTimeOffset.UtcNow);
         _connection.Died += OnWorkerDied;
         _connection.WorkingChanged += OnWorking;
@@ -137,15 +145,29 @@ public sealed class InferenceSupervisor : IBrainWorker
     {
         await EnsureReadyAsync(ct).ConfigureAwait(false);
 
+        bool cannotServe; lock (_gate) cannotServe = _cannotServe;
+
         // A QUESTION WHILE THE BRAIN IN WAITING IS LOADED FOR ITS INDEX (BrainInWaiting): the brain that answers is
         // brought back first. On the P30 the 27B with no index wrote a token every 26 to 74 seconds; the 2B beside it
-        // is loaded in seconds and answers at seven or eight a second.
-        if (LoadedForItsIndex() is { } sitting)
+        // is loaded in seconds and answers at seven or eight a second. ONLY WHEN ONE CAN STAND IN: with nothing to
+        // stand in (cannotServe) the brain in waiting stays loaded so its index keeps building, answered honestly below.
+        if (!cannotServe && LoadedForItsIndex() is { } sitting)
         {
             Say($"ask {job.AskId} came while {sitting} was loaded for its index: the answering brain is brought back for it");
             await ReleaseAsync(ct).ConfigureAwait(false);
             await EnsureReadyAsync(ct).ConfigureAwait(false);
+            lock (_gate) cannotServe = _cannotServe;   // the re-load may have found no stand-in after all
         }
+
+        // CANNOT SERVE YET: the chosen brain waits on its index and nothing here can stand in, so none was loaded to
+        // answer (LoadAsync refused the to-answer load). Say so honestly rather than stream it 26-74 s a word; its index
+        // builds while the phone is idle and it takes over once that is done.
+        if (cannotServe)
+        {
+            yield return new BrainChunk(CircleAI.Assistant.Requests.AskSentences.StillSettingUp, true);
+            yield break;
+        }
+
         var model = Status.ModelId;
 
         // THE WATCHDOG: no progress for 90 s means a hung native call, not a slow
@@ -550,6 +572,21 @@ public sealed class InferenceSupervisor : IBrainWorker
 
             model = choice;
 
+            // CANNOT SERVE YET (BrainInWaiting): best waits on its index and nothing here can stand in. Do NOT load it to
+            // answer - a warmed load the watchdog ends, and 26-74 s a word if it survived. Its index is built while the
+            // phone is idle (a forItsIndex load, scheduled via _inWaiting); a question meanwhile is answered honestly
+            // (GenerateAsync), not densely. A forItsIndex load is exempt - that load IS the index build.
+            if (!forItsIndex)
+            {
+                bool cannot; lock (_gate) cannot = _cannotServe;
+                if (cannot)
+                {
+                    Set(new BrainWorkerStatus(BrainPhase.Loading, LoadStep.None, model, null, TimeSpan.FromSeconds(30), _connection.Pid, DateTimeOffset.UtcNow));
+                    Say($"{model} waits on its index and nothing here can stand in; a question is answered honestly while its index builds");
+                    return;
+                }
+            }
+
             // HELD OFF, NOT REFUSED. A load of this model stopped a moment ago with nothing
             // to explain it, or for memory, and loading straight back into the same
             // pressure is how the P30 lost its service twice in four minutes on
@@ -573,7 +610,7 @@ public sealed class InferenceSupervisor : IBrainWorker
                 // to warming is making progress; one stuck in a step is not. On the P30 on 2026-11-09 the 27B checked its
                 // file (44 s), built with no copies (4 s) and was warming - its first prefill, every layer streamed from
                 // flash - when three minutes from the start ended it.
-                using var limit = new CancellationTokenSource(LoadLimit);
+                using var limit = new CancellationTokenSource(forItsIndex ? IndexLoadLimit : LoadLimit);
                 var shape = Shape; // the balance's working memory and context (Step 4)
                 var lastStep = -1;
                 // A BRAIN LOADED FOR ITS INDEX IS BUILT SMALL, WITH THE ENGINE'S OWN MEMORY (BrainInWaiting.LoadShape),
@@ -584,7 +621,7 @@ public sealed class InferenceSupervisor : IBrainWorker
                     {
                         if (Interlocked.Exchange(ref lastStep, (int)step) != (int)step)
                         {
-                            try { limit.CancelAfter(LoadLimit); }
+                            try { limit.CancelAfter(forItsIndex ? IndexLoadLimit : LoadLimit); }
                             catch (ObjectDisposedException) { /* the load is over */ }
                         }
                         Report(BrainPhase.Loading, step, model, null, ReadinessSentences.For(step));
@@ -883,6 +920,30 @@ public sealed class InferenceSupervisor : IBrainWorker
         {
             wanted = selector.BestFit(probe, options.RequiredCapabilities)?.ModelId;
 
+            // THE FLOOR HOLDS THE LIVE CONVERSATION, SO IT IS ALWAYS A BRAIN THE PHONE KEEPS IN RAM
+            // (2026-12-06; the 2B/27B split, gate 2). BestFit names the highest-ranked brain that FITS - and a
+            // 27B that streams from flash fits - so on the P30 it named the 27B, which answers at flash speed
+            // (~0 tok/s): not a conversation. That brain belongs to the deep slot (":inference2"), where
+            // ComposeRequestPath routes background/deliverable work; the floor instead takes the best brain it
+            // can hold WHOLE IN RAM and answers at once, while the deep brain runs the heavy work beside it.
+            // Only the floor does this (!_deepSlot); the deep slot keeps BestFit, the big brain. If nothing
+            // resident is installed the floor keeps BestFit, and every fallback below still applies to it.
+            if (!_deepSlot && wanted is not null
+                && registry.GetLatestModel(wanted) is { } bestFit
+                && !CircleAI.Inference.ModelFit.CouldKeepInRam(bestFit, probe))
+            {
+                var resident = CircleAI.Inference.ModelChoice.Best(loader.InstalledIds()
+                    .Where(UsableNow)
+                    .Select(id => registry.GetLatestModel(id)!)
+                    .Where(e => CircleAI.Inference.ModelFit.CouldKeepInRam(e, probe)));
+                if (resident is not null && !string.Equals(resident.Name, wanted, StringComparison.Ordinal))
+                {
+                    Say($"the floor stays on {resident.Name}, which it keeps in RAM, for a responsive "
+                        + $"conversation; {wanted} is the deep slot's brain");
+                    wanted = resident.Name;
+                }
+            }
+
             // STEP 1, SAID OUT LOUD: the device as read, the brain chosen for it, and - when a
             // higher-ranked one was too slow to talk with here - which and why.
             var context = DeviceContext.Read(probe);
@@ -1008,6 +1069,7 @@ public sealed class InferenceSupervisor : IBrainWorker
         // answering, and the chosen one is loaded while the phone is idle, where its index gets built
         // (SitWithTheBrainInWaitingAsync). With nothing here to stand in, the chosen one answers as well as it can.
         string? waiting = null, waitingFile = null;
+        bool cannotServe = false;
         if (registry.GetLatestModel(wanted!) is { } best)
         {
             var others = loader.InstalledIds()
@@ -1022,8 +1084,41 @@ public sealed class InferenceSupervisor : IBrainWorker
             waiting = plan.Waiting?.Name;
             waitingFile = plan.WaitingFile;
             wanted = plan.Answers.Name;
+            cannotServe = plan.CannotServe;
+
+            // ANSWER WITH THE PROVEN FLOOR, NOT A BRAIN THAT CANNOT SERVE (CapabilityLadder). When the chosen brain
+            // cannot answer here yet and nothing stood in, the device answers with the best brain it has ACTUALLY run
+            // at a usable speed (>= 1 tok/s: BestKnownGood) - the chosen brain stays the waiting/index target (above),
+            // so it still takes over once its index serves. Only when nothing has ever served here (floor is null) does
+            // the fail-soft "still setting up" remain. This is the servable-floor invariant the selector lacks.
+            if (cannotServe)
+            {
+                var trials = CircleAI.SelfKnowledge.SelfModel.Current?.Trials()
+                    ?? (System.Collections.Generic.IReadOnlyList<CircleAI.Inference.Residency.ModelTrial>)System.Array.Empty<CircleAI.Inference.Residency.ModelTrial>();
+                var installed = loader.InstalledIds().Where(UsableNow).Select(id => registry.GetLatestModel(id)!).ToList();
+                if (CircleAI.Inference.Residency.CapabilityLadder.BestKnownGood(installed, trials) is { } floor
+                    && !string.Equals(floor, wanted, StringComparison.Ordinal))
+                {
+                    Say($"{wanted} cannot answer here yet; answering with the proven floor {floor} while {wanted} is made ready");
+                    wanted = floor;
+                    cannotServe = false;
+                }
+                // COLD START: nothing has served on this phone yet, so there is no proven floor - but a brain the phone
+                // can hold whole in RAM is installed and not ruled out (UsableNow already drops refused and freshly-killed
+                // ones). Answer with it rather than fail soft: it serves at once, and that answer records its first trial,
+                // so the next ask has a real floor (BestKnownGood) and never reaches here. The chosen brain stays the
+                // index target above, so it still takes over once its index serves.
+                else if (CircleAI.Inference.Residency.CapabilityLadder.ColdStartFloor(
+                             installed, trials, probe, e => CircleAI.Inference.ModelFit.CouldKeepInRam(e, probe)) is { } coldFloor
+                         && !string.Equals(coldFloor, wanted, StringComparison.Ordinal))
+                {
+                    Say($"{wanted} cannot answer here yet and nothing has served on this phone; answering with {coldFloor}, which it can hold in RAM, while {wanted} is made ready");
+                    wanted = coldFloor;
+                    cannotServe = false;
+                }
+            }
         }
-        lock (_gate) { _inWaiting = waiting; _inWaitingFile = waitingFile; }
+        lock (_gate) { _inWaiting = waiting; _inWaitingFile = waitingFile; _cannotServe = cannotServe; }
 
         return wanted;
     }
@@ -1069,7 +1164,7 @@ public sealed class InferenceSupervisor : IBrainWorker
 
         var now = DateTimeOffset.UtcNow;
         var move = BrainInWaiting.Sitting(
-            new SittingNow(waiting, running, loading, SchedulerIdle?.Invoke() == true, PhoneIdle(), now - lastTurn, now, notBefore),
+            new SittingNow(waiting, running, loading, SchedulerIdle?.Invoke() == true, PhoneIdle(), now - lastTurn, now, notBefore, _deepSlot),
             failedItsCheck: () => FailedItsCheck(waiting),
             readyToAnswer: () => ReadyToAnswer(waiting),
             heldOff: () => HeldOff(waiting) is not null);

@@ -41,7 +41,13 @@ public static class IndexReadiness
         if (string.IsNullOrWhiteSpace(storeDirectory)) return null;
         var read = string.IsNullOrWhiteSpace(modelFile) ? IndexingQueue.ReadStatus(storeDirectory) : IndexingQueue.ReadStatus(storeDirectory, modelFile);
         if (read is not { Total: > 0 } status) return null;
-        if (status.Complete && !status.Serves) return null;   // an index that failed its check serves nobody: nothing is said of it
+        // AN INDEX THAT FINISHED BUT FAILED ITS CHECK SERVES NOBODY - say so, where before nothing was said and a brain
+        // that could not be optimised here read as "working, just slow". A smaller brain answers (BrainInWaiting); this
+        // tells a person the optimise did not take, rather than leave a bar that never moves and no word of why.
+        if (status.Complete && !status.Serves)
+            return new ComponentState(
+                ReadinessComponents.Index, BrainPhase.Failed, LoadStep.None,
+                null, PauseReason.None, ReadinessSentences.IndexUnusable, null, now, null);
         if (status.FromItsOwnFile) return null;               // no index is built or served - every neuron from the model's own file: nothing to learn from use
 
         // OFF ITS CHARGER IT BUILDS NOTHING (IndexingWhen): while the work is unfinished and the
@@ -101,6 +107,12 @@ public static class IndexReadiness
         foreach (var component in snapshot.Components)
         {
             if (!string.Equals(component.Component, ReadinessComponents.Index, StringComparison.Ordinal)) continue;
+
+            // AN OPTIMISE THAT FINISHED BUT FAILED ITS CHECK: say it, so the card shows "couldn't optimise" instead of
+            // nothing. A smaller brain answers; the failure is the engine's, not this phone's.
+            if (component.Phase == BrainPhase.Failed)
+                return new IndexProgress(0, component.Detail.Length > 0 ? component.Detail : ReadinessSentences.IndexUnusable, false, null, Failed: true);
+
             if (component.Phase != BrainPhase.Loading) return null;   // Ready is "learning"; Unknown is taken back
             var percent = component.Progress is { } fraction ? (int)Math.Clamp(Math.Round(fraction * 100), 0, 100) : 0;
             var onHold = component.Pause == PauseReason.WaitingForCharge;

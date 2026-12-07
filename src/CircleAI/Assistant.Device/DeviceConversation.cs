@@ -297,6 +297,16 @@ public sealed class DeviceConversation : IConversation
             // out at somebody who asked for the weather. AskMaybeToolsAsync streams,
             // notices the call, says none of it, and re-runs through the executor -
             // the same flow the typed screen now shares, so neither drifts.
+            // FOLD IN THE DEEP BRAIN'S FINISHED WORK AT THIS SEAM, ahead of this turn's answer: a document it drafted
+            // while we talked is read into the conversation now (ConcurrentMinds.MayFoldInNow), not held as a turn.
+            if (CircleAI.Assistant.FoldInChannel.HasPending
+                && CircleAI.Assistant.ConcurrentMinds.MayFoldInNow(new CircleAI.Assistant.MindsNow(
+                    FloorSpeaking: CircleAI.Voice.OutLoud.Now, DeepWorking: true, CallerSpeaking: false)))
+            {
+                foreach (var delivered in CircleAI.Assistant.FoldInChannel.Drain())
+                    mouth.Push(delivered + "\n");
+            }
+
             var answer = await _brain.AskMaybeToolsAsync(asked, fragment =>
             {
                 reply += fragment;

@@ -89,6 +89,9 @@ public sealed partial class ServiceApplication : Application
     /// <summary>The supervised brain, for memory signals. Main process only.</summary>
     private CircleAI.Service.Droid.Inference.InferenceSupervisor? _supervisor;
 
+    /// <summary>The deep brain's supervisor (":inference2") — the second concurrent mind. Main process only.</summary>
+    private CircleAI.Service.Droid.Inference.InferenceSupervisor? _deepSupervisor;
+
     /// <summary>Android asked this process to give memory back.</summary>
     public override void OnTrimMemory([GeneratedEnum] global::Android.Content.TrimMemory level)
     {
@@ -566,8 +569,58 @@ public sealed partial class ServiceApplication : Application
                 effort: new CircleAI.Inference.EffortRouter());
             supervisor.SchedulerIdle = () => coordinator.IsIdle;
 
+            // ── THE DEEP SLOT (":inference2") — THE SECOND CONCURRENT MIND ───────────────
+            // A second worker chain beside the floor: its own process, its own supervisor over
+            // its own isolated state and readiness, its own ask store, its own coordinator — so
+            // the deep brain runs as a second concurrent generator (ConcurrentMinds, gate 1).
+            // SlottedAskFront (below) routes background/deliverable work here and the live
+            // conversation to the floor; the deep brain binds ":inference2" and loads only when
+            // the first such ask arrives, so a phone that never does background work pays nothing.
+            // A deep-process OOM leaves the floor standing — that is the recovery story.
+            var deepStateDir = System.IO.Path.Combine(circleDir, "state-deep");
+            System.IO.Directory.CreateDirectory(deepStateDir);
+            var deepReadiness = new CircleAI.Assistant.Lifecycle.ReadinessTracker(
+                System.IO.Path.Combine(deepStateDir, "readiness.json"));
+            var deepConnection = new CircleAI.Service.Droid.Inference.WorkerConnection(
+                this, workerService: typeof(CircleAI.Service.Droid.Inference.DeepInferenceWorkerService));
+            var deepSupervisor = new CircleAI.Service.Droid.Inference.InferenceSupervisor(
+                this, deepConnection, deepReadiness,
+                catalogue: () => CircleAI.Device.CircleNeuronService.Catalogue,
+                stateDirectory: deepStateDir,
+                modelStoreDirectory: ModelStore.Path,
+                optionsFactory: () => CircleNeuronService.OptionsFactory?.Invoke() ?? new CircleAI.Hosting.AIOptions(),
+                deepSlot: true);
+            _deepSupervisor = deepSupervisor;
+            var deepBrain = new CatalogueGatedBrain(deepSupervisor, () => CircleNeuronService.CatalogueReady);
+            var deepStore = new CircleAI.Assistant.Requests.SqliteAskStore(System.IO.Path.Combine(circleDir, "asks-deep.db"));
+            var deepCoordinator = new CircleAI.Assistant.Requests.RequestCoordinator(
+                deepStore, deepBrain, CircleAI.Assistant.Requests.ServiceLimits.For(CircleAI.Core.DeviceProbe.Snapshot()),
+                deepReadiness, conversations: null, shortcuts: null, isFirstParty: null,
+                log: line => global::Android.Util.Log.Info("CircleAI.Asks.Deep", line),
+                effort: new CircleAI.Inference.EffortRouter());
+            deepSupervisor.SchedulerIdle = () => deepCoordinator.IsIdle;
+
+            // ONE DOOR over both slots, routed by ConcurrentMinds: the live conversation (Assistant,
+            // Foreground) goes to the floor and is answered at once; work nobody is waiting on in the
+            // moment (Background - a deliverable, an index prompt, the analyst's aside) goes to the deep
+            // brain and runs beside the conversation, never evicted by a live turn. This is the two
+            // concurrent minds reaching the queue (gate 1), and the 2B/27B split (gate 2) is now wired: the
+            // floor loads the best brain it can keep WHOLE IN RAM, so the live conversation is answered at
+            // once (InferenceSupervisor.ChooseAndLoad, the !_deepSlot branch), and the deep slot takes the
+            // big flash-streamed brain (BestFit - the 27B on the P30) beside it. What is STILL device-only:
+            // there is no big-core split or BrainHold throttle to hold the floor's latency flat while the
+            // deep brain runs flat out, and the P30 RAM fit of holding BOTH at once is unmeasured.
+            var slotted = new CircleAI.Assistant.Requests.SlottedAskFront(
+                floor: coordinator, deep: deepCoordinator,
+                toDeep: s => CircleAI.Assistant.ConcurrentMinds.RoutesToDeep(s.Lane));
+
             CircleNeuronService.Brain = brain;
-            CircleNeuronService.Asks = coordinator;
+            CircleNeuronService.Asks = slotted;
+
+            // CAPTURE THE DEEP BRAIN'S FINISHED DELIVERABLES so the floor can fold them into the conversation at a
+            // seam (FoldInChannel / ConcurrentMinds.MayFoldInNow). Only a deep (Background) ask meant to be spoken
+            // that succeeded is a deliverable; the self-heal analyst's silent asides (Spoken=false) are never read out.
+            slotted.Changed += (_, record) => CircleAI.Assistant.FoldInChannel.Offer(record);
             CircleNeuronService.Readiness = readiness;
             CircleNeuronLinkService.VersionCode = VersionCodeOf(this);
             CircleNeuronLinkService.HealthFacts = () => Health(coordinator, supervisor, readiness);
@@ -583,6 +636,20 @@ public sealed partial class ServiceApplication : Application
             readiness.Setting(CircleAI.Assistant.Lifecycle.ReadinessSettings.TurnAgentic, "1");   // tools carried to the inference process (A16)
 
             coordinator.Start();
+            deepCoordinator.Start();
+
+            // WAKE THE DEEP SLOT so it indexes proactively (the owner, 2026-12-05: "build concurrently"). Without this
+            // it stays dormant until a Background ask reaches it - and only the self-heal analyst sends one, rarely - so
+            // its ChooseAndLoad would never run, it would never learn which brain answers through its index, and the
+            // idle/index clock (the deep _sitting timer, below) would have nothing to build. This one load (once the
+            // catalogue is ready) discovers that target and loads the stand-in; the concurrent clock then swaps to the
+            // index model and builds beside the floor. Whether holding ":inference2" from boot fits the P30's RAM - and
+            // whether it is too eager there, wanting a charge/idle gate - is gate 2, measured on the device.
+            _ = System.Threading.Tasks.Task.Run(async () =>
+            {
+                try { await deepBrain.EnsureReadyAsync(CancellationToken.None).ConfigureAwait(false); }
+                catch (Exception ex) { global::Android.Util.Log.Warn("CircleAI.Asks.Deep", "the deep slot did not wake: " + ex.GetType().Name); }
+            });
 
             // THE SOAK RUNS IN HERE, so it needs nothing from the phone but the service
             // staying alive - and a restart in the middle of it is recorded, not fatal.
@@ -593,6 +660,7 @@ public sealed partial class ServiceApplication : Application
                 fault: supervisor.KillForTest);
             CircleAI.Service.Droid.SoakReceiver.Runner = soak;
             CircleAI.Service.Droid.SoakReceiver.BootId = readiness.BootId;
+            CircleAI.Service.Droid.SoakReceiver.ConverseWhileDrafting = () => _ = Task.Run(RunConverseWhileDraftingAsync);
             CircleAI.Service.Droid.SoakReceiver.Quality = () => _ = Task.Run(async () =>
             {
                 // A FRESH MEMORY PER RUN, so "When is my clinic appointment?" is answered
@@ -627,6 +695,20 @@ public sealed partial class ServiceApplication : Application
             CircleAI.Service.Droid.SoakReceiver.KillWorker = supervisor.KillForTest;
             CircleAI.Service.Droid.SoakReceiver.AskOnce = (model, dir, engine, question, max, image, drafts, seed) =>
                 supervisor.AskOnceForTestAsync(model, dir, engine, question, max, CancellationToken.None, image, drafts, seed);
+            CircleAI.Service.Droid.SoakReceiver.Release = () => _ = Task.Run(async () =>
+            {
+                // THE REAL RELEASE PATH, the one OnTrimMemory drives: supervisor.ReleaseAsync ->
+                // WorkerConnection.ReleaseAsync (off the worker's binder thread, polled to done).
+                var since = DateTimeOffset.UtcNow;
+                global::Android.Util.Log.Info("CircleAI.Soak", "release check: letting the resident brain go, as memory pressure would");
+                try
+                {
+                    await supervisor.ReleaseAsync(CancellationToken.None).ConfigureAwait(false);
+                    global::Android.Util.Log.Info("CircleAI.Soak",
+                        $"release check: the brain was let go in {(DateTimeOffset.UtcNow - since).TotalMilliseconds:0} ms");
+                }
+                catch (Exception ex) { global::Android.Util.Log.Warn("CircleAI.Soak", "release check failed: " + ex.GetType().Name); }
+            });
 
             // THE REST OF S9'S CHECKS, FROM ADB (SoakReceiver): a picture the way the link sends one,
             // the log files read back, a brain pinned to be stepped down from, a model fetched as
@@ -668,12 +750,26 @@ public sealed partial class ServiceApplication : Application
                               .ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted),
                 null, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(15));
 
-            // THE BRAIN IN WAITING IS LOADED WHILE THE PHONE IS IDLE, where the engine builds its index, and the brain
-            // that answers comes back when the phone is picked up (InferenceSupervisor.SitWithTheBrainInWaitingAsync).
+            // THE INDEX IS BUILT ON THE DEEP SLOT (":inference2"), beside the floor - WHILE the person converses, not
+            // only when the phone is idle (the owner, 2026-12-05, "build concurrently too"; deepSlot: true makes
+            // BrainInWaiting.Sitting concurrent). The floor (RAM-fit, needs no index) builds none and just answers; the
+            // deep learns its index target the first time background work reaches it, then builds whenever it is not
+            // itself answering. Keeping the floor responsive while the deep runs flat out (the big-core split, the
+            // BrainHold throttle) and the P30 RAM fit are gate 2, measured on the device.
             _sitting = new System.Threading.Timer(_ =>
-                _ = supervisor.SitWithTheBrainInWaitingAsync(CancellationToken.None)
+                _ = deepSupervisor.SitWithTheBrainInWaitingAsync(CancellationToken.None)
                               .ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted),
                 null, TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(1));
+
+            // THE DEEP BRAIN'S FINISHED DELIVERABLES FOLD INTO AN IDLE GAP, no new turn needed (FoldInSpeaker /
+            // WakeTurn.FoldInPendingAsync): while a conversation is active and the floor is silent, a document the
+            // deep brain drafted while we talked is read into the gap rather than waiting as a turn. Cheap when
+            // nothing waits; the device judges its timing, audio focus and barge-in (the owner's "it folds into
+            // the conversation"). The turn-seam fold-in (WakeTurn/DeviceConversation) still catches the next turn.
+            _foldIn = new System.Threading.Timer(_ =>
+                _ = CircleAI.Assistant.Device.WakeTurn.FoldInPendingAsync(CancellationToken.None)
+                              .ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted),
+                null, TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(8));
 
             global::Android.Util.Log.Info("CircleAI.Asks", "request path ready: queue, readiness, supervised brain");
         }
@@ -685,6 +781,7 @@ public sealed partial class ServiceApplication : Application
 
     private System.Threading.Timer? _validation;
     private System.Threading.Timer? _sitting;
+    private System.Threading.Timer? _foldIn;
 
     private static long VersionCodeOf(global::Android.Content.Context context)
     {
@@ -1380,6 +1477,21 @@ public sealed partial class ServiceApplication : Application
                     // its rules read the verdicts - the rules in CatalogueHousekeeping:
                     // chat models only, never in favour of a model that has not loaded
                     // on this phone, and never the model the brain is running.
+                    // THE PROVEN FLOOR IS NEVER RECLAIMED (CapabilityLadder, the servable-floor
+                    // invariant). Reclaim used to keep back only the brain running right now; a
+                    // bigger brain that had merely LOADED here (Assessment.Proven = LoadedAt, which
+                    // an index-build load sets) could then supersede the small brain this phone has
+                    // actually ANSWERED with, leaving a 27B it cannot serve and no floor beneath it.
+                    // The best brain that has run here at a usable rate is kept whatever its rank.
+                    var floorTrials = CircleAI.SelfKnowledge.SelfModel.Current?.Trials()
+                        ?? (System.Collections.Generic.IReadOnlyList<CircleAI.Inference.Residency.ModelTrial>)
+                               System.Array.Empty<CircleAI.Inference.Residency.ModelTrial>();
+                    var installedChat = catalogue.AllAssessed()
+                        .Where(a => a.Installed && a.Entry.Modality == ModelModality.Chat)
+                        .Select(a => a.Entry)
+                        .ToList();
+                    var floorId = CircleAI.Inference.Residency.CapabilityLadder.BestKnownGood(installedChat, floorTrials);
+
                     var result = CircleAI.Inference.CatalogueBootstrap.Run(
                         catalogue,
                         CircleAI.Inference.DeviceModelAssessor.ForThisBuild(catalogue),
@@ -1387,7 +1499,9 @@ public sealed partial class ServiceApplication : Application
                         modelsDirectory: ModelStore.Path,
                         reclaimInferior: true,
                         keep: id => string.Equals(
-                            id, CircleAI.Device.CircleNeuronService.RunningModel, StringComparison.Ordinal));
+                                        id, CircleAI.Device.CircleNeuronService.RunningModel, StringComparison.Ordinal)
+                                    || (floorId is not null
+                                        && string.Equals(id, floorId, StringComparison.Ordinal)));
 
                     global::Android.Util.Log.Info("CircleAI.Setup",
                         $"catalogue: {result.Assessed} assessed, {result.Compatible} run on this device");
@@ -1791,6 +1905,72 @@ public sealed partial class ServiceApplication : Application
         catch (Exception ex)
         {
             CircleAI.Core.Logging.CircleLog.Error("Heal", "Wolverine is not running on this device", ex);
+        }
+    }
+
+    /// <summary>
+    /// The owner's two-minds scenario, driven on the real engine for a device check (SoakReceiver "converse-draft"):
+    /// the deep brain drafts a document (Background -> deep) WHILE the floor holds a conversation (Assistant -> floor),
+    /// and a CONVERSE-DRAFT PASS/FAIL line says whether the floor stayed responsive and the document was produced,
+    /// concurrently. Read under the tag CircleAI.Minds. PASS = every floor turn answered, the document produced, and
+    /// at least one turn overlapped the draft (the two minds actually ran at once).
+    /// </summary>
+    private static async Task RunConverseWhileDraftingAsync()
+    {
+        const string caller = "internal:converse-draft";
+        const string tag = "CircleAI.Minds";
+        if (CircleNeuronService.Asks is not { } asks)
+        {
+            global::Android.Util.Log.Warn(tag, "CONVERSE-DRAFT FAIL: no request path");
+            return;
+        }
+        try
+        {
+            var run = Guid.NewGuid().ToString("N")[..8];
+            // The document, on the deep brain (Background -> deep). It is NOT awaited yet: the conversation runs beside it.
+            var draft = asks.Submit(new CircleAI.Assistant.Requests.AskSubmission(
+                caller, $"cwd-{run}-doc", string.Empty, CircleAI.Assistant.Requests.AskLane.Background,
+                "Draft a short report on today's weather and what to wear.", "draft a short report", Spoken: true));
+            if (!draft.Accepted || draft.Record is null)
+            {
+                global::Android.Util.Log.Info(tag, $"CONVERSE-DRAFT FAIL: the draft was refused ({draft.Refusal})");
+                return;
+            }
+            global::Android.Util.Log.Info(tag, "CONVERSE-DRAFT: the deep brain is drafting; holding a conversation on the floor");
+
+            string[] turns = ["What time is it?", "What is the weather like?", "Remind me to call mum.", "Thank you."];
+            var answered = 0;
+            var overlapped = 0;
+            var worst = 0.0;
+            for (var i = 0; i < turns.Length; i++)
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                var t = asks.Submit(new CircleAI.Assistant.Requests.AskSubmission(
+                    caller, $"cwd-{run}-turn{i}", string.Empty, CircleAI.Assistant.Requests.AskLane.Assistant, turns[i], turns[i], Spoken: true));
+                var done = t.Accepted && t.Record is not null
+                    ? await asks.WaitAsync(caller, t.Record.Id, TimeSpan.FromSeconds(30), CancellationToken.None).ConfigureAwait(false)
+                    : null;
+                clock.Stop();
+                var ok = done?.State == CircleAI.Assistant.Requests.AskState.Succeeded;
+                if (ok) answered++;
+                worst = Math.Max(worst, clock.Elapsed.TotalSeconds);
+                var stillDrafting = asks.Status(caller, draft.Record.Id) is { IsFinal: false };
+                if (stillDrafting) overlapped++;
+                global::Android.Util.Log.Info(tag, string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                    $"CONVERSE-DRAFT: turn {i + 1}/{turns.Length} \"{turns[i]}\" {(ok ? "answered" : "FAILED")} in {clock.Elapsed.TotalSeconds:0.0}s; draft {(stillDrafting ? "still writing" : "done")}"));
+            }
+
+            // Let the document finish on its own terms, after the conversation.
+            var doc = await asks.WaitAsync(caller, draft.Record.Id, TimeSpan.FromMinutes(10), CancellationToken.None).ConfigureAwait(false);
+            var docOk = doc?.State == CircleAI.Assistant.Requests.AskState.Succeeded;
+            var docLen = docOk ? doc!.Text?.Length ?? 0 : 0;
+            var pass = answered == turns.Length && docOk && overlapped > 0;
+            global::Android.Util.Log.Info(tag, string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"CONVERSE-DRAFT {(pass ? "PASS" : "FAIL")}: floor {answered}/{turns.Length} answered (worst {worst:0.0}s), {overlapped} turn(s) overlapped the draft, document {(docOk ? $"{docLen} chars" : doc?.State.ToString() ?? "missing")}"));
+        }
+        catch (Exception ex)
+        {
+            global::Android.Util.Log.Warn(tag, "CONVERSE-DRAFT error: " + ex);
         }
     }
 

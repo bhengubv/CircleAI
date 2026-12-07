@@ -94,6 +94,66 @@ public static class CapabilityLadder
     }
 
     /// <summary>
+    /// Whether this device has actually run <paramref name="modelId"/> here at a usable
+    /// rate - a <see cref="TrialOutcome.Loaded"/> trial of at least
+    /// <see cref="UselesslySlowTokensPerSecond"/>. Evidence it SERVED, as against
+    /// <c>Assessment.Proven</c>, which is only that it once LOADED (an index-build load
+    /// sets that) and says nothing about whether it answered within what this phone gives it.
+    /// </summary>
+    public static bool HasServed(string modelId, IReadOnlyList<ModelTrial> trials)
+    {
+        ArgumentNullException.ThrowIfNull(trials);
+        if (string.IsNullOrWhiteSpace(modelId)) return false;
+
+        return trials.Any(t => t.ModelId.Equals(modelId, StringComparison.OrdinalIgnoreCase)
+                               && t.Worked && t.TokensPerSecond >= UselesslySlowTokensPerSecond);
+    }
+
+    /// <summary>
+    /// A brain to answer with on a phone that has proven nothing yet (<see cref="BestKnownGood"/> is null): the
+    /// smallest installed one this device could keep whole in RAM and that nothing here has ruled out, or null when
+    /// there already is a floor, or none fits.
+    /// </summary>
+    /// <param name="candidates">What could be run at all - already filtered for bytes-present and refusal/kill.</param>
+    /// <param name="trials">Everything this device has attempted.</param>
+    /// <param name="probe">The device as it is right now.</param>
+    /// <param name="fitsInRam">
+    /// Whether the device can hold the whole of a model in RAM (ModelFit.CouldKeepInRam) - so it is warm and answers
+    /// at once, with no index to wait on. Passed in rather than called, so this stays pure and testable with no device.
+    /// </param>
+    /// <remarks>
+    /// THE COLD START, AND ONLY THE COLD START. <see cref="BestKnownGood"/> is the floor once anything has served
+    /// here; until then a brand-new phone has no floor, and the brain it chose may be one that reads from flash and
+    /// waits on its index (BrainInWaiting) - so the honest answer is "still setting up" with a servable brain sitting
+    /// unused on disk. This offers that brain instead: a RAM-fit one answers now, AND the act of answering records its
+    /// first trial (SelfModel.LearnSpeed), so the NEXT ask has a real floor from <see cref="BestKnownGood"/> and never
+    /// comes here again. The smallest rung, like <see cref="NextToTry"/> on a floorless phone: least likely to be
+    /// killed while the phone is still unproven, and the climb promotes from it. A brain already measured too slow or
+    /// killed twice here is still excluded (<see cref="IsWorthAttempting"/>); a flash-read brain is never offered,
+    /// because waiting on an index is the very thing a cold start cannot afford.
+    /// </remarks>
+    public static string? ColdStartFloor(
+        IReadOnlyList<ModelEntry> candidates,
+        IReadOnlyList<ModelTrial> trials,
+        DeviceProbe probe,
+        Func<ModelEntry, bool> fitsInRam)
+    {
+        ArgumentNullException.ThrowIfNull(candidates);
+        ArgumentNullException.ThrowIfNull(trials);
+        ArgumentNullException.ThrowIfNull(probe);
+        ArgumentNullException.ThrowIfNull(fitsInRam);
+
+        // There is a floor already: this is not a cold start, and BestKnownGood is the answer, not this.
+        if (BestKnownGood(candidates, trials) is not null) return null;
+
+        return candidates
+            .Where(m => fitsInRam(m))
+            .Where(m => IsWorthAttempting(m.Name, trials, probe))
+            .OrderBy(m => m.QualityRank)        // the smallest rung first, the same caution as NextToTry
+            .FirstOrDefault()?.Name;
+    }
+
+    /// <summary>
     /// The next model worth attempting, or null when this device has settled.
     /// </summary>
     /// <param name="candidates">

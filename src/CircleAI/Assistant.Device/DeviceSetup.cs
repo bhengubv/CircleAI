@@ -94,10 +94,24 @@ public sealed class DeviceSetup : ISetup
     public static Func<string, bool> NotOfferedHere(IModelCatalog? catalogue)
         => CircleAI.Inference.ModelOffer.NotWorthOffering(catalogue, DeclinedModels.Is);
 
-    /// <summary>Models that have loaded on this device, judged against <paramref name="catalogue"/>.</summary>
+    /// <summary>
+    /// Models this device has actually SERVED on - run here at a usable rate - as against ones
+    /// it merely LOADED once (<c>Assessment.Proven</c>, which an index-build load sets). The
+    /// first-run done-gate counts a present brain as "the phone has a brain" only when it has
+    /// served, so a 27B that only ever loaded for its index does not suppress fetching a small
+    /// floor the phone can answer on (CapabilityLadder, the servable-floor invariant). The
+    /// catalogue is no longer read - the evidence is the device's own trials - but the
+    /// parameter stays for the two call sites below.
+    /// </summary>
     public static Func<string, bool> ProvenHere(IModelCatalog? catalogue) => id =>
     {
-        try { return catalogue?.Assessment(id)?.Proven == true; }
+        try
+        {
+            var trials = CircleAI.SelfKnowledge.SelfModel.Current?.Trials()
+                ?? (System.Collections.Generic.IReadOnlyList<CircleAI.Inference.Residency.ModelTrial>)
+                       System.Array.Empty<CircleAI.Inference.Residency.ModelTrial>();
+            return CircleAI.Inference.Residency.CapabilityLadder.HasServed(id, trials);
+        }
         catch { return false; }
     };
 

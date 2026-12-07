@@ -277,7 +277,11 @@ public sealed record TourStep(string Title, string Body, string? Action, string?
 /// the way a finished download leaves a clean census and no bar.
 /// </para>
 /// </remarks>
-public sealed record IndexProgress(int Percent, string Line, bool OnHold, string? HoldReason);
+/// <param name="Failed">
+/// True when the optimise finished but did not pass its check, so it cannot be used on this phone (the engine's fault,
+/// not the phone's) - a smaller brain answers. The card shows <paramref name="Line"/> in place of a bar, not "0%".
+/// </param>
+public sealed record IndexProgress(int Percent, string Line, bool OnHold, string? HoldReason, bool Failed = false);
 
 /// <summary>What first run needs, and how to do it.</summary>
 public interface ISetup

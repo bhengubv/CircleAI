@@ -38,7 +38,14 @@ public static class ProcessRole
         catch { return string.Empty; }
     }
 
-    /// <summary>Whether this is the ":inference" process.</summary>
-    public static bool IsInferenceProcess() =>
-        CurrentProcessName().EndsWith(":inference", StringComparison.Ordinal);
+    /// <summary>Whether this is a brain-worker process - the floor's ":inference" or the deep brain's ":inference2".</summary>
+    public static bool IsInferenceProcess()
+    {
+        var p = CurrentProcessName();
+        return p.EndsWith(":inference", StringComparison.Ordinal) || p.EndsWith(":inference2", StringComparison.Ordinal);
+    }
+
+    /// <summary>Whether this is the deep brain's ":inference2" process (the second concurrent mind).</summary>
+    public static bool IsDeepInferenceProcess() =>
+        CurrentProcessName().EndsWith(":inference2", StringComparison.Ordinal);
 }

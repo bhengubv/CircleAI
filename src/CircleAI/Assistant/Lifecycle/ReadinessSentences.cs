@@ -30,6 +30,9 @@ public static class ReadinessSentences
     public static string Indexing(int percent) =>
         string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Until indexing is complete AI is functioning at {System.Math.Clamp(percent, 0, 100)}%.");
 
+    /// <summary>The brain's index finished but did not pass its check: it cannot be optimised on this phone (the engine's fault, not the phone's), so a smaller brain answers.</summary>
+    public const string IndexUnusable = "This phone couldn't finish optimising its best brain, so it's answering on a smaller one.";
+
     /// <summary>The sentence for a component's state.</summary>
     public static string For(ComponentState state) => state.Phase switch
     {

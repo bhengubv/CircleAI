@@ -37,6 +37,9 @@ public sealed class SoakReceiver : BroadcastReceiver
     /// <summary>Starts a quality run and returns when it is under way. Set by the service's startup.</summary>
     public static Action? Quality { get; set; }
 
+    /// <summary>Runs the owner's two-minds scenario (converse while the deep brain drafts a document) on the real engine. Set by the service's startup.</summary>
+    public static Action? ConverseWhileDrafting { get; set; }
+
     /// <summary>This process's boot id, for restart detection. Set by the service's startup.</summary>
     public static string BootId { get; set; } = string.Empty;
 
@@ -56,6 +59,13 @@ public sealed class SoakReceiver : BroadcastReceiver
             case "quality":
                 Quality?.Invoke();
                 break;
+            case "converse-draft":
+                // THE OWNER'S SCENARIO, ON THE REAL ENGINE: the deep brain drafts a document while the floor holds a
+                // conversation - proof that two minds run at once on this phone. Logs CONVERSE-DRAFT PASS/FAIL (and a
+                // line per turn) under the tag CircleAI.Minds.
+                //   ... --es do converse-draft
+                ConverseWhileDrafting?.Invoke();
+                break;
             case "ask":
                 // ONE QUESTION THROUGH THE QUEUE, so a fault can be injected while it runs - with
                 // "--ez tools true", as an app's tool turn comes (OPEN-GAPS A16).
@@ -67,6 +77,19 @@ public sealed class SoakReceiver : BroadcastReceiver
                 // low-memory killer or a native abort would, and watch the question in
                 // flight come back and be answered.
                 KillWorker?.Invoke();
+                break;
+            case "release":
+                // THE MEMORY-PRESSURE RELEASE, ON DEMAND: let the resident brain go the way
+                // OnTrimMemory does when the phone is tight and nothing is being answered, but
+                // injectable WHILE an answer is in flight, to prove it no longer hangs. Fire a
+                // long question first, then this a moment later:
+                //   ... --es do engine --ei max 256     (or --es do ask --es text "...")
+                //   ... --es do release
+                // The release used to run on the worker's binder thread and park it on the
+                // one-answer semaphore the running answer held; now it runs off that thread and
+                // the caller polls, so the answer keeps streaming while the brain is let go. The
+                // "release check:" line says how long the let-go took.
+                Release?.Invoke();
                 break;
             case "bench":
                 // THE C# ENGINE'S KERNELS, TIMED IN THIS PROCESS'S OWN RUNTIME (S0.2): the
@@ -286,6 +309,9 @@ public sealed class SoakReceiver : BroadcastReceiver
 
     /// <summary>Ends the inference process (developer fault injection). Set by the service's startup.</summary>
     public static Action? KillWorker { get; set; }
+
+    /// <summary>Forces a release of the resident brain, the way memory pressure does (the release-under-load check). Set by the service's startup.</summary>
+    public static Action? Release { get; set; }
 
     /// <summary>Submits one question as the adb caller, tools allowed or not. Set by the service's startup.</summary>
     public static Action<string, bool, bool>? Ask { get; set; }

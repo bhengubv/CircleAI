@@ -27,7 +27,7 @@ namespace CircleAI.Service.Droid.Inference;
 
 /// <summary>Hosts the model in the ":inference" process; driven by <see cref="WorkerConnection"/>.</summary>
 [Service(Name = "ai.circle.InferenceWorkerService", Process = ":inference", Exported = false)]
-public sealed class InferenceWorkerService : global::Android.App.Service
+public class InferenceWorkerService : global::Android.App.Service
 {
     private const string Tag = "CircleAI.Worker";
 

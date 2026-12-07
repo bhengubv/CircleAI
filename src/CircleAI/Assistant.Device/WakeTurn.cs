@@ -834,6 +834,39 @@ public static class WakeTurn
         return _session;
     }
 
+    /// <summary>Whether a spoken conversation is active now - somebody spoke with the assistant in the last couple of
+    /// minutes - so the deep brain's finished work may be folded into a gap rather than waiting for the next turn.</summary>
+    public static bool InConversation => DateTimeOffset.UtcNow - _lastSpoken < TimeSpan.FromMinutes(2);
+
+    private static int _foldingIn;
+
+    /// <summary>
+    /// Fold the deep brain's finished deliverables into an IDLE gap - no new turn needed (<see cref="FoldInSpeaker"/>):
+    /// spoken only while a conversation is active (<see cref="InConversation"/>) and the floor is silent
+    /// (<see cref="CircleAI.Voice.OutLoud"/>), through a short-lived track of its own, stopping the moment the person
+    /// starts talking. The voice is built per turn on a phone, so this builds one for the fold-in. Called on a clock by
+    /// the service; does nothing when nothing waits. ON-DEVICE: its timing, audio focus and barge-in are the P30's to judge.
+    /// </summary>
+    public static async Task FoldInPendingAsync(CancellationToken ct)
+    {
+        if (Speech is not { } speech || !FoldInChannel.HasPending) return;
+        if (System.Threading.Interlocked.Exchange(ref _foldingIn, 1) != 0) return;   // one fold-in at a time
+        try
+        {
+            await FoldInSpeaker.TryFoldInAsync(
+                mayFoldInNow: () => InConversation && !CircleAI.Voice.OutLoud.Now,
+                speak: async (text, tok) =>
+                {
+                    var pcm = await speech.SpeakAsync(text, null, tok).ConfigureAwait(false);
+                    await using var speaker = new AndroidSpeechStream(LinkAudioFormat.SampleRate);
+                    await speaker.WriteAsync(pcm, tok).ConfigureAwait(false);
+                },
+                ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) { Log.Warn(Tag, "fold-in: " + ex.GetType().Name + " " + ex.Message); }
+        finally { System.Threading.Interlocked.Exchange(ref _foldingIn, 0); }
+    }
+
     private static async Task<string?> AskThroughQueueAsync(
         CircleAI.Assistant.Requests.IAskFront front, string question, SpokenReply mouth, SpokenTurnClock turn, CancellationToken ct)
     {
@@ -868,6 +901,17 @@ public static class WakeTurn
         // play (WarmAsync/RenderAsync), not the queue's ~0.8 s poll. It leads even a fast answer (always-
         // ack, as the app's "One moment." does). The brain this path asks is the worker's, not
         // CircleNeuronService.Node, so a warm turn is the rule: "Let me think.", one cached sentence.
+        // FOLD IN THE DEEP BRAIN'S FINISHED WORK AT THIS SEAM: the person has stopped and the floor has not begun
+        // (ConcurrentMinds.MayFoldInNow), so a document the deep brain drafted while we talked is read into the
+        // conversation now, ahead of this turn's answer, rather than waiting as a turn of its own (the owner:
+        // "it folds into the conversation").
+        if (FoldInChannel.HasPending
+            && ConcurrentMinds.MayFoldInNow(new MindsNow(FloorSpeaking: CircleAI.Voice.OutLoud.Now, DeepWorking: true, CallerSpeaking: false)))
+        {
+            foreach (var delivered in FoldInChannel.Drain())
+                mouth.Push(delivered + "\n");
+        }
+
         mouth.Push(AssistantPersona.Thinking + "\n");
 
         while (!ct.IsCancellationRequested)

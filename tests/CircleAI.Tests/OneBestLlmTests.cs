@@ -378,10 +378,16 @@ public sealed class OneBestLlmTests : IDisposable
             Start();
             Assert.True(Directory.Exists(Path.Combine(models, TwoB)), "the 27B's index is complete but it has never answered here, and the brain that answers was removed for it");
 
-            // It has answered here (its speed measured on this phone): now the 2B is the old LLM.
+            // It has answered, but at under a token a second (0.3): a word every ~3 s is not taking over, so the 2B
+            // the phone answers on stays (CapabilityLadder's serve floor, >= 1 tok/s).
             _measured[TwentySevenB] = 0.3;
             Start();
-            Assert.False(Directory.Exists(Path.Combine(models, TwoB)), "the 27B's index is complete and it has answered here, and the old LLM is still in the store");
+            Assert.True(Directory.Exists(Path.Combine(models, TwoB)), "the 27B answered only at 0.3 tok/s - not taking over - and the brain that answers was removed");
+
+            // It has answered here at a usable rate: now the 2B is the old LLM.
+            _measured[TwentySevenB] = 1.5;
+            Start();
+            Assert.False(Directory.Exists(Path.Combine(models, TwoB)), "the 27B's index is complete and it has answered here usably, and the old LLM is still in the store");
             Assert.True(Directory.Exists(Path.Combine(models, TwentySevenB)));
             Assert.False(cat.IsInstalled(TwoB));
             Assert.True(cat.IsInstalled(TwentySevenB));
@@ -1004,7 +1010,8 @@ public sealed class OneBestLlmTests : IDisposable
 
     // "A replacement proves itself first." A complete index says the work is done, not that the brain it serves loads and
     // answers on this phone: that P30 ended two loads of the 27B at the three minutes a load's step is allowed. The brain
-    // has taken over once it has answered here; until then what it would replace stays.
+    // has taken over once it has answered here at a usable rate (>= 1 tok/s, CapabilityLadder's serve floor); until then
+    // what it would replace stays. A complete index that then decodes a word every few seconds has not taken over.
     [Fact]
     public void A_brain_that_waited_on_its_index_has_taken_over_once_it_has_answered_here()
     {
@@ -1013,10 +1020,11 @@ public sealed class OneBestLlmTests : IDisposable
         var two = _registry.GetLatestModel(TwoB)!;
         var complete = new IndexingStatus(71, 71, 969);
 
-        Assert.False(BrainInWaiting.HasTakenOver(best, phone, new IndexingStatus(70, 71), 0.3));   // the check is still to run
-        Assert.False(BrainInWaiting.HasTakenOver(best, phone, new IndexingStatus(71, 71, 250), 0.3));   // and this one failed it
+        Assert.False(BrainInWaiting.HasTakenOver(best, phone, new IndexingStatus(70, 71), 2.0));   // the check is still to run
+        Assert.False(BrainInWaiting.HasTakenOver(best, phone, new IndexingStatus(71, 71, 250), 2.0));   // and this one failed it
         Assert.False(BrainInWaiting.HasTakenOver(best, phone, complete, null));                    // complete, never answered
-        Assert.True(BrainInWaiting.HasTakenOver(best, phone, complete, 0.3));                      // complete, and it answers
+        Assert.False(BrainInWaiting.HasTakenOver(best, phone, complete, 0.3));                     // complete, but a word every ~3 s is not taking over
+        Assert.True(BrainInWaiting.HasTakenOver(best, phone, complete, 2.0));                       // complete, and answering at a usable rate: taken over
 
         // A brain the phone keeps in RAM waited on nothing, and one kept in RAM by its engine likewise.
         Assert.True(BrainInWaiting.HasTakenOver(two, phone, null, null));

@@ -24,6 +24,7 @@ public sealed class WorkerConnection : IAsyncDisposable
 
     private readonly Context _context;
     private readonly Action<string> _log;
+    private readonly Type _workerService;
     private readonly object _gate = new();
     private Connection? _connection;
     private IBinder? _binder;
@@ -35,11 +36,15 @@ public sealed class WorkerConnection : IAsyncDisposable
     private AnsweringBrain? _working;
     private bool _disposed;
 
-    /// <summary>A connection over this app's context.</summary>
-    public WorkerConnection(Context context, Action<string>? log = null)
+    /// <summary>A connection over this app's context to a worker process (the floor's by default).</summary>
+    /// <param name="context">The app context to bind from.</param>
+    /// <param name="log">Where a text-free line goes.</param>
+    /// <param name="workerService">The worker service type to bind - which process it runs in; the floor's (<see cref="InferenceWorkerService"/>) when null.</param>
+    public WorkerConnection(Context context, Action<string>? log = null, Type? workerService = null)
     {
         _context = context.ApplicationContext ?? context;
         _log = log ?? (line => global::Android.Util.Log.Info(Tag, line));
+        _workerService = workerService ?? typeof(InferenceWorkerService);
     }
 
     /// <summary>The worker's process id, while bound.</summary>
@@ -79,8 +84,16 @@ public sealed class WorkerConnection : IAsyncDisposable
                 {
                     _connecting = new TaskCompletionSource<IBinder>(TaskCreationOptions.RunContinuationsAsynchronously);
                     _connection = new Connection(this);
-                    var intent = new Intent(_context, typeof(InferenceWorkerService));
-                    if (!_context.BindService(intent, _connection, Bind.AutoCreate | Bind.Important))
+                    var intent = new Intent(_context, _workerService);
+                    // THE DEEP SLOT IS THE SACRIFICIAL ONE: it binds BIND_WAIVE_PRIORITY so the low-memory
+                    // killer reaps it first (oom_score_adj 925) and leaves the floor + service (BIND_IMPORTANT,
+                    // ~100) standing; the deep reloads and resumes. A gentler "service band" adj would be nicer,
+                    // but an app cannot write its own /proc/self/oom_score_adj (SELinux denies it), so this bind
+                    // flag is the only lever Android gives and WAIVE_PRIORITY's cached band is its lowest.
+                    var flags = _workerService == typeof(DeepInferenceWorkerService)
+                        ? Bind.AutoCreate | Bind.WaivePriority
+                        : Bind.AutoCreate | Bind.Important;
+                    if (!_context.BindService(intent, _connection, flags))
                     {
                         _connecting = null;
                         throw new WorkerDiedException(Death(WorkPhase.Startup));
