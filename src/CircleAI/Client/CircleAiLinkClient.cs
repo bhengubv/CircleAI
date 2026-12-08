@@ -314,6 +314,8 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
     /// <param name="question">The question alone, when <paramref name="message"/> was composed.</param>
     /// <param name="sessionId">This app's conversation id.</param>
     /// <param name="spoken">The answer will be read aloud.</param>
+    /// <param name="lane">Which queue, and so which mind: <see cref="CircleAI.Assistant.Requests.AskLane.Background"/>
+    /// routes to the deep slot (SlottedAskFront), so a deliverable drafts beside the live floor conversation.</param>
     /// <param name="partial">Called with the whole answer so far, each time it grows.</param>
     /// <param name="clientRequestId">Pass the id of an ask this app already submitted to pick it up again.</param>
     /// <param name="ct">Stops following; the ask is withdrawn.</param>
@@ -324,7 +326,9 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
     /// </remarks>
     public async Task<LinkTurnReply> AskDurablyAsync(
         string message, string? question, string sessionId, bool spoken = false,
-        Action<string>? partial = null, string? clientRequestId = null, CancellationToken ct = default)
+        Action<string>? partial = null, string? clientRequestId = null,
+        CircleAI.Assistant.Requests.AskLane lane = CircleAI.Assistant.Requests.AskLane.Foreground,
+        CancellationToken ct = default)
     {
         if (await ProtocolAsync(ct).ConfigureAwait(false) < 2)
             return await AskAsync(sessionId, message, agentic: false, ct).ConfigureAwait(false);
@@ -334,7 +338,7 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
         LinkAskView? view = null;
         while (view is null)
         {
-            var submitted = await SubmitAskAsync(rid, sessionId, message, question, spoken: spoken, ct: ct).ConfigureAwait(false);
+            var submitted = await SubmitAskAsync(rid, sessionId, message, question, lane: lane, spoken: spoken, ct: ct).ConfigureAwait(false);
             if (submitted.Ok && submitted.Rows.Count > 0) { view = LinkAskRows.ReadAsk(submitted.Rows[0]); break; }
             if (submitted.Error == "unknown verb")
             {

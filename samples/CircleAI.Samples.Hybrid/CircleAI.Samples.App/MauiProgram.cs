@@ -69,6 +69,15 @@ public static class MauiProgram
             new CircleAI.Client.LinkedVoiceHost(
                 (CircleAI.Client.LinkedBrain)sp.GetRequiredService<IBrain>()));
         builder.Services.AddSingleton<IDeviceFacts>(sp => new Services.ServiceDeviceFacts((CircleAI.Client.LinkedBrain)sp.GetRequiredService<IBrain>()));
+        // THE DEEP BRAIN, REACHABLE FROM A SCREEN AT LAST. A deliverable the person is not
+        // waiting on in the moment - "write this up as a document" - runs on the deep slot
+        // beside the live conversation: IDrafts submits a Background-lane ask, which
+        // SlottedAskFront routes to the deep. It was wired end to end and had NO CALLER -
+        // every typed turn went to the floor and nothing a person could press reached the
+        // deep - which is this repo's commonest defect, a capability with no way in. The
+        // chat's Draft control is that way in; LinkedBrain is first-party, so the Background
+        // ask is authorized rather than quietly downgraded to the floor.
+        builder.Services.AddSingleton<IDrafts>(sp => (CircleAI.Client.LinkedBrain)sp.GetRequiredService<IBrain>());
         builder.Services.AddSingleton<IAppPairing, Services.ServiceAppPairing>();
         builder.Services.AddSingleton<ISpokenLanguage, StoredSpokenLanguage>();
         // THE BRAIN IS NOT IN THIS APP ANY MORE. It was DeviceBrain, which loads a

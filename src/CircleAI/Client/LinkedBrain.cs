@@ -34,7 +34,7 @@ namespace CircleAI.Client;
 /// consent check, and a brain that re-bound per question would pay both on every
 /// turn. A dropped service simply fails the next call and rebinds on the one after.
 /// </remarks>
-public sealed class LinkedBrain : IBrain, IDisposable
+public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
 {
     private readonly Context _context;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -158,6 +158,58 @@ public sealed class LinkedBrain : IBrain, IDisposable
         else if (text.Length > streamed.Length && text.StartsWith(streamed, StringComparison.Ordinal))
             token?.Invoke(text[streamed.Length..]);
         return text;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// THE DEEP BRAIN, AS A BACKGROUND ASK. The same durable record and the same streaming
+    /// as a typed turn (see <see cref="AskAsync(string, Action{string}?, CancellationToken)"/>) -
+    /// the only difference is the LANE, which the service reads to route the work to the deep
+    /// slot (SlottedAskFront) instead of the floor. Journalled like any ask, so a draft that
+    /// finishes while the app is away is still collected on the way back
+    /// (<see cref="CollectUnseenAsync"/>), and left side-effect-free (the service's default)
+    /// so a kill mid-draft resumes rather than being lost.
+    /// </remarks>
+    public async Task<string> DraftAsync(string instruction, Action<string>? onFragment = null, CancellationToken ct = default)
+    {
+        Trace("draft: connecting");
+        var client = await ConnectAsync(ct).ConfigureAwait(false);
+        if (client is null) { Trace("draft: NOT CONNECTED"); return NotLinked(); }
+
+        // THE ONLY DIFFERENCE FROM A TYPED TURN IS THE LANE. Background is what
+        // SlottedAskFront routes to the deep slot; everything else - the record, the
+        // streaming, the journal that survives a kill - is the shared ask path.
+        Trace("draft: submitting (background -> deep)");
+        var streamed = string.Empty;
+        var rid = Guid.NewGuid().ToString("N");
+        Journal(add: new PendingAsk(rid, instruction, DateTimeOffset.UtcNow));
+        var reply = await client.AskDurablyAsync(
+            instruction, CircleAI.Assistant.Recalling.Question(instruction), _session, spoken: false,
+            clientRequestId: rid,
+            partial: text =>
+            {
+                if (text.Length <= streamed.Length || !text.StartsWith(streamed, StringComparison.Ordinal)) return;
+                var delta = text[streamed.Length..];
+                streamed = text;
+                onFragment?.Invoke(delta);
+            },
+            lane: CircleAI.Assistant.Requests.AskLane.Background,
+            ct: ct).ConfigureAwait(false);
+        Trace($"draft: replied ok={reply.Ok} error={reply.Error ?? "-"} len={(reply.Reply ?? string.Empty).Length} streamed={streamed.Length}");
+        Journal(remove: rid);
+
+        if (!reply.Ok)
+        {
+            var why = reply.Error ?? "CircleAI could not draft that.";
+            onFragment?.Invoke(why);
+            return why;
+        }
+
+        var whole = reply.Reply ?? string.Empty;
+        if (streamed.Length == 0) onFragment?.Invoke(whole);
+        else if (whole.Length > streamed.Length && whole.StartsWith(streamed, StringComparison.Ordinal))
+            onFragment?.Invoke(whole[streamed.Length..]);
+        return whole;
     }
 
     /// <inheritdoc />

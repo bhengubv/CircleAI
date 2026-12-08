@@ -328,3 +328,86 @@
 .mic:active { background: var(--press); }
 
 .mic:disabled { opacity: 0.45; cursor: default; }
+
+/*
+    THE DEEP BRAIN'S ROW. Send goes to the floor and answers now; this goes to the deep,
+    which drafts beside the conversation. Its own line above the composer, like the probe
+    row, so it never crowds the box. Dashed rather than solid, because the deep is the
+    quieter, slower mind working in the background, not the one you are talking to.
+*/
+.deeprow {
+    display: flex;
+    padding: 0 12px 8px;
+}
+
+.deep {
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    flex: 1;
+    min-width: 0;
+    text-align: center;
+    color: var(--brand-blue);
+    background: transparent;
+    border: 1px dashed var(--brand-blue);
+    border-radius: 999px;
+    padding: 11px 6px;
+    cursor: pointer;
+}
+
+.deep:disabled { opacity: 0.45; cursor: default; }
+
+/*
+    THE DELIVERABLE, AS ITS OWN THING — not a bubble in the conversation. The chat bubbles
+    are the floor answering now; this card is the deep writing something to keep. Dashed to
+    match its button, and scrollable because a document is longer than a reply. It sits
+    above the composer so the box, and the floor, stay reachable while it fills in.
+*/
+.draft-card {
+    margin: 0 12px 8px;
+    padding: 11px 13px;
+    background: var(--surface);
+    border: 1px dashed var(--brand-blue);
+    border-radius: 14px;
+    max-height: 40vh;
+    overflow-y: auto;
+}
+
+.draft-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.draft-tag {
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: var(--brand-blue);
+}
+
+.draft-x {
+    font-size: 13px;
+    line-height: 1;
+    color: var(--ink-soft);
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+    padding: 2px 4px;
+}
+
+.draft-of {
+    font-size: 12.5px;
+    color: var(--ink-soft);
+    margin-bottom: 6px;
+}
+
+.draft-body {
+    font-size: 15.5px;
+    line-height: 1.3;
+    color: var(--ink);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}

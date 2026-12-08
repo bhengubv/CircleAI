@@ -16,6 +16,10 @@
 @* Long-term memory, so the typed path answers with what it already knows. *@
 @inject IRemembers Remembers
 @inject NavigationManager Nav
+@* OPTIONAL ON PURPOSE - resolved, not injected (the pattern Home uses for IDeviceFacts).
+   The deep brain is a second slot the on-device app has and a browser does not, so a head
+   that registers no IDrafts simply does not draw the Draft control. *@
+@inject IServiceProvider Provider
 
 <div class="chat">
     @*
@@ -235,6 +239,58 @@
         _busy still gates, because that one is about THIS app having a turn in
         flight, which is a real reason to wait.
     *@
+    @*
+        THE DELIVERABLE, AS ITS OWN THING — not a turn in the conversation. The bubbles
+        above are the FLOOR answering now; this card is the DEEP brain writing something to
+        keep, beside the chat. Kept out of the turns list on purpose: the two minds read as
+        two, and the draft streaming while the floor answers never shifts a bubble under it.
+    *@
+    @if (_drafting || _draftText.Length > 0)
+    {
+        <div class="draft-card">
+            <div class="draft-head">
+                <span class="draft-tag">@(_drafting ? "Drafting a document beside you…" : "Draft")</span>
+                @if (!_drafting)
+                {
+                    <button class="draft-x" @onclick="DismissDraft" aria-label="Dismiss the draft">✕</button>
+                }
+            </div>
+            @if (_draftOf.Length > 0)
+            {
+                <div class="draft-of">@_draftOf</div>
+            }
+            <div class="draft-body">
+                @if (_draftText.Length == 0 && _drafting)
+                {
+                    <span class="typing" role="status" aria-label="Drafting">
+                        <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+                    </span>
+                }
+                else
+                {
+                    @_draftText
+                }
+            </div>
+        </div>
+    }
+
+    @*
+        THE WAY IN TO THE DEEP BRAIN, and the only one. Send (in the composer) puts the
+        typed words to the FLOOR — the resident model that answers now. This puts the same
+        words to the DEEP brain as a deliverable: it drafts on its own slot, and does NOT
+        take the composer (it never sets _busy), so a conversation on the floor carries on
+        while it writes. Drawn only where the head has a deep slot to reach.
+    *@
+    @if (_drafts is not null)
+    {
+        <div class="deeprow">
+            <button class="deep" @onclick="DraftOnDeep"
+                    disabled="@(_drafting || _draft.Trim().Length == 0)">
+                @(_drafting ? "Drafting a document…" : "✍ Draft a document on the deep brain")
+            </button>
+        </div>
+    }
+
     <div class="composer">
         <div class="composer-field">
             @* Same as the CV answer box: a controlled value re-applied on
@@ -276,8 +332,29 @@
     bool _ready;
     bool _busy;
 
+    /// <summary>The deep brain, when this head has one; null on a browser. Resolved, not injected.</summary>
+    IDrafts? _drafts;
+
+    /// <summary>
+    /// A deliverable is drafting on the deep slot. SEPARATE FROM <see cref="_busy"/> on
+    /// purpose: _busy gates Send because the floor answers one turn at a time, but a draft
+    /// runs on the OTHER mind, so the composer must stay live — talking to the floor while
+    /// the deep writes is the whole reason this control exists.
+    /// </summary>
+    bool _drafting;
+
+    /// <summary>The draft as it is written, streamed from the deep; empty when there is none.</summary>
+    string _draftText = "";
+
+    /// <summary>What the current draft is of, shown above it.</summary>
+    string _draftOf = "";
+
     protected override async Task OnInitializedAsync()
     {
+        // The deep brain is optional per head — resolved, not injected, so a browser that
+        // registers none renders without the Draft control rather than refusing to render.
+        _drafts = Provider.GetService(typeof(IDrafts)) as IDrafts;
+
         var state = await Brain.StateAsync();
         _ready = state.Ready;
 
@@ -398,6 +475,52 @@
             if (string.IsNullOrWhiteSpace(_turns[at].Text)) _turns.RemoveAt(at);
             _busy = false;
         }
+    }
+
+    /// <summary>Draft what is in the box on the DEEP brain, beside the conversation.</summary>
+    /// <remarks>
+    /// THE SECOND MIND, FROM A SCREEN. Send asks the floor and answers now; this asks the
+    /// deep for a deliverable, which the service routes to its own slot (Background lane →
+    /// SlottedAskFront). It deliberately does NOT set <see cref="_busy"/>: the composer stays
+    /// live, so the person keeps talking to the floor while the deep writes — which is the
+    /// whole reason the trigger exists. The draft streams into its own card, never the turns
+    /// list, so the two flows cannot shift a bubble under each other.
+    /// </remarks>
+    async Task DraftOnDeep()
+    {
+        if (_drafts is null) return;
+        var text = _draft.Trim();
+        if (text.Length == 0 || _drafting) return;
+
+        _draftOf = text;
+        _draftText = "";
+        _draft = "";
+        _drafting = true;
+
+        try
+        {
+            await _drafts.DraftAsync(text, fragment =>
+            {
+                _draftText = Strip(_draftText + fragment);
+                InvokeAsync(StateHasChanged);
+            });
+        }
+        catch (Exception ex)
+        {
+            _draftText = Trouble.Say(ex);
+        }
+        finally
+        {
+            _drafting = false;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    /// <summary>Clear a finished draft off the screen.</summary>
+    void DismissDraft()
+    {
+        _draftText = "";
+        _draftOf = "";
     }
 
     string? LastReply => _turns.LastOrDefault(t => !t.Mine)?.Text;
