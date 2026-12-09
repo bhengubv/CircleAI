@@ -233,8 +233,40 @@ public sealed class DeviceModelAssessor : IModelAssessor
     {
         var set = new HashSet<ModelEngine> { ModelEngine.Mnn, ModelEngine.Managed };
         if (LlamaGenerator.IsAvailable) set.Add(ModelEngine.LlamaCpp);
+        if (WhisperNativeLoads.Value) set.Add(ModelEngine.Ggml);
         return set;
     }
+
+    /// <summary>
+    /// Whether whisper.cpp's native (<c>libwhisper.so</c>) loads here — the same runtime
+    /// probe idea as <see cref="LlamaGenerator.IsAvailable"/>, but for the
+    /// <see cref="ModelEngine.Ggml"/> engine. THE ONLY CATALOGUED ASR MODEL IS A WHISPER
+    /// GGML BUNDLE, so without reporting Ggml the speech selector dropped it on EVERY
+    /// device — even arm64 that ships the native — nothing ever fetched an ASR model, and
+    /// <c>DeviceSetup</c> readiness reported "voice missing / finish setup". armeabi-v7a
+    /// ships no <c>libwhisper.so</c> (Whisper.net has no 32-bit ARM native), so this stays
+    /// false there, honestly — a 32-bit device still needs a non-whisper ASR model.
+    /// </summary>
+    private static readonly Lazy<bool> WhisperNativeLoads = new(() =>
+    {
+        bool ok = false;
+        try
+        {
+            var asm = typeof(DeviceModelAssessor).Assembly;
+            // libwhisper.so pulls in its ggml-whisper companions; a bare load of
+            // "whisper" can fail if those are not resolved first. Pre-load them so
+            // the probe reflects a real, usable whisper rather than a missing dep.
+            foreach (var dep in new[] { "ggml-base-whisper", "ggml-cpu-whisper", "ggml-whisper" })
+                try { System.Runtime.InteropServices.NativeLibrary.TryLoad(dep, asm, null, out _); } catch { }
+            ok = System.Runtime.InteropServices.NativeLibrary.TryLoad("whisper", asm, null, out _);
+        }
+        catch { ok = false; }
+        // STATE IT, so the flow says plainly whether the recogniser engine is shipped
+        // here rather than leaving it to a grep. The only catalogued ASR is a whisper
+        // ggml bundle; this line is why it will or will not be offered on this device.
+        try { CircleAI.Core.Logging.CircleLog.Info("Engine.Shipped", $"whisper native loads: {ok} -> Ggml {(ok ? "SHIPPED" : "absent")}"); } catch { }
+        return ok;
+    });
 
     /// <summary>Assessor for what this device can really run, engines probed at runtime.</summary>
     public static DeviceModelAssessor ForThisBuild(IModelCatalog catalog, double? maxModelBytes = null) =>
