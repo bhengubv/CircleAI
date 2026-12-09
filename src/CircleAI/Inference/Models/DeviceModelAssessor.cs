@@ -231,7 +231,15 @@ public sealed class DeviceModelAssessor : IModelAssessor
     /// </remarks>
     public static IReadOnlyCollection<ModelEngine> ShippedEngines()
     {
-        var set = new HashSet<ModelEngine> { ModelEngine.Mnn, ModelEngine.Managed };
+        // MNN, the C# engine and ONNX are the always-present runtimes - part of this
+        // library, or shipped as a native on EVERY ABI (unlike whisper, which has no
+        // 32-bit ARM build and so is probed below). The entire non-chat catalogue -
+        // the wake word, the voices, the embedders, the streaming ears - derives
+        // ModelEngine.Onnx (CatalogueSeed.DeriveEngine), so leaving Onnx out of this
+        // set marked every one of them incompatible and setup dropped them from the
+        // plan. That is why "Answer to its name" never fetched its 6.7 MB KWS bundle
+        // though the model was catalogued and a P30 has the 0.15 GB it asks for.
+        var set = new HashSet<ModelEngine> { ModelEngine.Mnn, ModelEngine.Managed, ModelEngine.Onnx };
         if (LlamaGenerator.IsAvailable) set.Add(ModelEngine.LlamaCpp);
         if (WhisperNativeLoads.Value) set.Add(ModelEngine.Ggml);
         return set;
