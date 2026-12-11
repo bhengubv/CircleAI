@@ -1189,6 +1189,16 @@ public sealed class AIService : IAIService
             autoSelected        = true;
         }
 
+        // A pinned model walks around the selector above, which is the only place
+        // the device tier gets resolved - so _resolvedDeviceTier would stay at its
+        // Desktop field default, and the context window and agentic budget would
+        // size for a desktop. A watch that pins the 2B then loads a 32k context on
+        // 1.8 GB of RAM and thrashes flash until the kernel kills it. Resolve the
+        // tier from the probe whenever the selector did not run, so a pinned brain
+        // still gets its own device's tier.
+        if (!autoSelected)
+            _resolvedDeviceTier = ProbeDevice().Classify();
+
         _resolvedModelId = modelId;
         _autoSelected    = autoSelected;
         await FireObserverAsync(
