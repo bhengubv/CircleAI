@@ -184,7 +184,19 @@
     @* The fallback has to lead to the SAME app the circle does. Pointing at the
        assistant while the circle opens the interpreter would make the quiet way
        in a different product from the loud one. *@
-    <a class="type-link" href="@(Translating ? "translate" : "chat")">Or type instead</a>
+    @* A PICTURE, NOT "Or type instead" (2026-12-13): the keyboard the Translate screen draws, so the
+       quiet way in reads the same in every language and looks like the same control everywhere. A
+       screen reader still hears the words. *@
+    <a class="type-link" href="@(Translating ? "translate" : "chat")" aria-label="Or type instead">
+        <svg viewBox="0 0 24 24" width="26" height="26" fill="none"
+             stroke="currentColor" stroke-width="1.8"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="5" width="20" height="14" rx="2.5" />
+            <path d="M6 9.5h.01M9.5 9.5h.01M13 9.5h.01M16.5 9.5h.01" />
+            <path d="M7.5 12.5h.01M11 12.5h.01M14.5 12.5h.01M18 12.5h.01" />
+            <path d="M8 15.5h8" />
+        </svg>
+    </a>
 
     @* MARKETING BELONGS HERE. "What it can do" is a pitch rather than a screen
        of controls, and Home is where somebody is deciding whether to bother. *@

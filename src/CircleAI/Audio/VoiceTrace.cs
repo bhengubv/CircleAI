@@ -68,4 +68,43 @@ public static class VoiceTrace
         if (sink is null) return;
         try { sink(line); } catch { /* never break the caller for a log line */ }
     }
+
+    /// <summary>The most characters of speech one line carries; a longer passage goes in numbered parts.</summary>
+    /// <remarks>Under logcat's limit for one entry (about 4 kB) with room for the label, in any script.</remarks>
+    public const int MostSpeechPerLine = 800;
+
+    /// <summary>
+    /// Writes words that were actually spoken near the phone - only when <see cref="KeepsSpeech"/> is on,
+    /// and in numbered parts when there are more than one line holds.
+    /// </summary>
+    /// <param name="label">What the words are, e.g. <c>stt heard (en, p=0.82)</c>.</param>
+    /// <param name="words">The words. Nothing is written for none.</param>
+    /// <returns>Whether anything was written.</returns>
+    /// <remarks>
+    /// A TEST OF WHAT WAS HEARD HAD TO ASK THE PERSON WHAT THEY HAD SAID (2026-12-13). Transcribe wrote a
+    /// paragraph on the P30 and nothing on the phone could say afterwards what the ears had made of it -
+    /// the trace carried seconds and a character count, never the words. Off by default, as every
+    /// speech-carrying line here is, because the product promises the listening is not kept; switched on
+    /// by the same deliberate marker that keeps the audio (CaptureDump.MarkerName).
+    /// </remarks>
+    public static bool WriteSpeech(string label, string? words)
+    {
+        if (!KeepsSpeech || Sink is null || string.IsNullOrWhiteSpace(words)) return false;
+
+        // NEVER CUT BETWEEN THE TWO HALVES OF ONE CHARACTER: an emoji, or a CJK character outside the basic
+        // plane, is two UTF-16 units, and a part ending on the first half prints as two broken symbols.
+        var text = words.Trim();
+        var pieces = new System.Collections.Generic.List<string>();
+        for (var at = 0; at < text.Length;)
+        {
+            var take = Math.Min(MostSpeechPerLine, text.Length - at);
+            if (take < text.Length - at && char.IsHighSurrogate(text[at + take - 1])) take--;
+            pieces.Add(text.Substring(at, take));
+            at += take;
+        }
+
+        for (var i = 0; i < pieces.Count; i++)
+            Write(pieces.Count == 1 ? $"{label}: \"{pieces[i]}\"" : $"{label} {i + 1}/{pieces.Count}: \"{pieces[i]}\"");
+        return true;
+    }
 }

@@ -926,6 +926,21 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
         => AudioAsync(new LinkAudioRequest(LinkAudioVerb.Translate, pcm16 ?? Array.Empty<byte>(),
                                            Language: fromTag, Target: toTag), ct);
 
+    /// <summary>
+    /// The service's live ears: opens a hearing (no <paramref name="hearing"/>), adds audio to it, or finishes it
+    /// (<paramref name="end"/>), and returns the words so far with the hearing's name in
+    /// <see cref="LinkAudioReply.Hearing"/>. Refused when the service has no live ears for the language.
+    /// </summary>
+    /// <param name="hearing">The open hearing's name, or null to open one.</param>
+    /// <param name="pcm16">Audio since the last call, in <see cref="LinkAudioFormat"/>; may be empty.</param>
+    /// <param name="language">BCP-47 of what is said, or null to let the service choose.</param>
+    /// <param name="end">The last of the audio: finish the hearing and close it.</param>
+    /// <param name="ct">Cancellation.</param>
+    public Task<LinkAudioReply> HearAsync(string? hearing, byte[] pcm16, string? language, bool end = false,
+                                          CancellationToken ct = default)
+        => AudioAsync(new LinkAudioRequest(LinkAudioVerb.Hear, pcm16 ?? Array.Empty<byte>(), Language: language,
+                                           Hearing: hearing ?? string.Empty, End: end), ct);
+
     private async Task<LinkAudioReply> AudioAsync(LinkAudioRequest req, CancellationToken ct)
     {
         // CHECKED HERE, BEFORE A BINDER IS EVEN TOUCHED. The codec checks again when

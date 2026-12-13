@@ -320,6 +320,14 @@ public sealed class WhisperNetTranscriber : IVoiceTranscriber
                 $"{result.Length} chars | {segCount} seg");
 
             var confidence = segCount > 0 ? (float)(probSum / segCount) : 0f;
+
+            // AND THE WORDS, ONLY WHEN SOMEBODY DELIBERATELY ASKED FOR THEM (VoiceTrace.WriteSpeech):
+            // every transcription the service makes - a meeting's pieces and its read-back, a Translate
+            // turn, a spoken question - so what the ears made of a test can be read back afterwards.
+            VoiceTrace.WriteSpeech(
+                string.Create(System.Globalization.CultureInfo.InvariantCulture, $"stt heard ({lang}, p={confidence:0.00})"),
+                result);
+
             return new TranscriptionResult(result, confidence, lang, segments);
         }
         finally

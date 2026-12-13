@@ -289,4 +289,114 @@ public class LinkAudioCodecTests
         Assert.Equal("What is the capital of France?", reply.Text);
         Assert.Null(reply.Reason);
     }
+
+    // ── live ears over the link (LinkAudioVerb.Hear, 2026-12-13) ─────────────────
+
+    [Fact]
+    public void A_hearing_request_carries_its_name_and_whether_it_is_the_end()
+    {
+        var w = new Wire();
+        var audio = Speech(0.5);
+        audio[0] = 3;
+
+        Assert.True(LinkAudioCodec.TryWriteRequest(
+            w, new LinkAudioRequest(LinkAudioVerb.Hear, audio, Language: "en", Hearing: "abc123", End: true), out _));
+
+        w.Rewind();
+        Assert.Equal(LinkAudioCodec.HearWireVersion, w.ReadInt());   // its own version, so an older service refuses it
+
+        w.Rewind();
+        var back = LinkAudioCodec.TryReadRequest(w);
+
+        Assert.NotNull(back);
+        Assert.Equal(LinkAudioVerb.Hear, back!.Verb);
+        Assert.Equal("abc123", back.Hearing);
+        Assert.True(back.End);
+        Assert.Equal("en", back.Language);
+        Assert.Equal(3, back.Audio[0]);
+    }
+
+    [Fact]
+    public void Opening_a_hearing_sends_no_name_and_the_reply_names_it()
+    {
+        var w = new Wire();
+        Assert.True(LinkAudioCodec.TryWriteRequest(
+            w, new LinkAudioRequest(LinkAudioVerb.Hear, Array.Empty<byte>(), Hearing: ""), out _));
+        w.Rewind();
+        var open = LinkAudioCodec.TryReadRequest(w)!;
+        Assert.Equal(string.Empty, open.Hearing);
+        Assert.False(open.End);
+
+        var r = new Wire();
+        LinkAudioCodec.WriteReply(r, LinkAudioReply.HeardSoFar("h-1", "the meeting is"));
+        r.Rewind();
+        var reply = LinkAudioCodec.ReadReply(r);
+
+        Assert.True(reply.Ok);
+        Assert.Equal("h-1", reply.Hearing);
+        Assert.Equal("the meeting is", reply.Text);
+        Assert.Null(reply.Heard);      // a hearing is not a translation
+        Assert.Null(reply.Reason);
+    }
+
+    [Fact]
+    public void A_transcribe_or_speak_stays_version_1_and_carries_no_hearing()
+    {
+        // NOTHING THAT EXISTED CHANGES: an older service reads these exactly as before.
+        var w = new Wire();
+        LinkAudioCodec.TryWriteRequest(w, new LinkAudioRequest(LinkAudioVerb.Transcribe, Speech(1)), out _);
+        w.Rewind();
+        Assert.Equal(LinkAudioCodec.WireVersion, w.ReadInt());
+        Assert.Equal(5, w.Count);   // version, verb, text, language, audio - nothing more
+
+        var r = new Wire();
+        LinkAudioCodec.WriteReply(r, LinkAudioReply.Transcribed("hello"));
+        r.Rewind();
+        Assert.Equal(LinkAudioCodec.WireVersion, r.ReadInt());
+        Assert.Null(LinkAudioCodec.ReadReply(Rewound(r)).Hearing);
+    }
+
+    [Fact]
+    public void A_hearing_claiming_another_verbs_version_is_refused()
+    {
+        // EACH VERB HAS ONE VERSION: a hearing's layout read as version 1 would take its name for the next request.
+        var w = new Wire();
+        LinkAudioCodec.TryWriteRequest(
+            w, new LinkAudioRequest(LinkAudioVerb.Hear, Speech(0.5), Hearing: "abc", End: false), out _);
+        w.Poke(0, LinkAudioCodec.WireVersion);
+
+        w.Rewind();
+        Assert.Null(LinkAudioCodec.TryReadRequest(w));
+    }
+
+    [Fact]
+    public void A_hearing_name_longer_than_any_the_service_gives_is_refused()
+    {
+        var w = new Wire();
+        LinkAudioCodec.TryWriteRequest(
+            w, new LinkAudioRequest(LinkAudioVerb.Hear, Speech(0.5), Hearing: new string('x', LinkAudioCodec.MostHearingChars + 1)), out _);
+
+        w.Rewind();
+        Assert.Null(LinkAudioCodec.TryReadRequest(w));
+    }
+
+    [Fact]
+    public void A_hearing_refused_at_the_lock_still_carries_its_typed_reason()
+    {
+        var w = new Wire();
+        LinkAudioCodec.WriteReply(w, LinkAudioReply.Failure("Open Circle AI and confirm it's you to continue.", "NeedsUnlock"));
+
+        w.Rewind();
+        var reply = LinkAudioCodec.ReadReply(w);
+
+        Assert.False(reply.Ok);
+        Assert.Equal("NeedsUnlock", reply.Reason);
+        Assert.Null(reply.Hearing);
+    }
+
+    private static Wire Rewound(Wire w)
+    {
+        w.Rewind();
+        return w;
+    }
 }

@@ -286,6 +286,11 @@ internal sealed class FakeConversation : IConversation
     /// one of them.
     /// </remarks>
     public string SessionText { get; init; } = "";
+
+    /// <summary>What each session in turn hands back, for a test that needs them to differ (Carry on).</summary>
+    /// <remarks>The last one repeats if there are more sessions than texts; null means <see cref="SessionText"/>.</remarks>
+    public IReadOnlyList<string>? SessionTexts { get; init; }
+
     public double? SessionSilenceMs { get; private set; }
     public int Sessions { get; private set; }
 
@@ -302,8 +307,9 @@ internal sealed class FakeConversation : IConversation
         try { await Task.Delay(Timeout.Infinite, ct); }
         catch (OperationCanceledException) { WasCancelled = true; }
 
-        updates.Report(new TurnState(TurnPhase.Idle, Heard: SessionText, Language: language));
-        return SessionText;
+        var text = SessionTexts is { Count: > 0 } texts ? texts[Math.Min(Sessions, texts.Count) - 1] : SessionText;
+        updates.Report(new TurnState(TurnPhase.Idle, Heard: text, Language: language));
+        return text;
     }
 
     public Task SayAsync(string text, string? language = null, CancellationToken ct = default)

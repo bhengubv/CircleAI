@@ -443,9 +443,23 @@
         @if (_typing == s)
         {
             <div class="half-compose">
-                <textarea class="half-type" rows="2" placeholder="Type it"
-                          aria-label="What to translate"
-                          @bind="_draft" @bind:event="oninput"></textarea>
+                @* A PENCIL, NOT "Type it" (2026-12-13): the hint was the last English word in the box.
+                   A placeholder can only hold text, so the pencil is drawn over the empty box and goes
+                   the moment anything is typed; taps pass through it to the box. *@
+                <div class="half-type-wrap">
+                    <textarea class="half-type" rows="2"
+                              aria-label="What to translate"
+                              @bind="_draft" @bind:event="oninput"></textarea>
+                    @if (_draft.Length == 0)
+                    {
+                        <svg class="half-type-hint" viewBox="0 0 24 24" width="22" height="22" fill="none"
+                             stroke="currentColor" stroke-width="1.8"
+                             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M4 20v-4L15.5 4.5a2.12 2.12 0 0 1 3 0l1 1a2.12 2.12 0 0 1 0 3L8 20Z" />
+                            <path d="M14 6l4 4" />
+                        </svg>
+                    }
+                </div>
                 @* A PICTURE, NOT A WORD, as the keyboard that opened this box is (2026-12-13). *@
                 <button class="half-go" disabled="@(_draft.Trim().Length == 0)"
                         @onclick="() => Send(s)" aria-label="Send">

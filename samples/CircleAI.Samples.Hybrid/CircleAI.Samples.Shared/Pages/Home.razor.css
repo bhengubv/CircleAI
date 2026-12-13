@@ -179,12 +179,17 @@
     Quieter than the pitch link below: that one is an invitation, this one is a
     way out for somebody who cannot speak right now.
 */
+/* A drawn keyboard in a round outline (2026-12-13), the Translate screen's own - "Or type instead"
+   was English to everybody. Still quiet: an outline in the soft ink, not a fill. */
 .type-link {
-    display: block;
-    width: 100%;
-    padding: 12px 0 2px;
-    text-align: center;
-    font-size: 15px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 52px;
+    height: 52px;
+    margin: 12px auto 2px;
+    border: 1px solid var(--hairline);
+    border-radius: 50%;
     color: var(--ink-soft);
     text-decoration: none;
 }

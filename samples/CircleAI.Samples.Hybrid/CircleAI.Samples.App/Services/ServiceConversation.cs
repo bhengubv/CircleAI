@@ -165,6 +165,21 @@ public sealed class ServiceConversation(
             await using var session = new CircleAI.Voice.SpokenSession(mic, new LinkedTranscriber(brain), tag)
             {
                 SilenceToEndMs = silenceMs,
+
+                // WORDS WHILE THEY ARE STILL BEING SAID (2026-12-13): the button was pressed and nothing
+                // showed until a piece had ended - 21 s on the P30, and a 23 s stretch of a video only
+                // after Stop. The service's live ears where it has them for this language (its call);
+                // otherwise the piece is read again every three seconds of it.
+                OpenHearing = hearingCt => brain.OpenHearingAsync(tag, hearingCt),
+                GrowingEverySeconds = 3,
+
+                // TEN SECONDS A PIECE, NOT TWENTY-FIVE, BECAUSE EVERY READING CROSSES TO THE SERVICE INLINE
+                // (2026-12-13). Android holds about a megabyte for everything in flight to one process, shared
+                // by every caller and broken up by them: on the P30 a 25 s piece (800 KB) and then, alone, a
+                // 20.7 s growing reading (663 KB) were refused ("FAILED BINDER TRANSACTION"), and the piece's
+                // words never reached the screen. Ten seconds is 320 KB. Nothing is lost by it: the closing
+                // pass reads the whole recording again in one, and goes as a file, not inline.
+                MaxPieceSeconds = 10,
             };
 
             // FILTERED, as the in-process session is: a pause near a television must not be
@@ -173,10 +188,23 @@ public sealed class ServiceConversation(
                 piece.Final ? TurnPhase.Idle : TurnPhase.Listening,
                 Heard: CircleAI.Assistant.Heard.Speech(piece.All) ?? string.Empty, Language: tag));
 
+            // The piece still being said, on the end of what is written - replaced when the piece ends.
+            session.Growing += (_, piece) => updates.Report(new TurnState(
+                TurnPhase.Listening,
+                Heard: CircleAI.Assistant.Heard.Speech(piece.All) ?? string.Empty, Language: tag));
+
             updates.Report(new TurnState(TurnPhase.Listening, Language: tag));
             await session.ListenAsync(ct).ConfigureAwait(false);
 
-            updates.Report(new TurnState(TurnPhase.Thinking, Heard: session.Text, Language: tag,
+            // THE LIVE TEXT, TAKEN BEFORE THE READ-BACK REPLACES IT (2026-12-13). ReadAgainAsync clears the
+            // session's text and writes the read-back in its place, and the line below measured "live" after
+            // that - so it always printed the read-back's length twice ("live 385, closing pass 385" for a
+            // live text of 403), and the one line meant to show the two differ never could.
+            // FILTERED as every piece on the screen was (Heard.Speech), so the two numbers compare like with
+            // like and the "Reading it back…" moment shows no "[Music]" the live pieces had kept off it.
+            var live = CircleAI.Assistant.Heard.Speech(session.Text) ?? string.Empty;
+
+            updates.Report(new TurnState(TurnPhase.Thinking, Heard: live, Language: tag,
                                          Detail: "Reading it back…"));
             var final = CircleAI.Assistant.Heard.Speech(
                 await session.ReadAgainAsync(CancellationToken.None).ConfigureAwait(false)) ?? string.Empty;
@@ -186,8 +214,9 @@ public sealed class ServiceConversation(
             // app is saying out loud now (SpokenSession.OwnVoiceNow), and the count is how a run on
             // the phone shows that it did - a zero alone could also mean it was never asked.
             Android.Util.Log.Info("CircleAI.Turn",
-                $"session ({tag}): live {session.Text.Length} chars, closing pass {final.Length} chars, "
-                + $"{session.RecordedSeconds:0} s of speech, {session.OwnVoiceSeconds:0} s of this phone's own voice left out");
+                $"session ({tag}): live {live.Length} chars, closing pass {final.Length} chars, "
+                + $"{session.RecordedSeconds:0} s of speech, {session.OwnVoiceSeconds:0} s of this phone's own voice left out, "
+                + $"words as they came from {session.GrowingFrom ?? "nowhere (no piece grew)"}");
             return final;
         }
         catch (OperationCanceledException)

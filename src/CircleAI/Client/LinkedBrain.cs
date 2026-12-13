@@ -530,6 +530,24 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
     /// </remarks>
     internal Task<CircleAiLinkClient?> LinkAsync(CancellationToken ct) => ConnectAsync(ct);
 
+    /// <summary>
+    /// The service's live ears for one piece of speech (<see cref="LinkedHearing"/>), or null when it has none for
+    /// <paramref name="language"/>, or is not linked.
+    /// </summary>
+    /// <param name="language">BCP-47 of what is said, or null to let the service choose.</param>
+    /// <param name="ct">Cancellation.</param>
+    /// <remarks>Which languages have live ears is the service's call; this only asks.</remarks>
+    public async Task<CircleAI.Voice.IHearingStream?> OpenHearingAsync(string? language, CancellationToken ct = default)
+    {
+        var client = await ConnectAsync(ct).ConfigureAwait(false);
+        if (client is null)
+        {
+            Trace("hear: NOT CONNECTED");
+            return null;
+        }
+        return await LinkedHearing.OpenAsync(client, language, Trace, ct).ConfigureAwait(false);
+    }
+
     /// <summary>One line per step of a turn, to logcat.</summary>
     /// <remarks>
     /// Android.Util.Log directly: ILogger reaches nothing on Android, which is how a

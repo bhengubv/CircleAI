@@ -30,6 +30,7 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 
 namespace CircleAI.Voice;
@@ -97,6 +98,32 @@ public sealed class SpokenSession : IAsyncDisposable
     private double _ownVoiceMs;
     private bool _speaking;
     private bool _disposed;
+
+    // THE PIECE BEING SAID, on its way to whatever writes its words as it grows (GrowAsync); null when no
+    // piece is open. Only the capture loop touches these two.
+    private Channel<byte[]>? _growing;
+    private CancellationTokenSource? _growingStop;
+
+    // Which piece the growing words are for: a word that arrives after its piece has ended is not shown.
+    private int _growingPiece;
+
+    // Learned once a session: no live ears for this language, so pieces are read again instead.
+    private volatile bool _noLiveEars;
+
+    // Text, readable from the growing words' own thread - the StringBuilder is the capture loop's alone.
+    private volatile string _written = string.Empty;
+
+    // ONE READING AT A TIME, the piece's own and the growing ones alike (2026-12-13). On the P30 a growing
+    // re-read of a 20 s piece was still on its way to the service when the piece reached 25 s and was sent for
+    // its own reading. Android holds about a megabyte for everything one app has in flight to another; the two
+    // together were 1,4 MB, and the piece's reading failed ("data parcel size 800104 bytes") - twice, and two
+    // pieces were missing from the live text. So the piece's own reading waits for a growing one to come back,
+    // a growing one is skipped while the piece's is out, and neither is abandoned once sent: a call given up
+    // on here is still in flight to the service.
+    private readonly SemaphoreSlim _reading = new(1, 1);
+
+    /// <summary>How much audio goes to the live ears at a time: half a second, the pace they write at.</summary>
+    private const int LiveBatchBytes = LiveHearing.BytesPerUpdate;
 
     /// <param name="language">
     /// What is being spoken, when it is known. Worth passing: detection on a tiny
@@ -226,6 +253,35 @@ public sealed class SpokenSession : IAsyncDisposable
     /// <summary>Raised as each piece is written down, and once more at the end.</summary>
     public event EventHandler<SpokenPiece>? Heard;
 
+    /// <summary>How often the words of a piece still being said are read again, in seconds of it; 0 is never.</summary>
+    /// <remarks>
+    /// A NOTE-TAKER WRITES AS THEY HEAR (2026-12-13). A piece was written down only when it ended - after
+    /// <see cref="SilenceToEndMs"/> of quiet or <see cref="MaxPieceSeconds"/> of talking - so on the P30 a video's
+    /// 23 seconds of commentary showed nothing until Stop was pressed, and the first words of the session came
+    /// 21 seconds after the microphone opened. With this set, the piece so far is read again each time it has
+    /// grown by this much, one reading at a time, and <see cref="Growing"/> says what it read. It is more work
+    /// for the ears than reading each piece once, which is why the live ears come first (<see cref="OpenHearing"/>).
+    /// </remarks>
+    public double GrowingEverySeconds { get; init; }
+
+    /// <summary>Live ears for one piece, or null when there are none for this language.</summary>
+    /// <remarks>
+    /// ASKED ONCE A SESSION: a null answer means there are none for this language, and the next piece is not
+    /// going to find some. From then on the piece is read again instead (<see cref="GrowingEverySeconds"/>).
+    /// </remarks>
+    public Func<CancellationToken, Task<IHearingStream?>>? OpenHearing { get; init; }
+
+    /// <summary>Raised with the words of the piece still being said, before it ends - not on the capture loop.</summary>
+    /// <remarks>
+    /// <see cref="SpokenPiece.Text"/> is the piece so far, <see cref="SpokenPiece.All"/> everything written down
+    /// with it on the end. When the piece ends its own reading replaces them (<see cref="Heard"/>): these are
+    /// the words you watch, not the words you keep.
+    /// </remarks>
+    public event EventHandler<SpokenPiece>? Growing;
+
+    /// <summary>Where the words of pieces still being said came from, for the log; null until a piece grew.</summary>
+    public string? GrowingFrom { get; private set; }
+
     /// <summary>
     /// Listen until cancelled, writing down each piece of speech as it ends.
     /// </summary>
@@ -299,9 +355,13 @@ public sealed class SpokenSession : IAsyncDisposable
             // not, so it belongs in the middle of the sentence where it was said.
             if (_quiet.Count > 0)
             {
-                _piece.AddRange(_quiet);
+                AddToPiece(_quiet.ToArray());
                 _quiet.Clear();
             }
+
+            // A PIECE BEGINS: whatever writes its words as it grows starts now, so it
+            // is given the run-up below as well as the speech.
+            if (!_speaking) StartGrowing();
 
             // THE MOMENT BEFORE IT WAS CALLED SPEECH. A level detector is always
             // late, and at the start of a session it is latest of all because the
@@ -309,7 +369,7 @@ public sealed class SpokenSession : IAsyncDisposable
             // somebody is mid-sentence, because that is when recording starts.
             if (!_speaking && _preRoll.Count > 0)
             {
-                foreach (var earlier in _preRoll) _piece.AddRange(earlier);
+                foreach (var earlier in _preRoll) AddToPiece(earlier);
                 _preRoll.Clear();
                 _preRollBytes = 0;
             }
@@ -317,7 +377,7 @@ public sealed class SpokenSession : IAsyncDisposable
             _speaking = true;
             _speechMs += ms;
             _quietMs = 0;
-            _piece.AddRange(chunk.Span);
+            AddToPiece(chunk.Span);
         }
         else if (_speaking)
         {
@@ -351,6 +411,9 @@ public sealed class SpokenSession : IAsyncDisposable
     /// <summary>Transcribes the piece in hand and appends it.</summary>
     private async Task ClosePieceAsync(CancellationToken ct)
     {
+        // The piece is over: its words as they came stop here, and its own reading replaces them below.
+        StopGrowing();
+
         // A LITTLE OF THE SILENCE, NOT ALL OF IT. Whisper reads the end of a
         // sentence better with a moment of quiet after it - the last word is not
         // left hanging at the edge of the window - but it only needs a moment.
@@ -407,7 +470,7 @@ public sealed class SpokenSession : IAsyncDisposable
         SpeechGain.Normalise(audio);
 
         var seconds = audio.Length / (double)(SampleRate * BytesPerSample);
-        var said = await Read(audio, ct).ConfigureAwait(false);
+        var said = await Read(audio).ConfigureAwait(false);
         if (said.Length == 0) return;
 
         Append(said);
@@ -442,7 +505,7 @@ public sealed class SpokenSession : IAsyncDisposable
         var whole = _session.ToArray();
         SpeechGain.Normalise(whole);
 
-        var said = await Read(whole, ct).ConfigureAwait(false);
+        var said = await Read(whole).ConfigureAwait(false);
         if (said.Length == 0) return Text;
 
         // A PARTIAL RE-READ MUST NOT REPLACE A COMPLETE TRANSCRIPT. When the
@@ -460,27 +523,34 @@ public sealed class SpokenSession : IAsyncDisposable
 
         _all.Clear();
         _all.Append(said);
+        _written = said;
 
         Heard?.Invoke(this, new SpokenPiece(said, said, RecordedSeconds, Final: true));
         return said;
     }
 
-    private async Task<string> Read(byte[] audio, CancellationToken ct)
+    private async Task<string> Read(byte[] audio)
     {
+        // AFTER ANY GROWING READING STILL ON ITS WAY, and not abandoned once sent (_reading): a stop
+        // pressed meanwhile is honoured when this comes back, with the piece's words kept.
+        await _reading.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
             var result = await _transcriber
-                .TranscribeAsync(audio, ct, _language).ConfigureAwait(false);
+                .TranscribeAsync(audio, CancellationToken.None, _language).ConfigureAwait(false);
             return (result?.Text ?? "").Trim();
         }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // ONE BAD PIECE IS NOT A BAD MEETING. A decode that throws loses its
             // own sentence and nothing else; taking the session down would lose
             // the nineteen minutes before it.
             VoiceTrace.Write($"session: could not read a piece: {ex.Message}");
             return "";
+        }
+        finally
+        {
+            _reading.Release();
         }
     }
 
@@ -494,6 +564,171 @@ public sealed class SpokenSession : IAsyncDisposable
     {
         if (_all.Length > 0 && _all[^1] is not (' ' or '\n')) _all.Append(' ');
         _all.Append(piece);
+        _written = _all.ToString();
+    }
+
+    /// <summary>Adds audio to the piece being said, and passes it on to whatever writes its words as it grows.</summary>
+    private void AddToPiece(ReadOnlySpan<byte> pcm)
+    {
+        _piece.AddRange(pcm);
+        _growing?.Writer.TryWrite(pcm.ToArray());
+    }
+
+    /// <summary>Starts writing the words of a new piece as it grows, when the session was asked to.</summary>
+    private void StartGrowing()
+    {
+        if (GrowingEverySeconds <= 0 && OpenHearing is null) return;
+        StopGrowing();
+
+        var audio = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        var stop = new CancellationTokenSource();
+        _growing = audio;
+        _growingStop = stop;
+        var piece = Interlocked.Increment(ref _growingPiece);
+
+        // OFF THE CAPTURE LOOP: a microphone that waits for the ears drops audio.
+        _ = Task.Run(() => GrowAsync(piece, audio.Reader, stop));
+    }
+
+    /// <summary>Stops the words of the piece as it grew; anything of theirs still on its way is not shown.</summary>
+    private void StopGrowing()
+    {
+        if (_growing is null) return;
+
+        Interlocked.Increment(ref _growingPiece);
+        _growing.Writer.TryComplete();
+        _growing = null;
+
+        try { _growingStop?.Cancel(); }
+        catch (ObjectDisposedException) { /* that piece's words had already stopped */ }
+        _growingStop = null;
+    }
+
+    /// <summary>Writes the words of one piece as it grows, until it ends: the live ears if there are any, else reading it again.</summary>
+    private async Task GrowAsync(int piece, ChannelReader<byte[]> audio, CancellationTokenSource stop)
+    {
+        var ct = stop.Token;
+        try
+        {
+            // THE LIVE EARS FIRST, where there are some for this language: words as they come, for less work.
+            if (OpenHearing is { } open && !_noLiveEars)
+            {
+                IHearingStream? hearing = null;
+                try { hearing = await open(ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    VoiceTrace.Write($"session: the live ears could not open: {ex.Message}");
+                }
+
+                if (hearing is not null)
+                {
+                    try
+                    {
+                        Source("the live ears");
+                        await HearLiveAsync(piece, audio, hearing, ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        await hearing.DisposeAsync().ConfigureAwait(false);
+                    }
+                    return;
+                }
+
+                _noLiveEars = true;
+            }
+
+            if (GrowingEverySeconds > 0)
+            {
+                Source($"reading the piece again every {GrowingEverySeconds:0.#} s");
+                await ReadGrowingAsync(piece, audio, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The piece ended.
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // THE WORDS AS THEY COME ARE A VIEW, NOT THE RECORD: the piece is still written down when it ends.
+            VoiceTrace.Write($"session: the words as they come stopped for this piece: {ex.Message}");
+        }
+        finally
+        {
+            stop.Dispose();
+        }
+    }
+
+    /// <summary>Feeds the live ears half a second at a time and shows what they have written.</summary>
+    private async Task HearLiveAsync(int piece, ChannelReader<byte[]> audio, IHearingStream hearing, CancellationToken ct)
+    {
+        var batch = new List<byte>(LiveBatchBytes * 2);
+        while (await audio.WaitToReadAsync(ct).ConfigureAwait(false))
+        {
+            while (audio.TryRead(out var block)) batch.AddRange(block);
+            if (batch.Count < LiveBatchBytes) continue;
+
+            var words = await hearing.HearAsync(batch.ToArray(), ct).ConfigureAwait(false);
+            batch.Clear();
+            Report(piece, words);
+        }
+    }
+
+    /// <summary>Reads the piece so far again each time it has grown by <see cref="GrowingEverySeconds"/>, one reading at a time.</summary>
+    /// <remarks>
+    /// ONE AT A TIME, BY CONSTRUCTION: the next reading is not started until this one is back, and what was
+    /// said meanwhile is simply in it. On a slow phone the readings come further apart; nothing queues up.
+    /// </remarks>
+    private async Task ReadGrowingAsync(int piece, ChannelReader<byte[]> audio, CancellationToken ct)
+    {
+        var every = (int)(GrowingEverySeconds * SampleRate) * BytesPerSample;
+        var heard = new List<byte>();
+        var readUpTo = 0;
+        while (await audio.WaitToReadAsync(ct).ConfigureAwait(false))
+        {
+            while (audio.TryRead(out var block)) heard.AddRange(block);
+            if (heard.Count - readUpTo < every) continue;
+
+            readUpTo = heard.Count;
+
+            // SKIPPED, NOT QUEUED, while the piece's own reading is out (_reading).
+            if (!_reading.Wait(0)) continue;
+            try
+            {
+                var clip = heard.ToArray();
+                SpeechGain.Normalise(clip);
+
+                // NOT CANCELLED ONCE SENT: the piece's own reading waits for this to come back (_reading).
+                var result = await _transcriber.TranscribeAsync(clip, CancellationToken.None, _language).ConfigureAwait(false);
+                Report(piece, (result?.Text ?? string.Empty).Trim());
+            }
+            finally
+            {
+                _reading.Release();
+            }
+
+            ct.ThrowIfCancellationRequested();
+        }
+    }
+
+    /// <summary>Shows the words of the piece as it grows - unless that piece has ended since.</summary>
+    private void Report(int piece, string words)
+    {
+        if (string.IsNullOrWhiteSpace(words) || piece != Volatile.Read(ref _growingPiece)) return;
+
+        var written = _written;
+        var all = written.Length == 0 ? words
+                : written[^1] is ' ' or '\n' ? written + words
+                : written + " " + words;
+        Growing?.Invoke(this, new SpokenPiece(words, all, 0));
+    }
+
+    /// <summary>Says where the words as they come are coming from, once each time it changes.</summary>
+    private void Source(string from)
+    {
+        if (string.Equals(GrowingFrom, from, StringComparison.Ordinal)) return;
+        GrowingFrom = from;
+        VoiceTrace.Write($"session: the words as they come are from {from}");
     }
 
     private static double Rms(ReadOnlySpan<byte> pcm16)
@@ -519,6 +754,7 @@ public sealed class SpokenSession : IAsyncDisposable
     public ValueTask DisposeAsync()
     {
         _disposed = true;
+        StopGrowing();
         _session.Clear();
         _piece.Clear();
         _quiet.Clear();

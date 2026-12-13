@@ -45,6 +45,20 @@ public enum LinkAudioVerb
     /// already where the models live.
     /// </summary>
     Translate = 2,
+
+    /// <summary>
+    /// Audio in as it is being said, the words so far out: the service's LIVE ears, held open across calls.
+    /// A request with no <see cref="LinkAudioRequest.Hearing"/> opens one and the reply names it; later
+    /// requests add audio to it; one with <see cref="LinkAudioRequest.End"/> finishes it. Refused when the
+    /// service has no live ears for the language - the caller then reads its pieces the ordinary way.
+    /// </summary>
+    /// <remarks>
+    /// A NOTE-TAKER WRITES AS THEY HEAR (2026-12-13). Transcribe put nothing on the screen until a piece of
+    /// speech had ended - five seconds of quiet or twenty-five of talking - because the only ears the link
+    /// reached read finished clips. The service has had ears that take audio as it arrives
+    /// (<see cref="ILinkSpeech.BeginHearing"/>) since the wake turn needed them; this is the way in to them.
+    /// </remarks>
+    Hear = 3,
 }
 
 /// <summary>
@@ -78,12 +92,18 @@ public static class LinkAudioFormat
 /// <param name="Text">The words for <see cref="LinkAudioVerb.Speak"/>; empty otherwise.</param>
 /// <param name="Language">BCP-47 tag of what is said, or null to let the service choose.</param>
 /// <param name="Target">BCP-47 tag a <see cref="LinkAudioVerb.Translate"/> comes back in; null otherwise.</param>
+/// <param name="Hearing">
+/// For <see cref="LinkAudioVerb.Hear"/>: which open hearing the audio is for, or empty to open one. Null otherwise.
+/// </param>
+/// <param name="End">For <see cref="LinkAudioVerb.Hear"/>: this is the last of the audio, so finish and close it.</param>
 public sealed record LinkAudioRequest(
     LinkAudioVerb Verb,
     byte[] Audio,
     string Text = "",
     string? Language = null,
-    string? Target = null);
+    string? Target = null,
+    string? Hearing = null,
+    bool End = false);
 
 /// <summary>What came back.</summary>
 /// <param name="Ok">False when the service refused or failed; <paramref name="Error"/> says why.</param>
@@ -97,16 +117,27 @@ public sealed record LinkAudioRequest(
 /// device lock) without reading <paramref name="Error"/>'s sentence. Null when none applies.
 /// Appended, so an older peer neither writes nor reads it.
 /// </param>
+/// <param name="Hearing">
+/// For <see cref="LinkAudioVerb.Hear"/>: the open hearing's name, for the next request to carry. Null for every
+/// other verb, and on a failure.
+/// </param>
 /// <remarks>
 /// THE REASON NEVER REACHED AUDIO (2026-12-12). It was added to the turn and the verbs, and a
 /// transcript held at the device lock still crossed as nothing but the sentence - which the app
 /// then took for what the person had said: on the P30 the question asked of the brain was "Open
 /// Circle AI and confirm it's you to continue.", and the person's own was lost.
 /// </remarks>
-public sealed record LinkAudioReply(bool Ok, string Text, byte[] Audio, string? Error, string? Heard = null, string? Reason = null)
+public sealed record LinkAudioReply(bool Ok, string Text, byte[] Audio, string? Error, string? Heard = null, string? Reason = null,
+                                    string? Hearing = null)
 {
     /// <summary>A transcript came back.</summary>
     public static LinkAudioReply Transcribed(string text) => new(true, text, Array.Empty<byte>(), null);
+
+    /// <summary>The words an open hearing has so far - or, when it was finished, all of them - and its name.</summary>
+    /// <param name="hearing">The hearing's name, for the next request to carry.</param>
+    /// <param name="words">The words so far; empty is a result (nothing said yet).</param>
+    public static LinkAudioReply HeardSoFar(string hearing, string words) =>
+        new(true, words ?? string.Empty, Array.Empty<byte>(), null, Hearing: hearing ?? string.Empty);
 
     /// <summary>Spoken audio came back.</summary>
     public static LinkAudioReply Spoke(byte[] audio) => new(true, string.Empty, audio, null);

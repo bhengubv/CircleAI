@@ -197,6 +197,15 @@
     flex: none;
 }
 
+/* The box and the pencil drawn over it while it is empty (2026-12-13) - the hint was the
+   English words "Type it", and a placeholder cannot hold a picture. */
+.half-type-wrap {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    display: flex;
+}
+
 .half-type {
     font: inherit;
     font-size: 16px;
@@ -210,7 +219,14 @@
     padding: 8px 10px;
 }
 
-.half-type::placeholder { color: var(--ink-soft); opacity: 0.5; }
+.half-type-hint {
+    position: absolute;
+    left: 11px;
+    top: 9px;
+    color: var(--ink-soft);
+    opacity: 0.5;
+    pointer-events: none;
+}
 
 /* Send, drawn rather than written (2026-12-13) - the word was English on both halves.
    Filled, because once the box is open it is the one thing left to press. */

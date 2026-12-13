@@ -1505,6 +1505,9 @@ public sealed class CircleNeuronLinkService : Service
     /// <summary>The recordings being written down here, one at a time.</summary>
     private static readonly LinkRecordingJobs Recordings = new();
 
+    /// <summary>The live ears held open for apps between calls (LinkAudioVerb.Hear), one per app.</summary>
+    private static readonly LinkHearings Hearings = new();
+
     /// <summary>The voices being made ready here, one at a time.</summary>
     private static readonly LinkVoiceFetches VoiceFetches = new();
 
@@ -1985,6 +1988,17 @@ public sealed class CircleNeuronLinkService : Service
                 var engine = TranslatorFor(uid);
                 if (engine is null) return LinkAudioReply.Failure("Translating is not available yet.");
                 return await LinkSpeechTranslation.TranslateAsync(speech, engine, request,
+                    line => Log.Info(Tag, line)).ConfigureAwait(false);
+            }
+
+            case LinkAudioVerb.Hear:
+            {
+                // THE LIVE EARS, FOR WORDS WHILE THEY ARE STILL BEING SAID (2026-12-13). Whether there
+                // are any for the language is this service's call (ServiceSpeech.BeginHearing); when
+                // there are none the app is told so and reads its pieces the ordinary way.
+                if (CallerKeyOf(uid) is not { } caller) return LinkAudioReply.Failure("unknown caller");
+                return await Hearings.ServeAsync(caller, request,
+                    language => speech.BeginHearing(language) is { } live ? new LiveLinkHearing(live) : null,
                     line => Log.Info(Tag, line)).ConfigureAwait(false);
             }
 

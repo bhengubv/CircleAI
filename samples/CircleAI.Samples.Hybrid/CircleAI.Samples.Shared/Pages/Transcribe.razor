@@ -407,11 +407,14 @@
 
             _partial = null;
             _status = null;
+
+            // ADDED, NEVER IN PLACE OF WHAT CAME BEFORE (2026-12-13). This cleared every line first, and a
+            // session's read-back covers only that session's own recording - so "Carry on" threw away the
+            // whole transcript before it. Measured on the P30: 42 characters, Carry on, 240 more, and the
+            // screen ended on "1 line" holding the 240. Within one session the read-back still replaces the
+            // live text, because the live text was only ever the partial line above.
             if (whole is { Length: > 0 })
-            {
-                _lines.Clear();
                 _lines.Add(whole.Trim());
-            }
         }
         catch (OperationCanceledException)
         {

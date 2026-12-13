@@ -187,6 +187,31 @@ public class InterpreterTests : TestContext
     }
 
     [Fact]
+    public void The_empty_box_shows_a_pencil_not_english_words_and_it_goes_once_typed_in()
+    {
+        // "Type it" was the last English in the box the keyboard opens. A placeholder can only
+        // hold text, so a drawn pencil sits over the empty box instead, and leaves with the
+        // first letter typed.
+        Wire(mine: "en", where: new Whereabouts("JP", CountrySource.Timezone, "ZA"));
+        var screen = Screen();
+        screen.WaitForAssertion(() => Assert.Equal(2, screen.FindAll("button.keys").Count));
+
+        screen.Find("button.keys").Click();
+
+        screen.WaitForAssertion(() =>
+        {
+            var box = screen.Find("textarea.half-type");
+            Assert.Null(box.GetAttribute("placeholder"));
+            Assert.Equal("What to translate", box.GetAttribute("aria-label"));
+            Assert.Equal("true", screen.Find("svg.half-type-hint").GetAttribute("aria-hidden"));
+        });
+
+        screen.Find("textarea.half-type").Input("Good morning");
+
+        screen.WaitForAssertion(() => Assert.Empty(screen.FindAll("svg.half-type-hint")));
+    }
+
+    [Fact]
     public void Sending_what_was_typed_is_a_picture_too()
     {
         // The box the keyboard opens had a "Send" button - the same English word, on the same

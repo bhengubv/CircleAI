@@ -166,6 +166,23 @@ public class HomeClaimTests : TestContext
     }
 
     [Fact]
+    public void The_typing_way_in_is_a_picture_not_english_words()
+    {
+        // "Or type instead" was the one English sentence under the circle. It is the drawn keyboard
+        // the Translate screen uses now, still going where it went and still named for a screen
+        // reader - the words live on as its label, not as text on the glass.
+        Wire(Voices("en"));
+
+        var home = RenderComponent<Home>();
+
+        var link = home.Find("a.type-link");
+        Assert.NotNull(link.QuerySelector("svg"));
+        Assert.Equal("", link.TextContent.Trim());
+        Assert.Equal("Or type instead", link.GetAttribute("aria-label"));
+        Assert.Equal("chat", link.GetAttribute("href"));
+    }
+
+    [Fact]
     public void The_circle_shows_a_turn_started_anywhere()
     {
         // Home's half of the same agreement the tab bar is held to.

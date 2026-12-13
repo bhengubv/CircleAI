@@ -46,6 +46,27 @@ public static class LinkAudioCodec
     /// </remarks>
     public const int TranslateWireVersion = 2;
 
+    /// <summary>
+    /// The version a live hearing travels as: version 1's fields, then the hearing's name and whether this is
+    /// its end (a request), or the hearing's name (a reply).
+    /// </summary>
+    /// <remarks>
+    /// ONLY A HEARING IS WRITTEN THIS WAY, for the reason <see cref="TranslateWireVersion"/> gives: everything
+    /// else stays byte for byte what it was, and an older service refuses a hearing at the version - which is
+    /// exactly the answer an app needs to fall back to reading finished pieces.
+    /// </remarks>
+    public const int HearWireVersion = 3;
+
+    /// <summary>Longest hearing name a reader accepts: a service's names are 32 characters.</summary>
+    public const int MostHearingChars = 64;
+
+    private static int VersionFor(LinkAudioVerb verb) => verb switch
+    {
+        LinkAudioVerb.Translate => TranslateWireVersion,
+        LinkAudioVerb.Hear => HearWireVersion,
+        _ => WireVersion,
+    };
+
     /// <summary>What a writer must be able to do — the Parcel operations, abstracted.</summary>
     public interface IWriter
     {
@@ -77,13 +98,17 @@ public static class LinkAudioCodec
         var audio = request.Audio ?? Array.Empty<byte>();
         if (!LinkAudio.Fits(audio.Length, out refusal)) return false;
 
-        var translating = request.Verb == LinkAudioVerb.Translate;
-        w.WriteInt(translating ? TranslateWireVersion : WireVersion);
+        w.WriteInt(VersionFor(request.Verb));
         w.WriteInt((int)request.Verb);
         w.WriteString(request.Text ?? string.Empty);
         w.WriteString(request.Language);
         w.WriteBytes(audio);
-        if (translating) w.WriteString(request.Target);
+        if (request.Verb == LinkAudioVerb.Translate) w.WriteString(request.Target);
+        if (request.Verb == LinkAudioVerb.Hear)
+        {
+            w.WriteString(request.Hearing ?? string.Empty);
+            w.WriteInt(request.End ? 1 : 0);
+        }
         return true;
     }
 
@@ -99,19 +124,26 @@ public static class LinkAudioCodec
         ArgumentNullException.ThrowIfNull(r);
 
         var version = r.ReadInt();
-        if (version != WireVersion && version != TranslateWireVersion) return null;
+        if (version != WireVersion && version != TranslateWireVersion && version != HearWireVersion) return null;
 
         var verb = (LinkAudioVerb)r.ReadInt();
         if (!Enum.IsDefined(typeof(LinkAudioVerb), verb)) return null;
 
-        // A TRANSLATION IS VERSION 2 AND NOTHING ELSE IS: either mismatch is a layout this
-        // reader would misread, so it is refused.
-        if ((verb == LinkAudioVerb.Translate) != (version == TranslateWireVersion)) return null;
+        // EACH VERB HAS ONE VERSION: a translation is 2, a hearing 3, everything else 1. Any
+        // mismatch is a layout this reader would misread, so it is refused.
+        if (VersionFor(verb) != version) return null;
 
         var text = r.ReadString() ?? string.Empty;
         var language = r.ReadString();
         var audio = r.ReadBytes();
         var target = version == TranslateWireVersion ? r.ReadString() : null;
+        string? hearing = null;
+        var end = false;
+        if (version == HearWireVersion)
+        {
+            hearing = r.ReadString() ?? string.Empty;
+            end = r.ReadInt() == 1;
+        }
 
         // The service checks the size TOO, rather than trusting the client to have.
         // A service that trusts its callers on sizes is a service any app can crash.
@@ -120,7 +152,10 @@ public static class LinkAudioCodec
         // A translation into nowhere is not a request.
         if (verb == LinkAudioVerb.Translate && string.IsNullOrWhiteSpace(target)) return null;
 
-        return new LinkAudioRequest(verb, audio, text, language, target);
+        // Nor is a hearing name longer than any the service hands out.
+        if (hearing is { Length: > MostHearingChars }) return null;
+
+        return new LinkAudioRequest(verb, audio, text, language, target, hearing, end);
     }
 
     /// <summary>Write a reply. Oversized audio becomes a failure the caller can read.</summary>
@@ -146,15 +181,18 @@ public static class LinkAudioCodec
             return;
         }
 
-        // WHAT WAS HEARD RIDES ONLY ON A TRANSLATION'S REPLY, as version 2 - a reply to
-        // Transcribe or Speak is version 1 exactly as before.
+        // WHAT WAS HEARD RIDES ONLY ON A TRANSLATION'S REPLY, as version 2, and a hearing's
+        // name only on a hearing's, as version 3 - a reply to Transcribe or Speak is version 1
+        // exactly as before.
         var translated = reply.Heard is not null;
-        w.WriteInt(translated ? TranslateWireVersion : WireVersion);
+        var hearing = !translated && reply.Hearing is not null;
+        w.WriteInt(translated ? TranslateWireVersion : hearing ? HearWireVersion : WireVersion);
         w.WriteInt(reply.Ok ? 1 : 0);
         w.WriteString(reply.Text ?? string.Empty);
         w.WriteString(reply.Error);
         w.WriteBytes(audio);
         if (translated) w.WriteString(reply.Heard);
+        if (hearing) w.WriteString(reply.Hearing);
 
         // THE TYPED REASON, LAST AND ALWAYS (2026-12-12): after every field either version has,
         // so a reader that stops where it always stopped never meets it, and the version stays
@@ -168,9 +206,9 @@ public static class LinkAudioCodec
         ArgumentNullException.ThrowIfNull(r);
 
         var version = r.ReadInt();
-        if (version != WireVersion && version != TranslateWireVersion)
+        if (version != WireVersion && version != TranslateWireVersion && version != HearWireVersion)
             return LinkAudioReply.Failure(
-                $"CircleAI speaks audio-link v{version}; this app speaks v{TranslateWireVersion}. "
+                $"CircleAI speaks audio-link v{version}; this app speaks v{HearWireVersion}. "
                 + "One of the two needs updating.");
 
         var ok = r.ReadInt() == 1;
@@ -178,9 +216,10 @@ public static class LinkAudioCodec
         var error = r.ReadString();
         var audio = r.ReadBytes();
         var heard = version == TranslateWireVersion ? r.ReadString() ?? string.Empty : null;
+        var hearing = version == HearWireVersion ? r.ReadString() ?? string.Empty : null;
         var reason = Trailing(r);
 
-        return ok ? new LinkAudioReply(true, text, audio, null, heard)
+        return ok ? new LinkAudioReply(true, text, audio, null, heard, Hearing: hearing)
                   : LinkAudioReply.Failure(error ?? "CircleAI could not handle the audio.", reason);
     }
 

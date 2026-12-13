@@ -417,5 +417,11 @@ public sealed class WakeWordStartsWhenItsBundleLandsTests
 
         var service = Code("src", "CircleAIService", "ServiceApplication.cs");
         Assert.Contains("VoiceTrace.KeepsSpeech = CircleAI.Voice.CaptureDump.Asked(", service, StringComparison.Ordinal);
+
+        // AND THE RECOGNISER'S OWN WORDS GO THROUGH THE SAME SWITCH (2026-12-13): every transcription
+        // the service makes can be read back after a test - only when somebody asked for it.
+        var whisper = Code("src", "CircleAI", "Voice", "WhisperNetTranscriber.cs");
+        Assert.Contains("VoiceTrace.WriteSpeech(", whisper, StringComparison.Ordinal);
+        Assert.Contains("if (!KeepsSpeech", trace, StringComparison.Ordinal);
     }
 }

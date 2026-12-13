@@ -21,8 +21,10 @@ namespace CircleAI.Samples.Ui.Tests;
 public class TranscribeSessionTests : TestContext
 {
     private FakeConversation Wire(string sessionText = "")
+        => Wire(new FakeConversation { SessionText = sessionText });
+
+    private FakeConversation Wire(FakeConversation talk)
     {
-        var talk = new FakeConversation { SessionText = sessionText };
         Services.AddSingleton<IConversation>(talk);
         Services.AddSingleton<ISpokenLanguage>(new FakeSpokenLanguage());
         Services.AddSingleton(new VoiceMark());
@@ -113,5 +115,39 @@ public class TranscribeSessionTests : TestContext
         var first = markup.IndexOf("small room", StringComparison.Ordinal);
         var second = markup.IndexOf("small room", first + 1, StringComparison.Ordinal);
         Assert.True(second < 0, "the transcript was shown twice after the closing pass");
+    }
+
+    [Fact]
+    public void Carry_on_adds_to_the_transcript_and_never_wipes_what_came_before()
+    {
+        // THE READ-BACK ERASED THE MEETING (P30, 2026-12-13): 42 characters, Carry on, 240 more, and the
+        // screen ended on "1 line" holding only the 240. Each session's read-back covers that session's own
+        // recording, and the screen cleared every line before adding it.
+        var talk = Wire(new FakeConversation
+        {
+            SessionTexts = ["The first part of the meeting.", "The second part, after a break."],
+        });
+        var page = RenderComponent<Transcribe>();
+
+        page.Find("button.record").Click();                                   // Start
+        page.WaitForAssertion(() => Assert.Equal(1, talk.Sessions), TimeSpan.FromSeconds(5));
+        page.Find("button.record").Click();                                   // Stop
+        page.WaitForAssertion(() => Assert.Contains("The first part", page.Markup), TimeSpan.FromSeconds(5));
+        page.WaitForAssertion(() => Assert.Contains("Carry on", page.Find("button.record").TextContent),
+                              TimeSpan.FromSeconds(5));
+
+        page.Find("button.record").Click();                                   // Carry on
+        page.WaitForAssertion(() => Assert.Equal(2, talk.Sessions), TimeSpan.FromSeconds(5));
+        page.Find("button.record").Click();                                   // Stop
+        page.WaitForAssertion(() => Assert.Contains("after a break", page.Markup), TimeSpan.FromSeconds(5));
+
+        // Both parts, each once, in the order they were said.
+        var markup = page.Markup;
+        var first = markup.IndexOf("The first part", StringComparison.Ordinal);
+        var second = markup.IndexOf("after a break", StringComparison.Ordinal);
+        Assert.True(first >= 0, "Carry on wiped the first part of the meeting");
+        Assert.True(first < second, "the two parts are out of order");
+        Assert.Equal(-1, markup.IndexOf("The first part", first + 1, StringComparison.Ordinal));
+        Assert.Contains("2 lines", markup);
     }
 }
