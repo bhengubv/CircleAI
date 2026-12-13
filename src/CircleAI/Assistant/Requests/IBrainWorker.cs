@@ -59,6 +59,15 @@ public sealed record BrainWorkerStatus(
 /// Somebody is still saying this: read as far as it goes and write nothing (<see cref="GenerationOptions.JustRead"/>).
 /// </param>
 /// <param name="Conversation">The conversation this goes on, for a brain that keeps one (<see cref="GenerationOptions.Conversation"/>).</param>
+/// <param name="Until">
+/// The latest the whole answer may run to, however steadily it gets on; null sets no end but <paramref name="Deadline"/>'s.
+/// <paramref name="Deadline"/> is the first stretch the turn may go without progress, and each piece of progress gives it as
+/// long again (<see cref="TurnProgress"/>); this is where that stops.
+/// </param>
+/// <param name="WriteCost">
+/// How long a token of an answer took this brain to write here when an answer last measured it, as the service remembers
+/// it; null when none has (<see cref="GenerationOptions.WriteCost"/>). A brain just loaded sizes its first answer by it.
+/// </param>
 public sealed record BrainJob(
     string AskId,
     IReadOnlyList<ChatMessage> Messages,
@@ -71,13 +80,54 @@ public sealed record BrainJob(
     bool Plain = false,
     bool Tools = false,
     bool JustRead = false,
-    string? Conversation = null);
+    string? Conversation = null,
+    DateTimeOffset? Until = null,
+    TimeSpan? WriteCost = null);
 
-/// <summary>A piece of an answer, or the end of one.</summary>
-/// <param name="Text">The new text (may be empty on the final piece).</param>
+/// <summary>A piece of an answer, or the end of one - or, with no text, how far the turn has got.</summary>
+/// <param name="Text">The new text (may be empty on the final piece, and is empty on a piece of progress).</param>
 /// <param name="Final">This is the last piece.</param>
 /// <param name="Timing">Measured timing, on the final piece.</param>
-public sealed record BrainChunk(string Text, bool Final = false, TurnTiming? Timing = null);
+/// <param name="Progress">How far the turn has got, on a piece that carries no text: the deadline counts it as progress.</param>
+public sealed record BrainChunk(string Text, bool Final = false, TurnTiming? Timing = null, TurnProgress? Progress = null);
+
+/// <summary>How far a turn has got: what it is doing, and how much of its prompt and answer is done.</summary>
+/// <remarks>
+/// A WORD WAS THE ONLY PROGRESS THERE WAS. The deadline gave an answer two minutes from its start to its first word, and
+/// reading the prompt, thinking and running a tool all counted as nothing: on StarDust on 2026-12-12 a watch reading a token
+/// every two and a half seconds was 48 tokens into a 618-token prompt when the two minutes ran out, working all the while,
+/// and nothing anywhere said how far it had got. Each of these counts now, and says so.
+/// </remarks>
+/// <param name="Phase">What the turn is doing: <see cref="Preparing"/>, <see cref="Reading"/>, <see cref="Thinking"/>, <see cref="Writing"/> or <see cref="Tool"/>.</param>
+/// <param name="ToRead">The tokens this turn reads - its prompt less what the brain already held; -1 until it is known.</param>
+/// <param name="Read">How many of them it has read.</param>
+/// <param name="Written">The tokens it has written, thought and answer together.</param>
+public sealed record TurnProgress(string Phase, int ToRead = -1, int Read = 0, int Written = 0)
+{
+    /// <summary>Putting the prompt together: notes, history, what fits.</summary>
+    public const string Preparing = "preparing";
+
+    /// <summary>Reading the prompt.</summary>
+    public const string Reading = "reading";
+
+    /// <summary>Thinking before it answers.</summary>
+    public const string Thinking = "thinking";
+
+    /// <summary>Writing the answer.</summary>
+    public const string Writing = "writing";
+
+    /// <summary>Running a tool it called.</summary>
+    public const string Tool = "tool";
+
+    /// <summary>Whether this is further on than <paramref name="before"/>: another token read or written, or another phase.</summary>
+    public bool Beyond(TurnProgress? before) =>
+        before is null || Read > before.Read || Written > before.Written
+        || !string.Equals(Phase, before.Phase, StringComparison.Ordinal);
+
+    /// <summary>One text-free log fragment: "reading 120/618, wrote 0".</summary>
+    public override string ToString() =>
+        ToRead >= 0 ? $"{Phase} {Read}/{ToRead}, wrote {Written}" : $"{Phase}, wrote {Written}";
+}
 
 /// <summary>
 /// The brain answering a turn: the main brain, or a specialist a router brought in beside it.

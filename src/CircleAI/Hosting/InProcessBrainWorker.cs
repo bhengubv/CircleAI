@@ -13,6 +13,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using CircleAI.Assistant.Lifecycle;
 using CircleAI.Assistant.Requests;
@@ -216,8 +217,27 @@ public sealed class InProcessBrainWorker : IBrainWorker
                 new Failure(FailureKind.Unknown, Certainty.Certain, WorkPhase.Prefill, null, "released", "the brain was released", _clock.GetUtcNow()));
 
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var left = job.Deadline - _clock.GetUtcNow();
-            if (left > TimeSpan.Zero) deadline.CancelAfter(left);
+            var started = _clock.GetUtcNow();
+            var left = job.Deadline - started;
+
+            // PROGRESS GIVES THE TURN AS LONG AGAIN, UP TO ITS END (2026-12-12). The stretch a turn may go without getting
+            // anywhere is the one it began with; a token read or written, a phase begun, a tool run, each starts it again -
+            // where only a word did, and a watch reading its prompt for two minutes was stopped 48 tokens in. However it
+            // progresses, the answer stops at its end (BrainJob.Until). The coordinator holds the same rule over the same
+            // progress, so the two cannot disagree about whether a turn is getting anywhere.
+            void Rearm()
+            {
+                if (left <= TimeSpan.Zero) return;
+                var next = left;
+                if (job.Until is { } end)
+                {
+                    var rest = end - _clock.GetUtcNow();
+                    if (rest < next) next = rest > TimeSpan.Zero ? rest : TimeSpan.FromMilliseconds(1);
+                }
+                try { deadline.CancelAfter(next); }
+                catch (ObjectDisposedException) { /* the turn is over */ }
+            }
+            Rearm();
 
             var recorder = new TurnTimingRecorder();
             // THE QUESTION'S OWN EFFORT, chosen where the question came in (EffortRouter), and a
@@ -236,10 +256,17 @@ public sealed class InProcessBrainWorker : IBrainWorker
                 ReadWithin = left > TimeSpan.Zero
                     ? TimeSpan.FromTicks(Math.Min((left * ReadingShare).Ticks, (job.Conversation is null ? ReadingLimit : ThreadLimit).Ticks))
                     : null,
+                // THE WHOLE ANSWER'S TIME, for a brain that sizes its notes and its answer to it (Fit).
+                AnswerWithin = job.Until is { } until && until > started ? until - started : null,
+                // AND WHEN IT HAS TO HAVE ENDED, for a brain that ends it on a finished sentence before then rather than wherever
+                // the end finds it (SentenceStop) - read on this worker's clock, said on the real one.
+                AnswerBy = job.Until is { } end ? DateTimeOffset.UtcNow + (end - started) : null,
+                // AND HOW FAST IT WRITES, AS THE SERVICE REMEMBERS IT, for a brain that has written nothing since its load.
+                WriteCost = job.WriteCost,
+                // AND THE ASK IT ANSWERS, so a tool it runs is run once however often the ask is (ToolJournal).
+                TurnId = job.JustRead ? null : job.AskId,
             };
             var clock = Stopwatch.StartNew();
-            long ttft = -1;
-            var pieces = 0;
 
             // AND BEFORE EVERY ANSWER (S6): an illegal instruction or a SIGSEGV in the kernels
             // ends this process mid-answer with no catch block run.
@@ -247,72 +274,160 @@ public sealed class InProcessBrainWorker : IBrainWorker
             lock (_gate) { knobs = _knobs; _inTurn = true; _answering = null; }
             using var risky = CircleAI.Assistant.RiskySteps.Begin($"generate {brain.ModelId} | {knobs}");
 
-            // A TURN WITH TOOLS IS ANSWERED WHOLE (OPEN-GAPS A16): the engine's own tool for a
-            // plain intent, else the agentic loop (ToolTurn) - and the caller, which asked with
-            // tools because its streamed answer began a call, replaces what it showed with this.
-            if (job.Tools)
+            // THE ANSWER AND ITS PROGRESS COME THROUGH ONE CHANNEL (2026-12-12). A piece of answer could only be handed on
+            // when the stream gave one, and a turn reading its prompt gives none for minutes; so the turn runs beside this
+            // and hands on both - its words as they come, and how far it has got, once a second and at every new phase.
+            var pieces = Channel.CreateUnbounded<BrainChunk>(new UnboundedChannelOptions { SingleReader = true });
+            string? toldPhase = null;
+            var toldAt = 0L;
+            void OnProgress()
             {
-                string answer;
+                Rearm();
+                var phase = recorder.Phase ?? TurnProgress.Preparing;
+                var now = Stopwatch.GetTimestamp();
+                if (string.Equals(phase, toldPhase, StringComparison.Ordinal) && Stopwatch.GetElapsedTime(toldAt, now) < ProgressEvery) return;
+                toldPhase = phase;
+                toldAt = now;
+                pieces.Writer.TryWrite(new BrainChunk(string.Empty, Progress: new TurnProgress(phase, recorder.ToRead, recorder.Read, recorder.Written)));
+            }
+            recorder.Progressed += OnProgress;
+
+            var producing = Task.Run(async () =>
+            {
+                Exception? failed = null;
                 try
                 {
-                    answer = await ToolTurn.RunAsync(brain.Service, LastUserTurn(job.Messages), job.RetrievalQuery, options, deadline.Token)
-                        .ConfigureAwait(false);
+                    await TurnAsync(brain, job, options, recorder, clock, pieces.Writer, Rearm, deadline.Token).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) { throw; }
-                catch (BrainWorkerException) { throw; }
-                catch (Exception ex)
-                {
-                    throw new BrainWorkerException(Classify(ex, WorkPhase.Prefill, Working(brain), _clock.GetUtcNow()), ex);
-                }
+                catch (Exception ex) { failed = ex; }
+                finally { pieces.Writer.TryComplete(failed); }
+            });
 
-                ttft = clock.ElapsedMilliseconds;
-                _log($"tool turn answered in {ttft} ms");
-                if (answer.Length > 0) yield return new BrainChunk(answer);
-                yield return Ending(Working(brain), recorder, clock.ElapsedMilliseconds, ttft, answer.Length > 0 ? 1 : 0);
-                yield break;
-            }
-
-            var stream = brain.Service.StreamAsync(job.Messages, options, deadline.Token).GetAsyncEnumerator(deadline.Token);
             try
             {
-                while (true)
-                {
-                    string piece;
-                    try
-                    {
-                        if (!await stream.MoveNextAsync().ConfigureAwait(false)) break;
-                        piece = stream.Current;
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (BrainWorkerException) { throw; }
-                    catch (Exception ex)
-                    {
-                        throw new BrainWorkerException(
-                            Classify(ex, pieces == 0 ? WorkPhase.Prefill : WorkPhase.Decode, Working(brain), _clock.GetUtcNow()), ex);
-                    }
-
-                    if (string.IsNullOrEmpty(piece)) continue;
-                    if (ttft < 0) ttft = clock.ElapsedMilliseconds;
-                    pieces++;
-
-                    // A WORD'S DEADLINE, NOT THE ANSWER'S (ServiceLimits.GenerationDeadline): each piece gives the answer
-                    // as long again as it had when it began.
-                    if (left > TimeSpan.Zero) deadline.CancelAfter(left);
-                    yield return new BrainChunk(piece);
-                }
+                await foreach (var chunk in pieces.Reader.ReadAllAsync().ConfigureAwait(false))
+                    yield return chunk;
             }
             finally
             {
-                await stream.DisposeAsync().ConfigureAwait(false);
-            }
+                recorder.Progressed -= OnProgress;
 
-            yield return Ending(Working(brain), recorder, clock.ElapsedMilliseconds, ttft, pieces);
+                // THE CALLER STOPPED READING, OR THE TURN ENDED: either way the turn is over before the brain is let go.
+                if (!producing.IsCompleted)
+                {
+                    try { deadline.Cancel(); } catch (ObjectDisposedException) { }
+                }
+                try { await producing.ConfigureAwait(false); }
+                catch { /* its failure went through the channel */ }
+            }
         }
         finally
         {
             lock (_gate) _inTurn = false;
             _one.Release();
         }
+    }
+
+    // How often a turn's progress is handed on while nothing else changes: often enough to show it moving, seldom enough
+    // to be nothing beside the turn.
+    private static readonly TimeSpan ProgressEvery = TimeSpan.FromSeconds(1);
+
+
+    // The turn itself, handing its words and its end into the channel: the tool turn when the job allows tools and one fits,
+    // else the streamed answer.
+    private async Task TurnAsync(InProcessBrain brain, BrainJob job, GenerationOptions options, TurnTimingRecorder recorder,
+        Stopwatch clock, ChannelWriter<BrainChunk> pieces, Action rearm, CancellationToken ct)
+    {
+        long ttft = -1;
+        var written = 0;
+
+        // A TURN WITH TOOLS IS ANSWERED WHOLE (OPEN-GAPS A16): the engine's own tool for a
+        // plain intent, else the agentic loop (ToolTurn) - and the caller, which asked with
+        // tools because its streamed answer began a call, replaces what it showed with this.
+        //
+        // UNLESS NO TOOL CAN BE READ IN THE TURN'S TIME (2026-12-12): then it is answered below,
+        // streamed, like any other turn, and the tools stay on for a turn that can afford them.
+        if (job.Tools)
+        {
+            // ITS WORDS AS THEY ARE WRITTEN (2026-12-12; GenerationOptions.OnAnswer): a pass of the loop that is not a call
+            // hands its words on as it writes them, and each is progress.
+            var streamed = new System.Text.StringBuilder();
+            var firstWord = -1L;
+            var toolOptions = options.WithOnAnswer(piece =>
+            {
+                lock (streamed) streamed.Append(piece);
+                Interlocked.CompareExchange(ref firstWord, clock.ElapsedMilliseconds, -1);
+                rearm();
+                pieces.TryWrite(new BrainChunk(piece));
+            });
+
+            string? answer;
+            try
+            {
+                answer = await ToolTurn.TryRunAsync(brain.Service, LastUserTurn(job.Messages), job.RetrievalQuery, toolOptions, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (BrainWorkerException) { throw; }
+            catch (Exception ex)
+            {
+                throw new BrainWorkerException(Classify(ex, WorkPhase.Prefill, Working(brain), _clock.GetUtcNow()), ex);
+            }
+
+            if (answer is not null)
+            {
+                // WHAT WAS NOT HANDED ON AS IT WAS WRITTEN goes now - the whole of an answer the engine worded from a tool
+                // it ran itself, the rest of one that was. An answer that is not what was shown (a later pass wrote it) adds
+                // nothing to what the person already has.
+                string shown;
+                lock (streamed) shown = streamed.ToString();
+                var rest = shown.Length == 0 ? answer
+                    : answer.StartsWith(shown, StringComparison.Ordinal) ? answer[shown.Length..]
+                    : string.Empty;
+                ttft = Interlocked.Read(ref firstWord) is >= 0 and var first ? first : clock.ElapsedMilliseconds;
+                _log($"tool turn answered in {clock.ElapsedMilliseconds} ms{(shown.Length > 0 ? $", its words handed on from {ttft} ms" : string.Empty)}");
+                if (rest.Length > 0) pieces.TryWrite(new BrainChunk(rest));
+                pieces.TryWrite(Ending(Working(brain), recorder, clock.ElapsedMilliseconds, ttft, shown.Length + rest.Length > 0 ? 1 : 0));
+                return;
+            }
+
+            _log("tool turn: no tool fits this turn's time, so it is answered streamed");
+        }
+
+        var stream = brain.Service.StreamAsync(job.Messages, options, ct).GetAsyncEnumerator(ct);
+        try
+        {
+            while (true)
+            {
+                string piece;
+                try
+                {
+                    if (!await stream.MoveNextAsync().ConfigureAwait(false)) break;
+                    piece = stream.Current;
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (BrainWorkerException) { throw; }
+                catch (Exception ex)
+                {
+                    throw new BrainWorkerException(
+                        Classify(ex, written == 0 ? WorkPhase.Prefill : WorkPhase.Decode, Working(brain), _clock.GetUtcNow()), ex);
+                }
+
+                if (string.IsNullOrEmpty(piece)) continue;
+                if (ttft < 0) ttft = clock.ElapsedMilliseconds;
+                written++;
+
+                // A WORD IS PROGRESS, as a token read is: the turn has as long again (Rearm).
+                rearm();
+                pieces.TryWrite(new BrainChunk(piece));
+            }
+        }
+        finally
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+        }
+
+        pieces.TryWrite(Ending(Working(brain), recorder, clock.ElapsedMilliseconds, ttft, written));
     }
 
     // The last piece of an answer: what the recorder measured, else what the stream showed - and the

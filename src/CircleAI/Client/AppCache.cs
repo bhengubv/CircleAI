@@ -110,36 +110,20 @@ public static class AppCache
         return freed;
     }
 
-    /// <summary>Every file under this app's cache directory, recursively.</summary>
+    /// <summary>Every file under this app's cache directory, recursively - except the brain's.</summary>
     /// <remarks>
     /// LAST-USED IS THE LATER OF ACCESS AND WRITE. Android mounts with relatime, so
     /// an access time can lag a write; taking the later of the two is what keeps a
     /// file written this morning from looking a month old and being aged out from
     /// under something still using it.
+    /// <para>
+    /// THE SAME WALK AS THE SERVICE'S TIDY (DeviceFootprint.CacheFiles, 2026-12-12). This
+    /// had its own copy, which went into every folder of the cache - harmless in a thin app
+    /// whose cache holds no brain, and the very deletion that stopped the P30's brain
+    /// answering wherever this runs beside one, because the engine keeps its working files
+    /// in the cache folder of whichever process holds it. One walk, one rule about what it
+    /// never goes into.
+    /// </para>
     /// </remarks>
-    private static IReadOnlyList<CacheFile> Files()
-    {
-        var dir = AppPaths.Cache;
-        var files = new List<CacheFile>();
-        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return files;
-
-        try
-        {
-            foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
-            {
-                try
-                {
-                    var fi = new FileInfo(file);
-                    var used = fi.LastAccessTimeUtc > fi.LastWriteTimeUtc
-                        ? fi.LastAccessTimeUtc
-                        : fi.LastWriteTimeUtc;
-                    files.Add(new CacheFile(file, fi.Length, used));
-                }
-                catch { /* a file that vanished or cannot be stat'd is skipped */ }
-            }
-        }
-        catch { /* the whole walk failing is not fatal either */ }
-
-        return files;
-    }
+    private static IReadOnlyList<CacheFile> Files() => DeviceFootprint.CacheFiles();
 }

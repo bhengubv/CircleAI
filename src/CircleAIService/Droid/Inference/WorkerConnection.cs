@@ -192,6 +192,7 @@ public sealed class WorkerConnection : IAsyncDisposable
         }
 
         var since = 0;
+        TurnProgress? told = null;
         try
         {
             while (true)
@@ -214,6 +215,14 @@ public sealed class WorkerConnection : IAsyncDisposable
                 if (WorkerWire.GetAnswering(poll) is { } working) Name(working);
                 Check(poll, WorkPhase.Decode);
 
+                // HOW FAR THE TURN HAS GOT, HANDED ON WHEN IT HAS GOT FURTHER (2026-12-12): the coordinator's deadline counts
+                // it as progress, and the ask's row says where it is.
+                if (WorkerWire.GetProgress(poll) is { } progress && progress.Beyond(told))
+                {
+                    told = progress;
+                    yield return new BrainChunk(string.Empty, Progress: progress);
+                }
+
                 poll.TryGetValue(WorkerWire.Text, out var text);
                 if (!string.IsNullOrEmpty(text))
                 {
@@ -226,7 +235,14 @@ public sealed class WorkerConnection : IAsyncDisposable
                 {
                     if (WorkerWire.GetFailure(poll) is { } failure)
                     {
-                        if (failure.Kind == FailureKind.Cancelled) ct.ThrowIfCancellationRequested();
+                        // A TURN STOPPED IS STOPPED, AND WHO STOPPED IT IS THE COORDINATOR'S TO SAY (2026-12-12). A worker
+                        // that ran out its own deadline - or an older one that called that a cancel - raced the
+                        // coordinator's timer, and the ask was failed "Okay, I've stopped." with nobody having stopped it.
+                        if (failure.Kind is FailureKind.Cancelled or FailureKind.TimedOut)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            throw new System.OperationCanceledException("the worker stopped the answer at its own deadline");
+                        }
                         throw new BrainWorkerException(failure);
                     }
                     yield return new BrainChunk(string.Empty, Final: true, Timing: WorkerWire.GetTiming(poll));

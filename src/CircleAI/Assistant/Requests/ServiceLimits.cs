@@ -23,8 +23,10 @@ namespace CircleAI.Assistant.Requests;
 /// <param name="AssistantStaleAfter">A spoken question nobody heard answered within this is not worth speaking.</param>
 /// <param name="LoadWaitBudget">How long one ask waits for the model to come up after its turn came.</param>
 /// <param name="GenerationDeadline">
-/// The longest one answer may go without a new word: from its start to its first word, and from each word to the next. An
-/// answer that keeps writing is never cut; MaxTokensSpoken and MaxTokensTyped bound how long it can be.
+/// The longest one answer may go without progress: without a token of its prompt read, a token written - thought or
+/// answer - a phase begun or a tool run (<see cref="TurnProgress"/>). An answer that keeps getting somewhere is not cut by
+/// it; <see cref="AnswerLimit"/> is where a watched answer stops however it gets on, and MaxTokensSpoken and
+/// MaxTokensTyped bound how long it can be.
 /// </param>
 /// <param name="MaxTokensSpoken">The longest answer to a spoken question.</param>
 /// <param name="MaxTokensTyped">The longest answer to a typed question.</param>
@@ -104,6 +106,28 @@ public sealed record ServiceLimits(
         if (total <= 8.5) return Default with { HistoryChars = 2400, QueueCapacity = 12 };
         return Default with { HistoryChars = 6000, QueueCapacity = 24, PerCallerQueued = 4, PerFirstPartyQueued = 8 };
     }
+
+    /// <summary>
+    /// The longest an answer somebody is waiting for - the Assistant and Foreground lanes - may take from its start to its
+    /// last word, however steadily it gets on. Background work has no such end; its deadline is its progress's.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A DEADLINE THAT COUNTS PROGRESS NEEDS AN END (2026-12-12). Two minutes without a word was the only limit there was, and
+    /// it stopped a watch that was working; counted against progress instead, an answer that keeps reading and writing could
+    /// go on for as long as its tokens allow - 512 typed tokens on StarDust, at two and a half seconds each, is twenty-one
+    /// minutes, for a caller (B!) that waits ten. Eight minutes leaves that caller the queue's wait and a cold load inside
+    /// its ten, and the brain sizes its notes and its answer to it (GenerationOptions.AnswerWithin).
+    /// </para>
+    /// <para>
+    /// AN INIT PROPERTY, NOT A PARAMETER: every limits record built before it keeps building, and gets the eight minutes.
+    /// </para>
+    /// </remarks>
+    public TimeSpan AnswerLimit { get; init; } = TimeSpan.FromMinutes(8);
+
+    /// <summary>The longest an answer in this lane may run in all; null for a lane with no such end (Background).</summary>
+    public TimeSpan? AnswerLimitFor(AskLane lane) =>
+        lane == AskLane.Background || AnswerLimit <= TimeSpan.Zero ? null : AnswerLimit;
 
     /// <summary>The longest answer for an ask.</summary>
     public int MaxTokensFor(bool spoken) => spoken ? MaxTokensSpoken : MaxTokensTyped;

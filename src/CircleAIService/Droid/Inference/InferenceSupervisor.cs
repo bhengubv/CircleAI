@@ -872,6 +872,41 @@ public sealed class InferenceSupervisor : IBrainWorker
     // ── choosing the model ───────────────────────────────────────────────────
 
     /// <summary>
+    /// Whether this device runs a second mind beside the floor, asked of the brains installed and usable here now - the
+    /// same question <see cref="Choose"/> asks before a deep slot loads anything (ConcurrentMinds.RunsASecondMind).
+    /// </summary>
+    /// <remarks>
+    /// ASKED BEFORE A BACKGROUND ASK IS ROUTED, NOT ONLY WHEN THE DEEP SLOT LOADS (2026-12-12). On a watch that runs one mind
+    /// the deep slot chooses nothing, and a background ask routed to it waited on a brain that would never come, told "my
+    /// brain is still being set up" by a coordinator whose brain was never going to be. Such an ask belongs on the floor,
+    /// in its background lane, giving way to anybody who speaks. False when the question cannot be answered: one mind is
+    /// the safe answer on a device whose brains cannot be read.
+    /// </remarks>
+    public bool RunsASecondMind()
+    {
+        try
+        {
+            var catalogue = _catalogue();
+            var probe = DeviceProbe.Snapshot();
+            using var registry = new ModelRegistryService();
+            using var loader = new BundleModelLoader(_store, registry);
+            _ = DeviceAwareModelSelector.Preferring(catalogue, registry);
+            var tuning = BrainTuning.Current();
+            bool UsableNow(string id) => registry.GetLatestModel(id) is { Retired: false, Modality: ModelModality.Chat } e
+                                         && !BrainCompanions.IsCompanion(e) && EngineChoice.CanRun(e) && loader.ModelPresent(id)
+                                         && !CrashVerdict.IsRefused(catalogue, id)
+                                         && !tuning.Avoids(id) && !(KilledAt(id) is { } killed && probe.UsableRamGb < killed);
+            return CircleAI.Assistant.ConcurrentMinds.RunsASecondMind(
+                loader.InstalledIds().Where(UsableNow).Select(id => registry.GetLatestModel(id)!).ToList(),
+                e => ModelFit.CouldKeepInRam(e, probe));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Which model to load: the same rules the brain host used, with the floor as data -
     /// and a better model that has never loaded here waits until it is validated.
     /// </summary>
@@ -912,6 +947,21 @@ public sealed class InferenceSupervisor : IBrainWorker
         // The best brain on the phone for a pick that must name one: one it may use now, else one it may use.
         string? StandIn() => loader.BestInstalledChatModel(probe, refused: id => !UsableNow(id))
                              ?? loader.BestInstalledChatModel(probe, refused: id => !Usable(id));
+
+        // THE SECOND MIND RUNS ONLY WHERE THE DEVICE CAN HOLD ONE (2026-12-12). The deep slot
+        // (":inference2") is a SECOND brain beside the floor; on a device that cannot keep a brain
+        // whole in RAM to be the floor, or whose best brain is the one the floor already runs (a watch
+        // holding only the 2B), a second mind is a duplicate that only strains the device - two 2Bs on
+        // a 1.8 GB watch ran it out of memory and took other apps with it. The deep slot then chooses
+        // nothing, so it loads nothing and the floor holds the conversation alone. Whether to run two
+        // at all is the one owner of that question (ConcurrentMinds.RunsASecondMind).
+        if (_deepSlot && !CircleAI.Assistant.ConcurrentMinds.RunsASecondMind(
+                loader.InstalledIds().Where(UsableNow).Select(id => registry.GetLatestModel(id)!).ToList(),
+                e => ModelFit.CouldKeepInRam(e, probe)))
+        {
+            Say("this device runs one mind: no second brain fits beside the floor (or its best brain is the floor's own); the deep slot stays idle");
+            return null;
+        }
 
         // A BRAIN PINNED FOR A TEST (S9) before the plan, and still under every rule below it.
         string? wanted = Pinned() ?? options.ModelId;

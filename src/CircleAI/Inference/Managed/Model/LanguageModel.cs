@@ -352,9 +352,10 @@ public sealed class LanguageModel
     public ThoughtWatch? Watch { get; set; }
 
     /// <summary>
-    /// Asked before each layer of a batch (ForwardBatch): true stops the pass there with an
-    /// <see cref="OperationCanceledException"/>, the state it was reading into left part-read for the caller to reset.
-    /// For work that must stand aside for a question - the indexing queue's Watch. Null never stops a pass.
+    /// Asked before each layer of a pass - a batch's (ForwardBatch) or one token's (Forward): true stops the pass there
+    /// with an <see cref="OperationCanceledException"/>, the state it was reading into left part-read for the caller to
+    /// reset or rewind. For work that must stand aside for a question - the indexing queue's Watch - and for a turn whose
+    /// answer is no longer wanted while it reads its prompt. Null never stops a pass.
     /// </summary>
     public Func<bool>? Interrupt { get; set; }
 
@@ -719,6 +720,10 @@ public sealed class LanguageModel
         RopeAngles(t, h, w);
         for (var il = 0; il < c.Layers; il++)
         {
+            // A STOP BEFORE EACH LAYER OF ONE TOKEN TOO (2026-12-12), as a batch has: on StarDust a token is two and a half
+            // seconds, and a cancelled prompt read a token at a time waited for the whole of each. The caller goes back to a
+            // whole point (ManagedChatGenerator.Unwind).
+            if (Interrupt?.Invoke() == true) throw new OperationCanceledException("The pass was asked to stop.");
             if (_skip is { } skip && skip[il])
             {
                 // A SKIPPED LAYER: the thought passes through unchanged. Lossless where the layer adds nothing.

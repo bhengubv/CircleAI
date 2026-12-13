@@ -15,6 +15,10 @@
 //
 // These tests drive it with synthetic audio and a fake transcriber, so the
 // endpointing is what is under test rather than whisper.
+//
+// IN THE OUTLOUD COLLECTION (2026-12-12). A session now asks OutLoud whether the
+// phone is talking, and OutLoud is one static per process: these run beside the
+// other tests that set it, never at the same time, and start from a quiet phone.
 
 using System;
 using System.Collections.Generic;
@@ -26,9 +30,20 @@ using Xunit;
 
 namespace CircleAI.Tests;
 
-public class SpokenSessionTests
+[Collection("OutLoud")]
+public class SpokenSessionTests : IDisposable
 {
     private const int Rate = 16_000;
+
+    private DateTimeOffset _now = new(2026, 12, 12, 17, 22, 0, TimeSpan.Zero);
+
+    public SpokenSessionTests() => OutLoud.Reset();
+
+    public void Dispose()
+    {
+        OutLoud.Reset();
+        OutLoud.Clock = () => DateTimeOffset.UtcNow;
+    }
 
     /// <summary>A block of "speech" or silence, 16-bit mono at 16 kHz.</summary>
     private static byte[] Block(double ms, double amplitude)
@@ -96,6 +111,10 @@ public class SpokenSessionTests
 
     private static SpokenSession Session(IVoiceTranscriber t, double silenceMs = 1000) =>
         new(new NullAudioCapture(), t, "en") { SilenceToEndMs = silenceMs };
+
+    /// <summary>A session told whether the phone is talking by the test, not by OutLoud.</summary>
+    private static SpokenSession Session(IVoiceTranscriber t, Func<bool> phoneTalking, double silenceMs = 1000) =>
+        new(new NullAudioCapture(), t, "en") { SilenceToEndMs = silenceMs, OwnVoiceNow = phoneTalking };
 
     [Fact]
     public async Task A_sentence_then_a_pause_is_written_down()
@@ -363,5 +382,113 @@ public class SpokenSessionTests
         await s.DisposeAsync();
 
         await Assert.ThrowsAsync<ObjectDisposedException>(() => s.ReadAgainAsync());
+    }
+
+    // -- The phone's own voice ------------------------------------------------
+    //
+    // MEASURED ON THE P30 ON 2026-12-12. A translation the Translate screen had
+    // queued was still being said when the person opened Transcribe and pressed
+    // Start, and the session wrote 23 seconds of the phone's own Japanese into the
+    // meeting as "ZARBAN! YIBING! ... Elrato, Elrato, Elrato". The turn's
+    // microphone and the wake loop both skip what the phone says; the session never
+    // asked.
+
+    [Fact]
+    public async Task The_phones_own_voice_is_not_written_down()
+    {
+        var talking = true;
+        var fake = new FakeTranscriber("ZARBAN YIBING");
+        await using var s = Session(fake, () => talking);
+
+        await Feed(s, Speech(900), Speech(900), Speech(900));   // the phone, saying a translation
+        talking = false;
+        await Feed(s, Quiet(1200));
+
+        Assert.Equal(0, fake.Calls);
+        Assert.Equal("", s.Text);
+        Assert.Equal(0, s.RecordedSeconds);
+        Assert.InRange(s.OwnVoiceSeconds, 2.6, 2.8);
+    }
+
+    [Fact]
+    public async Task Somebody_talking_after_the_phone_is_written_down_without_it()
+    {
+        // AND NOT DEAF AFTERWARDS. Whoever answers what the phone said is the reason
+        // it said it.
+        var talking = true;
+        var fake = new FakeTranscriber("it has been fascinating being here");
+        await using var s = Session(fake, () => talking);
+
+        await Feed(s, Speech(2000));                 // the phone
+        talking = false;
+        await Feed(s, Speech(900), Quiet(1200));     // the person
+
+        Assert.Equal(1, fake.Calls);
+        Assert.Equal("it has been fascinating being here", s.Text);
+
+        // Their sentence alone, not with the phone's two seconds in front of it.
+        Assert.InRange(fake.Lengths[0], 0.8, 1.5);
+    }
+
+    [Fact]
+    public async Task A_sentence_the_phone_talks_over_is_neither_cut_nor_filled_with_it()
+    {
+        // The phone talking is not the room going quiet, so it does not end the piece -
+        // not even when it lasts longer than the pause that would - and none of it
+        // goes into the piece.
+        var talking = false;
+        var fake = new FakeTranscriber("the board meets on the second of April");
+        await using var s = Session(fake, () => talking, silenceMs: 1000);
+
+        await Feed(s, Speech(900));                  // the person, mid-sentence
+        talking = true;
+        await Feed(s, Speech(1500));                 // the phone, over them
+        talking = false;
+        await Feed(s, Speech(600), Quiet(1200));     // and they carry on
+
+        Assert.Equal(1, fake.Calls);
+        Assert.InRange(fake.Lengths[0], 1.4, 2.0);   // 0,9 + 0,6 s of them, and a moment of quiet
+    }
+
+    [Fact]
+    public async Task The_closing_pass_never_hears_the_phone()
+    {
+        // The recording is what is read again at the end, so the phone is kept out
+        // of that too.
+        var talking = false;
+        var fake = new FakeTranscriber("one", "two", "one two");
+        await using var s = Session(fake, () => talking);
+
+        await Feed(s, Speech(900), Quiet(1200));
+        talking = true;
+        await Feed(s, Speech(3000));
+        talking = false;
+        await Feed(s, Speech(900), Quiet(1200));
+        await s.ReadAgainAsync();
+
+        Assert.Equal(3, fake.Calls);
+        Assert.InRange(fake.Lengths[2], 1.8, 3.0);   // two sentences, without the phone's three seconds
+        Assert.InRange(s.OwnVoiceSeconds, 2.9, 3.1);
+    }
+
+    [Fact]
+    public async Task By_default_it_asks_the_one_owner_of_whether_the_phone_is_talking()
+    {
+        // OutLoud, which the players that speak for the app mark - the question the
+        // turn's microphone and the wake loop already ask. A private answer of its own would
+        // be this repo's commonest defect again: one place that knows, one place that
+        // needs it, and no wire between them.
+        OutLoud.Clock = () => _now;
+        var fake = new FakeTranscriber("the phone");
+        await using var s = Session(fake);
+
+        using (OutLoud.While())
+            await Feed(s, Speech(900));
+
+        _now += OutLoud.Settle + TimeSpan.FromMilliseconds(1);
+        await Feed(s, Quiet(1200));
+
+        Assert.Equal(0, fake.Calls);
+        Assert.InRange(s.OwnVoiceSeconds, 0.8, 1.0);
     }
 }

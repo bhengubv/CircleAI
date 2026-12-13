@@ -27,6 +27,8 @@ public static class LinkTurnCodec
     public const string KeyReply = "reply";
     /// <summary>Bundle key: the failure reason, when not ok.</summary>
     public const string KeyError = "error";
+    /// <summary>Bundle key: the TYPED reason a reply failed (an <see cref="EgressDenial"/> name), when one applies. Appended.</summary>
+    public const string KeyReason = "reason";
 
     /// <summary>A request as a string map ready for a Bundle.</summary>
     public static IReadOnlyDictionary<string, string> Encode(LinkTurnRequest req)
@@ -61,6 +63,7 @@ public static class LinkTurnCodec
         };
         if (reply.Reply is not null) map[KeyReply] = reply.Reply;
         if (reply.Error is not null) map[KeyError] = reply.Error;
+        if (reply.Reason is not null) map[KeyReason] = reply.Reason;
         return map;
     }
 
@@ -71,8 +74,9 @@ public static class LinkTurnCodec
         map.TryGetValue(KeyOk, out var ok);
         map.TryGetValue(KeyReply, out var reply);
         map.TryGetValue(KeyError, out var error);
+        map.TryGetValue(KeyReason, out var reason);
         return ok == "1"
             ? LinkTurnReply.Success(reply ?? string.Empty)
-            : LinkTurnReply.Failure(string.IsNullOrEmpty(error) ? "unknown error" : error);
+            : LinkTurnReply.Failure(string.IsNullOrEmpty(error) ? "unknown error" : error, reason);
     }
 }

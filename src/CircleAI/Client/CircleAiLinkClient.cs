@@ -347,7 +347,7 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
             }
             // REFUSED AT THE DOOR (busy, too long) IS AN ANSWER, not a reason to retry.
             if (submitted.Error is { } refusal && !refusal.StartsWith("Circle AI", StringComparison.Ordinal))
-                return LinkTurnReply.Failure(refusal);
+                return LinkTurnReply.Failure(refusal, submitted.Reason);
             if (DateTimeOffset.UtcNow > give) return LinkTurnReply.Failure(submitted.Error ?? "Circle AI could not answer just now.");
             await Task.Delay(1000, ct).ConfigureAwait(false);
         }
@@ -642,6 +642,120 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
     /// </summary>
     public Task<LinkRowsReply> CanDoNowAsync(CancellationToken ct = default)
         => VerbAsync(new LinkVerbRequest(LinkVerb.CanDoNow), ct);
+
+    // ── what an app could not reach (link protocol 4, 2026-12-12) ────────────
+
+    /// <summary>Free the service's regenerable scratch: one row, the sentence saying what came back. Needs a Settings grant.</summary>
+    public Task<LinkRowsReply> ReclaimAsync(CancellationToken ct = default)
+        => VerbAsync(new LinkVerbRequest(LinkVerb.Reclaim), ct);
+
+    /// <summary>Every voice the service could speak in: <see cref="LinkVoiceRows.Voice"/> rows.</summary>
+    public Task<LinkRowsReply> VoicesAsync(CancellationToken ct = default)
+        => VerbAsync(new LinkVerbRequest(LinkVerb.Voices), ct);
+
+    /// <summary>
+    /// Get the voice for <paramref name="language"/> ready, or say where that has got to: one
+    /// <see cref="LinkVoiceRows.Fetch"/> row. Ask again to follow it. Needs a Setup grant.
+    /// </summary>
+    public Task<LinkRowsReply> VoiceFetchAsync(string language, CancellationToken ct = default)
+        => VerbAsync(new LinkVerbRequest(LinkVerb.VoiceFetch, Query: language), ct);
+
+    /// <summary>A recording job's rows (<see cref="LinkRecordingRows"/>).</summary>
+    public Task<LinkRowsReply> RecordingStatusAsync(string jobId, CancellationToken ct = default)
+        => VerbAsync(new LinkVerbRequest(LinkVerb.RecordingStatus, Query: jobId), ct);
+
+    /// <summary>Stop writing down a recording.</summary>
+    public Task<LinkRowsReply> RecordingCancelAsync(string jobId, CancellationToken ct = default)
+        => VerbAsync(new LinkVerbRequest(LinkVerb.RecordingCancel, Query: jobId), ct);
+
+    /// <summary>
+    /// Write down a recording this app holds: sent by file descriptor, written down by the service
+    /// as a job, and followed until it is done - reporting how far it has got.
+    /// </summary>
+    /// <param name="path">The recording, in this app's own storage.</param>
+    /// <param name="language">BCP-47 of what is said, or null to let the service decide.</param>
+    /// <param name="progress">Fraction done, 0 to 1.</param>
+    /// <param name="ct">Stops following; the job is stopped too.</param>
+    /// <remarks>
+    /// NEVER THROWS FOR A REFUSAL: the reason comes back in the result, as every other answer on
+    /// this client does. Only the caller's own cancellation throws.
+    /// </remarks>
+    public async Task<LinkRecordingResult> TranscribeRecordingAsync(
+        string path, string? language, IProgress<double>? progress = null, CancellationToken ct = default)
+    {
+        if (await ProtocolAsync(ct).ConfigureAwait(false) < 4)
+            return LinkRecordingResult.Failure("This Circle AI cannot write down recordings yet - update it to send one.");
+
+        var file = new System.IO.FileInfo(path);
+        if (!file.Exists) return LinkRecordingResult.Failure("That recording could not be found.");
+        if (!LinkRecording.Fits(file.Length, out var refusal)) return LinkRecordingResult.Failure(refusal!);
+
+        var request = new LinkRecordingRequest(language ?? string.Empty, Guid.NewGuid().ToString("N"), file.Extension, file.Length);
+        string? writeRefusal = null;
+        var started = await TransactAsync(
+            LinkIpc.TransactRecording,
+            data =>
+            {
+                if (!LinkRecordingCodec.TryWriteRequest(new ParcelWriter(data), request, out var why))
+                {
+                    writeRefusal = why;
+                    return;
+                }
+
+                // THE PARCEL KEEPS ITS OWN DUPLICATE of the descriptor, so this one can close now; the
+                // service reads the recording through its copy after this transaction has returned.
+                using var descriptor = ParcelFileDescriptor.Open(new Java.IO.File(path), ParcelFileMode.ReadOnly)
+                                       ?? throw new System.IO.IOException("the recording could not be opened");
+                data.WriteFileDescriptor(descriptor.FileDescriptor!);
+            },
+            reply => LinkVerbCodec.DecodeReply(ReadMap(reply)),
+            LinkRowsReply.Failure,
+            ct).ConfigureAwait(false);
+
+        if (writeRefusal is not null) return LinkRecordingResult.Failure(writeRefusal);
+        if (!started.Ok || LinkRecordingRows.ReadJob(started.Rows) is not { } job)
+            return LinkRecordingResult.Failure(started.Error ?? "Circle AI could not take that recording.");
+
+        var missed = 0;
+        try
+        {
+            while (true)
+            {
+                var polled = await RecordingStatusAsync(job.Id, ct).ConfigureAwait(false);
+                if (polled.Ok && LinkRecordingRows.ReadJob(polled.Rows) is { } now)
+                {
+                    missed = 0;
+                    progress?.Report(now.Fraction);
+                    switch (now.State)
+                    {
+                        case LinkRecordingState.Succeeded:
+                            return LinkRecordingResult.Written(LinkRecordingRows.ReadTranscript(polled.Rows)
+                                                               ?? CircleAI.Assistant.Transcript.Nothing);
+                        case LinkRecordingState.Failed:
+                        case LinkRecordingState.Cancelled:
+                            return LinkRecordingResult.Failure(now.Detail);
+                    }
+                }
+                else if (polled.Error == "no such recording")
+                {
+                    // THE SERVICE WAS RESTARTED UNDER IT. A job lives in the service's memory, so the
+                    // recording went with the process; saying so beats following nothing for ever.
+                    return LinkRecordingResult.Failure("Circle AI stopped while it was writing that down. Try it again.");
+                }
+                else if (++missed > 60)
+                {
+                    return LinkRecordingResult.Failure("Circle AI stopped answering while it was writing that down. Try it again.");
+                }
+
+                await Task.Delay(1000, ct).ConfigureAwait(false);
+            }
+        }
+        catch (System.OperationCanceledException)
+        {
+            try { await RecordingCancelAsync(job.Id, CancellationToken.None).ConfigureAwait(false); } catch { }
+            throw;
+        }
+    }
 
     /// <summary>
     /// Ask about a picture, followed until it is answered (Step 4). The picture is shrunk to what a

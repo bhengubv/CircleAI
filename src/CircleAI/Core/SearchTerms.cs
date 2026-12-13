@@ -55,6 +55,60 @@ public static class SearchTerms
         "will", "with", "would", "you", "your",
     };
 
+    /// <summary>
+    /// Words that say how to answer, not what the question is about: what a skill is chosen by
+    /// (<see cref="Subject"/>) leaves them out, while every other search keeps them.
+    /// </summary>
+    /// <remarks>
+    /// "EXPLAIN" CAME OUT OF A SKILL'S NOTE ON 2026-12-12, from StarDust. "explain rain" reduced
+    /// to {explain, rain}; no skill mentions rain, and "Money markets and avoiding scams" is
+    /// tagged with the bare verb "explain" - so the only match was on the word that says HOW to
+    /// answer, the skill's opening paragraphs about the JSE and inflation went in front of a
+    /// question about the weather, and on a watch reading a token every two and a half seconds
+    /// those 536 characters were most of the prompt that never finished being read. Its
+    /// neighbours that ask for the same thing in other words - describe, define, summarise -
+    /// go with it. EffortRouter treats "explain" as a cue about the answer's depth, never a
+    /// subject.
+    /// <para>
+    /// NOT A STOPWORD, which is where they were put first: then "Can you explain?" had no
+    /// significant word left and OverviewQuestion answered it with what the assistant can do.
+    /// A word that says how to answer is still a word of the question; it is only no subject.
+    /// </para>
+    /// </remarks>
+    public static readonly IReadOnlySet<string> AnswerForm = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "define", "describe", "explain", "summarise", "summarize",
+    };
+
+    /// <summary>
+    /// The verbs a "how does it ..." question ends on when they are what its subject does - "How do vaccines work?" - not
+    /// what the question is about.
+    /// </summary>
+    /// <remarks>
+    /// "WORK" WAS A SUBJECT IT WAS NEVER ASKED ABOUT (StarDust, 2026-12-12). "How do vaccines work?"
+    /// reduced to {vaccines, work}; no skill mentions vaccines, and four are tagged "work" - rights
+    /// at work, unfair dismissal, the building trade, a CV - so a question about medicine was
+    /// read with 504 characters on employment in front of it, on a watch where they were minutes.
+    /// Their neighbours that ask the same about anything - function, operate - go with them.
+    /// </remarks>
+    private static readonly HashSet<string> HowItGoes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "work", "works", "function", "functions", "operate", "operates",
+    };
+
+    // After "how": the helper a question about what something does is asked with.
+    private static readonly HashSet<string> Helpers = new(StringComparer.OrdinalIgnoreCase) { "do", "does", "did" };
+
+    // "How do I find work?" - the one asking is the one working: the verb is what they want, not what a subject does.
+    private static readonly HashSet<string> Askers = new(StringComparer.OrdinalIgnoreCase) { "i", "we" };
+
+    // "...look for work", "...find work": the word before it makes "work" a thing to have, which is a subject.
+    private static readonly HashSet<string> TakesWork = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "find", "finding", "get", "getting", "look", "looking", "for", "need", "want", "seek", "seeking", "start", "starting",
+        "more", "any", "some", "no", "at", "from", "off", "back",
+    };
+
     /// <summary>The characters a question is split on before matching.</summary>
     public static readonly char[] Separators =
         [' ', '\t', '\n', '\r', ',', '.', ';', ':', '?', '!', '(', ')', '"', '*', '\''];
@@ -78,5 +132,40 @@ public static class SearchTerms
             .Select(t => t.Trim())
             .Where(t => t.Length > 1 && !Stopwords.Contains(t))
             .Take(max)];
+    }
+
+    /// <summary>
+    /// The words of <paramref name="query"/> that say what it is ABOUT: its <see cref="Significant"/> words less those that
+    /// say how to answer (<see cref="AnswerForm"/>) and the verb a "how does it work?" question ends on. What a skill is
+    /// chosen by; any other search keeps them.
+    /// </summary>
+    public static List<string> Subject(string? query, int max = 8)
+    {
+        if (string.IsNullOrWhiteSpace(query)) return [];
+
+        var words = query
+            .Split(Separators, System.StringSplitOptions.RemoveEmptyEntries)
+            .Select(t => t.Trim())
+            .Where(t => t.Length > 0)
+            .ToList();
+        var verb = HowItGoesAt(words);
+        return [.. words
+            .Where((t, i) => i != verb && t.Length > 1 && !Stopwords.Contains(t) && !AnswerForm.Contains(t))
+            .Take(max)];
+    }
+
+    // Where a "how does it ..." question's own verb is - "How do vaccines work?", "explain how loans work" - or -1: its last
+    // word, one of HowItGoes, after "how" (and a helper) and a subject that is not the one asking, and not after a word that
+    // makes it a thing to have ("How do people find work?").
+    private static int HowItGoesAt(List<string> words)
+    {
+        var last = words.Count - 1;
+        if (last < 2 || !HowItGoes.Contains(words[last])) return -1;
+        var how = words.FindLastIndex(last - 1, w => string.Equals(w, "how", System.StringComparison.OrdinalIgnoreCase));
+        if (how < 0) return -1;
+        var subject = how + 1;
+        if (subject < last && Helpers.Contains(words[subject])) subject++;
+        if (subject >= last || Askers.Contains(words[subject]) || TakesWork.Contains(words[last - 1])) return -1;
+        return last;
     }
 }

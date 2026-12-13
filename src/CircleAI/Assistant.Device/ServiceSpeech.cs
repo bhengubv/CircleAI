@@ -248,6 +248,94 @@ public sealed class ServiceSpeech : ILinkSpeech, IAsyncDisposable
         }
     }
 
+    // ── what an app could not reach (2026-12-12) ─────────────────────────────
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// THE LIST THE IN-PROCESS LANGUAGE PICKER SHOWED (DeviceVoiceHost.CatalogueAsync): every voice
+    /// in the registry, sized by the selector's own choice for this phone, and whether it is here.
+    /// An app's languages screen listed nothing, because the client holds no voices - this process
+    /// does, and nothing asked it.
+    /// </remarks>
+    public Task<IReadOnlyList<VoiceRow>> VoicesAsync(CancellationToken ct = default) => _voice.CatalogueAsync(ct);
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// RENDERED, THEN THROWN AWAY - the warm-up the in-process conversation does
+    /// (DeviceConversation.PrepareAsync). Rendering one line walks every step a real reply walks:
+    /// the sideload check, the download, the phonemiser, the graph. So a voice that renders here is
+    /// a voice that will speak, and one that does not says why in the probe's own last line.
+    /// <para>
+    /// THE CHECKED GREETING IS THE LINE where the table has one, so a language whose voice cannot
+    /// read English is not judged on an English word.
+    /// </para>
+    /// </remarks>
+    public async Task<string?> PrepareVoiceAsync(string language, IProgress<string>? progress,
+                                                 CancellationToken ct = default)
+    {
+        // SWITCHED OFF MEANS OFF (Step 4): this fetches a missing voice, and the person said not to.
+        if (CircleAI.Core.ServicePreferences.Current?.AbilitiesOff.Contains(TalkingAbility) == true)
+            return "Talking is switched off. Turn it on to hear it again.";
+
+        var tag = string.IsNullOrWhiteSpace(language) ? _spoken?.Current ?? "en" : language.Trim();
+
+        // HOUSEKEEPING BEFORE PULLING MODELS, as every other path here waits for it.
+        await CircleAI.Inference.ModelSetup.WaitForHousekeepingAsync(
+            CircleAI.Device.CircleNeuronService.HousekeepingDone, _ => { }, ct,
+            atMost: TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+
+        var line = SampleLanguages.Find(tag)?.Greeting ?? "ready";
+        var wav = Path.Combine(AppPaths.Cache, $"voice-ready-{Guid.NewGuid():N}.wav");
+        try
+        {
+            var report = await Task.Run(
+                () => CircleAITtsProbe.RunCataloguedAsync(
+                    ModelStore.Path, tag, line, wav, log: said => progress?.Report(said), ct: ct),
+                ct).ConfigureAwait(false);
+
+            if (File.Exists(wav)) return null;
+
+            var lines = (report ?? string.Empty)
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            return lines.Length == 0 ? $"No voice for '{tag}' could be opened." : lines[^1];
+        }
+        finally
+        {
+            try { File.Delete(wav); } catch { /* a temp file that outlives us is not a failure */ }
+        }
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// THE IN-PROCESS HEAD'S OWN PATH (DeviceConversation.TranscribeFileAsync), reachable from an app
+    /// at last: the recording is decoded here - AndroidAudioDecoder takes a voice memo's .m4a - read
+    /// in chunks, timed, and told apart by voice where that model is on the phone. The ears are the
+    /// same ones the spoken turns use, built once and kept.
+    /// </remarks>
+    public async Task<TranscriptionResult?> TranscribeFileAsync(string path, string? language,
+                                                               IProgress<double>? progress,
+                                                               CancellationToken ct = default)
+    {
+        // SWITCHED OFF MEANS OFF (Step 4), as for a spoken turn.
+        if (CircleAI.Core.ServicePreferences.Current?.AbilitiesOff.Contains(ListeningAbility) == true)
+            throw new InvalidOperationException("Listening is switched off. Turn it on to use it again.");
+
+        var listener = await ListenerAsync(ct).ConfigureAwait(false);
+        if (listener is null) throw new InvalidOperationException(_listenerStatus);
+
+        var tag = string.IsNullOrWhiteSpace(language) ? _spoken?.Current : language.Trim();
+        if (listener.Transcriber is WhisperNetTranscriber primable)
+            primable.Vocabulary = SpokenVocabulary.For(tag ?? "en");
+
+        var result = await listener
+            .TranscribeFileAsync(path, AndroidAudioDecoder.Instance, tag, progress, ct)
+            .ConfigureAwait(false);
+
+        // A RECORDING OF NOTHING IS NOTHING, the rule the spoken path keeps (Heard): a silent file
+        // that came back as "[BLANK_AUDIO]" is a quiet room, not a sentence somebody said.
+        return result with { Text = Heard(result.Text) };
+    }
+
     /// <summary>
     /// Builds the recogniser and warms it on half a second of silence, before anybody speaks
     /// (Step 4: the ears primed before they are ready). Only when the ears are already on the

@@ -396,6 +396,65 @@ namespace CircleAI.Inference
         public TimeSpan? ReadWithin { get; init; }
 
         /// <summary>
+        /// The whole time this answer has from now, reading its prompt and writing its words; null sets no end. A brain
+        /// that measures its reading (<see cref="IReadingGenerator"/>) reads its notes in no more than half of it - they
+        /// are cut, the standing ones first, and left out only when nothing worth reading fits - and writes no more than
+        /// the rest of it holds at the speed it has measured. The question is never cut.
+        /// </summary>
+        /// <remarks>
+        /// NOT <see cref="ReadWithin"/>, WHICH IS FOR WHAT THE QUESTION DID NOT ASK FOR. That is the wait for a first word,
+        /// three seconds on a phone, and it cuts tools and history. Notes are what was found for this question and were
+        /// never cut by it, and an answer was as long as the caller allowed: on a watch reading and writing a token every
+        /// two and a half seconds (StarDust, 2026-12-12) 536 characters of notes were six minutes of reading, and 512
+        /// tokens of answer twenty-one minutes of writing, for a caller that waits ten.
+        /// </remarks>
+        public TimeSpan? AnswerWithin { get; init; }
+
+        /// <summary>
+        /// When this answer has to have ended, by the clock; null sets no end. A brain that writes its answer a token at a time
+        /// ends it on a sentence it has finished when the next could not be finished by then, at the speed it is writing now.
+        /// </summary>
+        /// <remarks>
+        /// NOT <see cref="AnswerWithin"/>, WHICH SIZES THE ANSWER BEFORE A WORD OF IT IS WRITTEN, from how fast the brain wrote
+        /// before. This is where the time actually runs out, however fast the writing turns out to be (2026-12-13). On StarDust
+        /// an answer sized with a quarter of its time to spare met a watch that had warmed and wrote 5.2 s a token where it had
+        /// written 4.0: it was stopped at its end one word short of its second sentence, and only the first was kept - the
+        /// words written after it were time spent on nothing.
+        /// </remarks>
+        public DateTimeOffset? AnswerBy { get; init; }
+
+        /// <summary>
+        /// How long one token of an answer took to write on this device when it was last measured, as the service
+        /// remembers it; null when no answer has measured it. A brain that has written nothing since it was loaded sizes
+        /// its answer by this (<see cref="AnswerWithin"/>) rather than by how fast it reads.
+        /// </summary>
+        /// <remarks>
+        /// THE FIRST ANSWER AFTER A LOAD WAS SIZED AT THE SPEED OF READING (2026-12-12). A brain measures its writing on its
+        /// own answers, and one loaded a moment ago - after a heat step, after Android took its process - has measured
+        /// none. On StarDust it read a token in 2.5 s and wrote one in 2.9 to 3.8 s, so the first answer after every load
+        /// was allowed more words than its time could write. The service remembers what every answer measured
+        /// (SelfModel, in the process that outlives the brain's) and hands it on with the turn.
+        /// </remarks>
+        public TimeSpan? WriteCost { get; init; }
+
+        /// <summary>
+        /// The ask this turn answers, as the service knows it; null for a turn that is no ask's. A tool the turn runs is
+        /// written down against it (ToolJournal), so the same ask run again after its process died does not run it twice.
+        /// </summary>
+        public string? TurnId { get; init; }
+
+        /// <summary>
+        /// Handed the words of a tool turn's answer as they are written - its passes that are not a tool call, as far as
+        /// they can be told apart from one; null leaves the turn answered whole, as before.
+        /// </summary>
+        /// <remarks>
+        /// A TOOL TURN WAS SILENT UNTIL IT WAS DONE (2026-12-12). The loop read each pass whole to look for a call in it,
+        /// so a person waiting on a watch saw nothing until the last word of the last pass: the deadline, counting words,
+        /// stopped it first. A pass is now read as it is written; what cannot be the start of a call is handed on at once.
+        /// </remarks>
+        public Action<string>? OnAnswer { get; init; }
+
+        /// <summary>
         /// Read the conversation as far as the last thing said, and stop: no answer, nothing recorded.
         /// Only a brain that reads (<see cref="IReadingGenerator"/>) is asked.
         /// </summary>
@@ -442,11 +501,18 @@ namespace CircleAI.Inference
         /// <summary>The same options, offering <paramref name="tools"/> to the model.</summary>
         public GenerationOptions WithTools(IReadOnlyList<CircleAI.Tools.ToolDefinition>? tools) => Copy(UsePrefixCache, tools);
 
+        /// <summary>The same options, writing no more than <paramref name="maxTokens"/> tokens.</summary>
+        public GenerationOptions WithMaxTokens(int maxTokens) => Copy(UsePrefixCache, Tools, maxTokens);
+
+        /// <summary>The same options, handing a tool turn's words to <paramref name="onAnswer"/> as they are written.</summary>
+        public GenerationOptions WithOnAnswer(Action<string> onAnswer) => Copy(UsePrefixCache, Tools, onAnswer: onAnswer);
+
         // EVERY PROPERTY, ONCE. Each With* is a copy with one thing changed, and a property a copy
         // forgets is a caller's choice silently dropped - so there is one list of them, here.
-        private GenerationOptions Copy(bool usePrefixCache, IReadOnlyList<CircleAI.Tools.ToolDefinition>? tools) => new()
+        private GenerationOptions Copy(bool usePrefixCache, IReadOnlyList<CircleAI.Tools.ToolDefinition>? tools, int? maxTokens = null,
+            Action<string>? onAnswer = null) => new()
         {
-            MaxTokens            = MaxTokens,
+            MaxTokens            = maxTokens ?? MaxTokens,
             Temperature          = Temperature,
             TopP                 = TopP,
             TopK                 = TopK,
@@ -461,6 +527,11 @@ namespace CircleAI.Inference
             ThinkingBudget       = ThinkingBudget,
             Plain                = Plain,
             ReadWithin           = ReadWithin,
+            AnswerWithin         = AnswerWithin,
+            AnswerBy             = AnswerBy,
+            WriteCost            = WriteCost,
+            TurnId               = TurnId,
+            OnAnswer             = onAnswer ?? OnAnswer,
             JustRead             = JustRead,
             Conversation         = Conversation,
             Spoken               = Spoken,

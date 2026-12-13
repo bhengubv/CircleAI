@@ -72,14 +72,27 @@ public sealed class PersonGate
     public void Relock() => _unlocked = false;
 
     /// <summary>
-    /// Whether an answer may leave the phone right now: <c>null</c> to allow, or the
-    /// sentence to tell the person why not. An unsecured phone is refused whatever the
-    /// unlock state — there is no lock it could have passed.
+    /// Whether an answer may leave the phone right now, as a typed reason and the sentence
+    /// that explains it, from one read of the live lock state: <see cref="EgressDenial.None"/>
+    /// with a null message allows it. An unsecured phone is refused whatever the unlock state —
+    /// there is no lock it could have passed.
     /// </summary>
-    public string? RefuseEgress()
+    /// <remarks>
+    /// THE BAR IS WHY, THE MESSAGE IS FOR THE PERSON. A caller reads the bar to decide what to
+    /// do — raise the lock, or say to set one — and shows the message. Both come from one read,
+    /// so a "needs unlock" can never arrive with a "no lock" sentence or the reverse.
+    /// </remarks>
+    public (EgressDenial Bar, string? Message) EgressDecision()
     {
-        if (!DeviceSecured) return NoDeviceLock;
-        if (!_unlocked) return NotUnlocked;
-        return null;
+        if (!DeviceSecured) return (EgressDenial.NoDeviceLock, NoDeviceLock);
+        if (!_unlocked)     return (EgressDenial.NeedsUnlock, NotUnlocked);
+        return (EgressDenial.None, null);
     }
+
+    /// <summary>
+    /// Whether an answer may leave the phone right now: <c>null</c> to allow, or the sentence
+    /// to tell the person why not — the message half of <see cref="EgressDecision"/>, kept for
+    /// callers that only show the sentence.
+    /// </summary>
+    public string? RefuseEgress() => EgressDecision().Message;
 }

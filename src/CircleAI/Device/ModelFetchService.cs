@@ -151,6 +151,37 @@ public sealed class ModelFetchService : Service
         Launch(context);
     }
 
+    /// <summary>
+    /// Stop fetching now, because the person said so. What already arrived is kept - the downloader
+    /// keeps a stopped file and its marker - and the next start carries on from it.
+    /// </summary>
+    /// <remarks>
+    /// NOTHING HERE STARTS IT AGAIN (2026-12-12). The same things that always started it still do -
+    /// the next launch, the hourly review, an ability switched on - and the setup screen says so,
+    /// rather than promising a stop that lasts for ever.
+    /// </remarks>
+    public static void Stop(Context context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        var app = context.ApplicationContext ?? context;
+        try
+        {
+            if (app.StopService(new Intent(app, typeof(ModelFetchService))))
+            {
+                global::Android.Util.Log.Info(LogTag, "stopped by the person; the bytes already here are kept");
+
+                // SAID, because the run's own ending says nothing when it was cancelled, and the
+                // readiness would otherwise go on reading "Setting up." about a fetch that stopped.
+                Report(CircleAI.Assistant.Lifecycle.BrainPhase.Paused, CircleAI.Assistant.Lifecycle.PauseReason.None,
+                       "Stopped. What already arrived is kept, and it carries on later.");
+            }
+        }
+        catch (Exception ex)
+        {
+            global::Android.Util.Log.Warn(LogTag, "could not stop: " + ex.Message);
+        }
+    }
+
     /// <summary>Starts the foreground fetch service.</summary>
     private static void Launch(Context context)
     {

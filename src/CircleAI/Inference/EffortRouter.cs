@@ -127,6 +127,15 @@ public sealed class EffortRouter
         catch { /* unknown speed: the token ceiling stands alone */ }
         var budget = Budget(effort, speed);
 
+        // A WATCH THAT HAS NOT MEASURED ITSELF DOES NOT THINK FIRST (2026-12-12). With no speed the token
+        // ceiling stood alone - 256 - and on StarDust, reading a token every two and a half seconds, that is
+        // ten minutes of hidden thought before the first word on a two-minute deadline. The first answer it
+        // writes is what measures it; after that the wait decides, below, like everywhere else.
+        if (speed is not > 0 && form == FormFactor.Watch) budget = 0;
+
+        // AND NO THOUGHT MEANS NO THINKING, not a template told to think with nothing to think in.
+        if (budget <= 0) effort = ReasoningEffort.Off;
+
         // Numbers in the invariant culture: this PC writes a decimal comma otherwise.
         var thinkingPart = budget <= 0 ? string.Empty
             : string.Create(CultureInfo.InvariantCulture, $", up to {budget} thinking tokens")
@@ -192,7 +201,13 @@ public sealed class EffortRouter
     /// <remarks>
     /// EACH LEVEL IS A WAIT: a quarter of a minute, three quarters, two minutes, five - and a
     /// ceiling in tokens for when the speed is unknown or high. Never fewer than 32, so a slow
-    /// device still gets a thought worth having.
+    /// device still gets a thought worth having -
+    /// <para>
+    /// - BUT NOT A THOUGHT THAT TAKES MORE THAN TWICE ITS WAIT (2026-12-12). On a device so slow that 32
+    /// tokens are more than twice the effort's wait, that floor made the wait what the device could not
+    /// afford: StarDust at about 0,4 tokens a second would have thought for 80 s on a 15-second effort, in
+    /// silence, before a word. Such a device answers without one. The P30's 22 s for a low thought stands.
+    /// </para>
     /// </remarks>
     public static int Budget(ReasoningEffort effort, double? tokensPerSecond)
     {
@@ -206,8 +221,13 @@ public sealed class EffortRouter
         };
         if (ceiling == 0) return 0;
         if (tokensPerSecond is not > 0) return ceiling;
-        return Math.Clamp((int)(seconds * tokensPerSecond.Value), 32, ceiling);
+        var affordable = (int)(seconds * tokensPerSecond.Value);
+        if (affordable >= SmallestThought) return Math.Min(affordable, ceiling);
+        return SmallestThought / tokensPerSecond.Value <= seconds * 2.0 ? SmallestThought : 0;
     }
+
+    /// <summary>The fewest tokens a thought is worth having in.</summary>
+    public const int SmallestThought = 32;
 
     private static bool IsComputer(FormFactor form) => form is FormFactor.Laptop or FormFactor.Desktop or FormFactor.Server;
 

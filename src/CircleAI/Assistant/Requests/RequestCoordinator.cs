@@ -46,6 +46,9 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
         public required DateTimeOffset CreatedAt { get; init; }
         public DateTimeOffset ResumeAt { get; set; }
         public int LoadFailures { get; set; }
+
+        // ANDROID KILLED THE BRAIN FOR MEMORY WHILE IT ANSWERED THIS: the next try is a smaller job (RunOneAsync).
+        public bool Leaner { get; set; }
     }
 
     private readonly IAskStore _store;
@@ -70,6 +73,9 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
     private readonly Dictionary<string, (string Asked, DateTimeOffset At, EffortChoice Choice)> _lastAnswered = new(StringComparer.Ordinal);
 
     private string? _runningId;
+
+    // HOW FAR THE ASK BEING ANSWERED HAS GOT (2026-12-12), handed out with its record while it runs and never stored.
+    private TurnProgress? _runningProgress;
 
     // What somebody has said so far, for the brain to read when it is free; the latest wins.
     private AskSubmission? _readNext;
@@ -254,8 +260,18 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
     public AskRecord? Status(string callerKey, string askId)
     {
         var ask = _store.Get(askId);
-        return ask is not null && ask.CallerKey == callerKey ? ask : null;
+        return ask is not null && ask.CallerKey == callerKey ? WithProgress(ask) : null;
     }
+
+    /// <summary>How far the ask is, while it is being answered; null when it is not, or nothing has said yet.</summary>
+    public TurnProgress? ProgressOf(string askId)
+    {
+        lock (_gate) return _runningId == askId ? _runningProgress : null;
+    }
+
+    // A running ask's record with how far it has got: the store keeps where it is, this says how far along.
+    private AskRecord WithProgress(AskRecord ask) =>
+        ask.State == AskState.Running && ProgressOf(ask.Id) is { } progress ? ask with { Progress = progress } : ask;
 
     /// <inheritdoc />
     public bool Cancel(string callerKey, string askId)
@@ -302,7 +318,7 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
 
     /// <inheritdoc />
     public IReadOnlyList<AskRecord> List(string callerKey, int limit, bool openOnly = false) =>
-        _store.List(callerKey, Math.Clamp(limit, 1, 200), openOnly);
+        _store.List(callerKey, Math.Clamp(limit, 1, 200), openOnly).Select(WithProgress).ToList();
 
     /// <inheritdoc />
     public int PositionOf(string askId) { lock (_gate) return PositionLocked(askId); }
@@ -393,6 +409,8 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
             r.Setting(ReadinessSettings.PerCallerQueued, _limits.PerCallerQueued.ToString(System.Globalization.CultureInfo.InvariantCulture));
             r.Setting(ReadinessSettings.RetentionHours, ((int)_limits.Retention.TotalHours).ToString(System.Globalization.CultureInfo.InvariantCulture));
             r.Setting(ReadinessSettings.TurnStreaming, "1");
+            r.Setting(ReadinessSettings.NoProgressSeconds, ((int)_limits.GenerationDeadline.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            r.Setting(ReadinessSettings.AnswerLimitSeconds, ((int)_limits.AnswerLimit.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
 
         _loop = Task.Factory.StartNew(() => LoopAsync(_stop.Token), CancellationToken.None,
@@ -606,6 +624,20 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
         // standing there in silence. Measured on the P30 on 2026-11-06, a spoken question weighed
         // hard spent 49 of its 71 seconds thinking before the phone made a sound.
         var choice = ask.Plain || ask.Spoken ? null : ChooseEffort(ask);
+
+        // THE ANSWER'S END (ServiceLimits.AnswerLimit): where an answer somebody waits for stops, however it gets on. The
+        // stretch without progress is the deadline's, given again by every step of progress below.
+        DateTimeOffset? until = _limits.AnswerLimitFor(entry.Lane) is { } limit ? started + limit : null;
+
+        // AFTER A MEMORY KILL, A SMALLER JOB (2026-12-12): no history and no tools to read, and half the answer. The same
+        // job again asks the same of a phone that has just shown it could not give it.
+        bool leaner;
+        lock (_gate) leaner = entry.Leaner;
+
+        // HOW FAST THIS BRAIN WRITES HERE, AS THE ANSWERS BEFORE THIS ONE MEASURED IT (2026-12-12). The brain measures its own
+        // writing only on its own answers, and one loaded a moment ago - after a heat step, after Android took its process -
+        // sized its first answer at the speed it reads: on StarDust 2.5 s a token where writing took 2.9 to 3.8.
+        var writeCost = WriteCostOf(_worker.Status.ModelId);
         var job = ask.Plain
             ? new BrainJob(
                 AskId: ask.Id,
@@ -615,21 +647,26 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
                 Spoken: false,
                 Deadline: started + _limits.GenerationDeadline,
                 Effort: ReasoningEffort.Off,
-                Plain: true)
+                Plain: true,
+                Until: until,
+                WriteCost: writeCost)
             : new BrainJob(
                 AskId: ask.Id,
-                Messages: Conversation(ask),
+                Messages: leaner ? [new ChatMessage("user", ask.Message) { ImageBytes = ImageOf(ask) }] : Conversation(ask),
                 RetrievalQuery: ask.Asked,
-                MaxTokens: _limits.MaxTokensFor(ask.Spoken),
+                MaxTokens: leaner ? Math.Max(SmallestLeanAnswer, _limits.MaxTokensFor(ask.Spoken) / 2) : _limits.MaxTokensFor(ask.Spoken),
                 Spoken: ask.Spoken,
                 Deadline: started + _limits.GenerationDeadline,
-                Effort: ask.Spoken ? ReasoningEffort.Off : choice?.Effort,
-                ThinkingBudget: choice?.ThinkingBudget ?? 0,
+                Effort: ask.Spoken || leaner ? ReasoningEffort.Off : choice?.Effort,
+                ThinkingBudget: leaner ? 0 : choice?.ThinkingBudget ?? 0,
                 // TOOLS WHEN THE CALLER ALLOWED THEM (OPEN-GAPS A16). The flag was stored with
                 // every ask and read by nothing, so an app's tool turn through the link was
                 // answered as a plain one - the call it had already seen, written again.
-                Tools: ask.Agentic,
-                Conversation: Kept(ask));
+                Tools: ask.Agentic && !leaner,
+                Conversation: leaner ? null : Kept(ask),
+                Until: until,
+                WriteCost: writeCost);
+        if (leaner) _log($"ask {ask.Id} runs leaner after a memory kill: no history, no tools, at most {job.MaxTokens} tokens");
 
         // THE HEAD START LETS THE BRAIN GO FIRST. A read-ahead ran its prefill in the brain's one slot; while it is in
         // flight the answer that supersedes it was rejected as busy on a brain read from flash, which cannot stop within
@@ -646,17 +683,28 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
 
         // THE DEADLINE RUNS ON THE INJECTED CLOCK, not the system timer that CancellationTokenSource.CancelAfter
         // uses, so a test drives it with a fake TimeProvider and in production (TimeProvider.System) it keeps the
-        // exact behaviour it had. One-shot, re-armed on every word below so each word gives the answer as long again.
+        // exact behaviour it had. One-shot, re-armed on every step of progress below - a word, a token read, a phase
+        // begun, a tool run - so each gives the answer as long again, and never past the answer's end.
+        TimeSpan Window()
+        {
+            var next = _limits.GenerationDeadline;
+            if (until is { } end)
+            {
+                var rest = end - _clock.GetUtcNow();
+                if (rest < next) next = rest > TimeSpan.Zero ? rest : TimeSpan.FromMilliseconds(1);
+            }
+            return next;
+        }
         using var deadline = _clock.CreateTimer(
             static s => { try { ((CancellationTokenSource)s!).Cancel(); } catch (ObjectDisposedException) { /* the turn finished first */ } },
-            cts, _limits.GenerationDeadline, Timeout.InfiniteTimeSpan);
+            cts, Window(), Timeout.InfiniteTimeSpan);
         lock (_gate)
         {
             // WITHDRAWN WHILE THE JOB WAS BEING PUT TOGETHER: see Cancel.
             if (!_open.ContainsKey(ask.Id)) return;
 
             _runningId = ask.Id; _runningCts = cts; _runningCancelledByCaller = false; _runningChoice = choice;
-            _gaveWay = false;
+            _gaveWay = false; _runningProgress = null;
 
             // AND IF SOMEBODY ASKED WHILE THE BRAIN CAME UP, THEY ARE ALREADY IN THE QUEUE, and nothing will call this again.
             _backgroundCts = entry.Lane == AskLane.Background ? cts : null;
@@ -680,6 +728,7 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
 
         var text = new StringBuilder();
         TurnTiming? workerTiming = null;
+        TurnProgress? progressed = null;
         long ttftMs = -1;
         var lastWrite = started;
         _worker.AnsweringChanged += Named;
@@ -692,9 +741,19 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
                     if (ttftMs < 0) ttftMs = Ms(_clock.GetUtcNow() - started);
                     text.Append(chunk.Text);
 
-                    // THE DEADLINE IS A WORD'S, NOT THE ANSWER'S (ServiceLimits.GenerationDeadline): each word gives the
+                    // THE DEADLINE IS PROGRESS'S, NOT THE ANSWER'S (ServiceLimits.GenerationDeadline): each word gives the
                     // answer as long again. The 27B streamed on the P30 writes one every 30 s or so.
-                    deadline.Change(_limits.GenerationDeadline, Timeout.InfiniteTimeSpan);
+                    deadline.Change(Window(), Timeout.InfiniteTimeSpan);
+                }
+
+                // AND SO DOES EVERY OTHER STEP OF PROGRESS (2026-12-12): a token of the prompt read, a phase begun, a tool
+                // run. On StarDust a watch reading its prompt for two minutes was stopped 48 tokens in, working all along.
+                // What it has got to rides on the ask's record while it runs, for a caller polling it.
+                if (chunk.Progress is { } progress && progress.Beyond(progressed))
+                {
+                    progressed = progress;
+                    lock (_gate) if (_runningId == ask.Id) _runningProgress = progress;
+                    deadline.Change(Window(), Timeout.InfiniteTimeSpan);
                 }
                 if (chunk.Final) workerTiming = chunk.Timing;
 
@@ -737,7 +796,11 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
             if (choice is not null && Teaches(ask.CallerKey))
                 lock (_gate)
                     if (!_runningCancelledByCaller) _lastAnswered[ask.CallerKey] = (ask.Asked, finished, choice);
-            Complete(ask, answer, Merge(workerTiming, ask, working, started, loadWaitMs, ttftMs, finished), finished);
+            // WHAT THE ANSWER MEASURED IS SAID BEFORE THE ANSWER IS OUT: a caller that reads readiness the moment it has
+            // its answer reads this answer's speeds, not the last one's.
+            var answered = Merge(workerTiming, ask, working, started, loadWaitMs, ttftMs, finished);
+            Measured(answered, progressed);
+            Complete(ask, answer, answered, finished);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
@@ -761,23 +824,71 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
                 return;
             }
 
-            // THE DEADLINE. What was said so far is still an answer; nothing at all is not.
+            // THE DEADLINE, OR THE ANSWER'S END. What was said so far is still an answer; nothing at all is not - and either
+            // way the record keeps where the time went and how far the turn got (2026-12-12), which a timeout threw away.
             var finished = _clock.GetUtcNow();
+            var ended = until is { } end && finished >= end ? "its end" : "its deadline, with no progress";
+            _log($"ask {ask.Id} stopped at {ended}{(progressed is { } p ? $" ({p})" : string.Empty)}");
+            var timing = Merge(workerTiming, ask, working, started, loadWaitMs, ttftMs, finished) with
+            {
+                Finish = "deadline",
+                PromptTokens = workerTiming?.PromptTokens is int tokens and > 0 ? tokens : (progressed?.ToRead ?? -1),
+                OutputTokens = workerTiming?.OutputTokens is int written and >= 0 ? written : (progressed?.Written ?? -1),
+            };
             var partial = Final(ask, text.ToString(), cutShort: true);
             if (!string.IsNullOrWhiteSpace(partial))
-                Complete(ask, partial, Merge(workerTiming, ask, working, started, loadWaitMs, ttftMs, finished) with { Finish = "deadline" }, finished);
+                Complete(ask, partial, timing, finished);
             else
-                Finish(ask.Id, AskState.Failed, FailureKind.TimedOut, AskSentences.TimedOut, keepText: false);
+                Finish(ask.Id, AskState.Failed, FailureKind.TimedOut, AskSentences.TimedOut, keepText: false, timing: timing);
+        }
+        catch (BrainWorkerException ex) when (StillLettingGo(ex.Failure))
+        {
+            // THE BRAIN IS STILL LETTING GO OF THE LAST ANSWER (2026-12-12): one that was stopped and has not yet reached a
+            // place it can stop at. That is a wait, not a failure - this ask was told "busy" and failed, for a question
+            // asked a moment after the last was withdrawn. Back in line in a moment, the try not counted; the queue's own
+            // deadline still bounds it.
+            _log($"ask {ask.Id} waits: the brain is still letting go of the last answer");
+            Save(ask.Id, r => r.IsFinal ? r : r with
+            {
+                State = AskState.Queued, Attempts = Math.Max(0, r.Attempts - 1), Text = string.Empty, UpdatedAt = _clock.GetUtcNow(),
+            });
+            Requeue(entry, LettingGoWait);
         }
         catch (BrainWorkerException ex)
         {
-            OnGenerationFailed(entry, ask, ex.Failure);
+            OnGenerationFailed(entry, ask, ex.Failure, Merge(workerTiming, ask, working, started, loadWaitMs, ttftMs, _clock.GetUtcNow()) with
+            {
+                Finish = "error",
+                PromptTokens = progressed?.ToRead ?? -1,
+                OutputTokens = progressed?.Written ?? -1,
+            });
         }
         finally
         {
             _worker.AnsweringChanged -= Named;
-            lock (_gate) { _runningId = null; _runningCts = null; _backgroundCts = null; _gaveWay = false; _runningCancelledByCaller = false; _runningChoice = null; }
+            lock (_gate) { _runningId = null; _runningCts = null; _backgroundCts = null; _gaveWay = false; _runningCancelledByCaller = false; _runningChoice = null; _runningProgress = null; }
         }
+    }
+
+    /// <summary>Whether a refusal is the worker still letting go of an answer that was stopped, not a refusal of this one.</summary>
+    private static bool StillLettingGo(Failure failure) =>
+        failure.Kind == FailureKind.Rejected && string.Equals(failure.Evidence, "busy", StringComparison.Ordinal);
+
+    // How long an ask waits for the brain to let go of an answer that was stopped: a layer of a pass, on the slowest brain here.
+    private static readonly TimeSpan LettingGoWait = TimeSpan.FromSeconds(2);
+
+    // The fewest tokens a smaller job after a memory kill is given: a few sentences.
+    private const int SmallestLeanAnswer = 64;
+
+    /// <summary>
+    /// How long a token of an answer takes <paramref name="modelId"/> to write on this device, as the answers it gave here
+    /// measured it (<see cref="BrainSpeed"/>); null when none has, or the memory will not say.
+    /// </summary>
+    private static TimeSpan? WriteCostOf(string? modelId)
+    {
+        if (string.IsNullOrWhiteSpace(modelId)) return null;
+        try { return BrainSpeed.MeasuredOf(modelId!) is > 0 and var perSecond ? TimeSpan.FromSeconds(1 / perSecond) : null; }
+        catch { return null; }   // a memory that will not answer leaves the brain to its own measure
     }
 
     /// <summary>This question's reasoning effort, chosen and logged (the reason, never the text); null with no router.</summary>
@@ -918,7 +1029,7 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
             Finish(id, AskState.Expired, FailureKind.TimedOut, AskSentences.Expired, keepText: false);
     }
 
-    private void OnGenerationFailed(Entry entry, AskRecord ask, Failure failure)
+    private void OnGenerationFailed(Entry entry, AskRecord ask, Failure failure, TurnTiming? timing = null)
     {
         var attempts = _store.Get(ask.Id)?.Attempts ?? ask.Attempts;
         _log($"ask {ask.Id} interrupted ({failure.Kind}, attempt {attempts})");
@@ -927,6 +1038,10 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
         {
             var paused = failure.Kind is FailureKind.OutOfMemory or FailureKind.AndroidStopped or FailureKind.AndroidTimeout;
             var delay = paused ? _worker.Status.RetryAfter ?? TimeSpan.FromSeconds(15) : TimeSpan.Zero;
+
+            // A MEMORY KILL IS ANSWERED WITH A SMALLER JOB, NOT THE SAME ONE AGAIN (2026-12-12; RunOneAsync). The model is
+            // not blamed for it - Android ending a process is not a fault of the brain (FailurePolicy) - and is not changed.
+            if (paused) lock (_gate) entry.Leaner = true;
             Save(ask.Id, r => r.IsFinal ? r : r with
             {
                 State = paused ? AskState.Paused : AskState.Queued,
@@ -939,7 +1054,7 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
             return;
         }
 
-        Finish(ask.Id, AskState.Failed, failure.Kind, AskSentences.For(failure.Kind), keepText: true);
+        Finish(ask.Id, AskState.Failed, failure.Kind, AskSentences.For(failure.Kind), keepText: true, timing: timing);
     }
 
     // ── records ──────────────────────────────────────────────────────────────
@@ -1140,7 +1255,26 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
         }
     }
 
-    private AskRecord? Finish(string id, AskState state, FailureKind? kind, string sentence, bool keepText)
+    /// <summary>
+    /// What an answer measured of the brain's speed here, said in readiness for any caller to read: a token of prompt read,
+    /// and tokens written a second - only from a part long enough to measure.
+    /// </summary>
+    private void Measured(TurnTiming timing, TurnProgress? progress)
+    {
+        if (_readiness is not { } r) return;
+        try
+        {
+            // THE TOKENS IT READ, NOT THE PROMPT'S LENGTH: what the brain already held cost it nothing.
+            var read = progress is { ToRead: > 0 } p ? p.ToRead : timing.PromptTokens;
+            if (read >= 8 && timing.PrefillMs > 0)
+                r.Setting(ReadinessSettings.ReadMsPerToken, (timing.PrefillMs / read).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (timing.OutputTokens >= 8 && timing.DecodeTokensPerSecond is { } tps)
+                r.Setting(ReadinessSettings.WriteTokensPerSecond, tps.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture));
+        }
+        catch { /* a reading that will not be written costs the reading, never the answer */ }
+    }
+
+    private AskRecord? Finish(string id, AskState state, FailureKind? kind, string sentence, bool keepText, TurnTiming? timing = null)
     {
         var at = _clock.GetUtcNow();
         var done = Save(id, r => r.IsFinal ? r : r with
@@ -1149,9 +1283,13 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
             Kind = kind,
             Sentence = sentence,
             Text = keepText ? r.Text : string.Empty,
+            // WHERE THE TIME WENT, ON AN ASK THAT FAILED TOO (2026-12-12): only an answer kept its timing, so a timeout said
+            // nothing of how long the prompt was or how far the turn got.
+            Timing = timing ?? r.Timing,
             UpdatedAt = at,
             FinishedAt = at,
         });
+        if (timing is not null && done is { State: not AskState.Succeeded }) _log(timing.ToLogLine(id));
         Forget(id);
         return done;
     }
@@ -1192,7 +1330,7 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
 
     private void Raise(AskRecord record)
     {
-        try { Changed?.Invoke(this, record); }
+        try { Changed?.Invoke(this, WithProgress(record)); }
         catch { /* a reader that throws must not stop the answer */ }
     }
 

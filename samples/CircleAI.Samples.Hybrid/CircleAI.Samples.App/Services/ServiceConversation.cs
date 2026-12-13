@@ -6,12 +6,22 @@
 // synthesiser, a translator. This one keeps only the two cheap ends — the microphone
 // and the speaker — and sends everything between them across the link.
 //
-// WHERE IT SAYS NO, IT SAYS WHY. Three things on this interface have no transaction
-// on the wire: translating, reading a picture, and transcribing a file longer than
-// one call carries. They decline with the reason rather than returning something
-// shaped like an answer, because this repo has already had the other version of that
-// bug — a swallowed throw let the text model answer about a photograph, politely and
-// wrongly, every time.
+// EVERYTHING ON THIS INTERFACE HAS A WAY ACROSS NOW (2026-12-12). This header used to
+// list three things with no transaction - translating, reading a picture, and a file
+// longer than one call - and by the time anybody read it the first two had one, and the
+// third has one now (LinkIpc.TransactRecording). What a person met in the meantime was a
+// translation screen that read "not available" out loud as the translation, a meeting
+// that was answered instead of written down, and every recording reported as "nothing
+// was said".
+//
+// AND THE LANGUAGE TRAVELS. The in-process turn told the recogniser what to expect and
+// the brain what to reply in; this one sent neither, so the service guessed both - and
+// a small model guesses English. The rule is TurnLanguage's, shared with that head.
+//
+// WHERE IT SAYS NO, IT STILL SAYS WHY - by throwing with the reason, never by returning
+// something shaped like an answer. This repo has had that bug twice: a swallowed throw
+// let the text model answer about a photograph, and a returned sentence was read out as
+// a translation.
 
 using System;
 using System.Collections.Generic;
@@ -27,7 +37,12 @@ using CircleAI.Linking;
 namespace CircleAI.Samples.App.Services;
 
 /// <inheritdoc />
-public sealed class ServiceConversation(LinkedBrain brain, IRemembers memory) : IConversation
+/// <param name="brain">The service, over the link.</param>
+/// <param name="memory">The person's memory, which is the service's.</param>
+/// <param name="spoken">The language the person speaks, for what each turn should expect.</param>
+/// <param name="settings">Whether they fixed the answering language.</param>
+public sealed class ServiceConversation(
+    LinkedBrain brain, IRemembers memory, ISpokenLanguage spoken, ISettings settings) : IConversation
 {
     /// <inheritdoc />
     public Task<BrainState> StateAsync(CancellationToken ct = default) => brain.StateAsync(ct);
@@ -48,10 +63,27 @@ public sealed class ServiceConversation(LinkedBrain brain, IRemembers memory) : 
     /// <inheritdoc />
     public async Task TurnAsync(IProgress<TurnState> updates, CancellationToken ct = default)
     {
-        var heard = await ListenOnceAsync(updates, ct).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(heard)) return;
+        // TOLD WHAT TO EXPECT, as the in-process turn is (TurnLanguage.Expect): the language the
+        // person fixed, or the one they speak. The service's own guess is a small model's, and it
+        // leans English.
+        var now = await settings.LoadAsync(ct).ConfigureAwait(false);
+        var heard = await ListenOnceAsync(updates, ct, TurnLanguage.Expect(now, spoken)).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(heard))
+        {
+            // SAID, AS THE IN-PROCESS TURN SAYS IT (DeviceConversation), AND NOT LEFT LISTENING ON
+            // SCREEN (2026-12-12). This returned with nothing reported, so the last thing a screen
+            // had been told was that it was listening: on the P30 the bar went on saying "hearing…"
+            // for minutes after the conversation had ended, and a question asked into that was
+            // heard by nothing. Every early return in a turn ends on an Idle with its reason - the
+            // contract the bar reads.
+            updates.Report(new TurnState(TurnPhase.Idle, Detail: "I did not catch that."));
+            return;
+        }
 
-        updates.Report(new TurnState(TurnPhase.Thinking, Heard: heard));
+        // ANSWERED IN THE LANGUAGE IT WAS ASKED IN, unless they fixed one - the reply, the voice
+        // and the read-out all follow it.
+        var tag = TurnLanguage.Of(now, heard, spoken);
+        updates.Report(new TurnState(TurnPhase.Thinking, Heard: heard, Language: tag));
 
         // SPOKEN AS IT IS WRITTEN, AS THE TURN THE PHONE'S NAME OPENS IS (WakeTurn): the opening
         // words as soon as they exist, each piece rendered behind the one being heard, through one
@@ -64,7 +96,7 @@ public sealed class ServiceConversation(LinkedBrain brain, IRemembers memory) : 
             await using var mouth = new SpokenReply(
                 async (piece, tok) =>
                 {
-                    var audio = await brain.SpeakAsync(PlainReply.Clean(piece), null, tok).ConfigureAwait(false);
+                    var audio = await brain.SpeakAsync(PlainReply.Clean(piece), tag, tok).ConfigureAwait(false);
                     return audio.Length > 0 ? audio : null;
                 },
                 (pcm, tok) =>
@@ -72,14 +104,17 @@ public sealed class ServiceConversation(LinkedBrain brain, IRemembers memory) : 
                     if (speaker is null)
                     {
                         speaker = new AndroidSpeechStream(LinkAudioFormat.SampleRate);
-                        updates.Report(new TurnState(TurnPhase.Speaking, Heard: heard));
+                        updates.Report(new TurnState(TurnPhase.Speaking, Heard: heard, Language: tag));
                     }
                     return speaker.WriteAsync(pcm, tok);
                 }, ct)
             { FirstWords = 1, NextWords = 8 };
 
-            reply = await brain.AskSpokenAsync(heard, mouth.Push, ct).ConfigureAwait(false);
-            updates.Report(new TurnState(speaker is null ? TurnPhase.Thinking : TurnPhase.Speaking, Heard: heard, Reply: reply));
+            // THE BRAIN IS TOLD THE LANGUAGE, AFTER THE WORDS; the service looks things up with
+            // the words alone (LinkedBrain.AskSpokenAsync).
+            reply = await brain.AskSpokenAsync(TurnLanguage.Instruct(heard, tag), heard, mouth.Push, ct).ConfigureAwait(false);
+            updates.Report(new TurnState(speaker is null ? TurnPhase.Thinking : TurnPhase.Speaking,
+                                         Heard: heard, Reply: reply, Language: tag));
             await mouth.CompleteAsync().ConfigureAwait(false);
         }
         finally
@@ -87,44 +122,113 @@ public sealed class ServiceConversation(LinkedBrain brain, IRemembers memory) : 
             if (speaker is not null) await speaker.DisposeAsync().ConfigureAwait(false);
         }
 
-        updates.Report(new TurnState(TurnPhase.Idle, Heard: heard, Reply: reply));
+        updates.Report(new TurnState(TurnPhase.Idle, Heard: heard, Reply: reply, Language: tag));
     }
 
     /// <inheritdoc />
-    public Task<string?> DictateAsync(IProgress<TurnState> updates, CancellationToken ct = default,
-                                      string? language = null)
-        => ListenOnceAsync(updates, ct, language);
+    /// <remarks>
+    /// ENDS BY SAYING WHAT IT HEARD, OR THAT IT HEARD NOTHING, as the in-process head's does
+    /// (DeviceConversation.DictateAsync). It returned with the screen still told it was listening.
+    /// </remarks>
+    public async Task<string?> DictateAsync(IProgress<TurnState> updates, CancellationToken ct = default,
+                                            string? language = null)
+    {
+        var heard = await ListenOnceAsync(updates, ct, language).ConfigureAwait(false);
+        updates.Report(heard is null
+            ? new TurnState(TurnPhase.Idle, Detail: "I did not catch that.")
+            : new TurnState(TurnPhase.Idle, Heard: heard));
+        return heard;
+    }
 
     /// <inheritdoc />
     /// <remarks>
-    /// One turn, not a session. A continuous session needs the recogniser to say when
-    /// somebody stopped talking, and over a request/response link the only end-of-turn
-    /// this app can detect is its own timer — see <see cref="LinkAudio.MaxSeconds"/>.
+    /// A SESSION, NOT A TURN (2026-12-12). This ran TurnAsync - listen, ask, answer out loud
+    /// - and returned nothing: the first sentence of the meeting was put to the brain as a
+    /// question, the answer was said into the room, and not a word was written down. It is
+    /// the in-process session now (DeviceConversation.SessionAsync): one microphone for the
+    /// whole meeting, cut at the silences, each piece written down by the service's ears
+    /// and appended, and the whole recording read again at the end. Nothing goes to the
+    /// answering model at all.
+    /// <para>
+    /// THE CLOSING PASS GOES THE WAY A RECORDING GOES, because a meeting is longer than one
+    /// call carries (LinkedTranscriber), and it runs even though the session was stopped -
+    /// stopping means "I have finished speaking", not "throw away the accurate version".
+    /// </para>
     /// </remarks>
     public async Task<string> SessionAsync(IProgress<TurnState> updates, CancellationToken ct = default,
                                            string? language = null, double silenceMs = 5000)
     {
-        await TurnAsync(updates, ct).ConfigureAwait(false);
-        return string.Empty;
+        var tag = string.IsNullOrWhiteSpace(language) ? spoken.Current : language;
+        try
+        {
+            await using var mic = new AndroidAudioCapture();
+            await using var session = new CircleAI.Voice.SpokenSession(mic, new LinkedTranscriber(brain), tag)
+            {
+                SilenceToEndMs = silenceMs,
+            };
+
+            // FILTERED, as the in-process session is: a pause near a television must not be
+            // written down as somebody having said "[Music]".
+            session.Heard += (_, piece) => updates.Report(new TurnState(
+                piece.Final ? TurnPhase.Idle : TurnPhase.Listening,
+                Heard: CircleAI.Assistant.Heard.Speech(piece.All) ?? string.Empty, Language: tag));
+
+            updates.Report(new TurnState(TurnPhase.Listening, Language: tag));
+            await session.ListenAsync(ct).ConfigureAwait(false);
+
+            updates.Report(new TurnState(TurnPhase.Thinking, Heard: session.Text, Language: tag,
+                                         Detail: "Reading it back…"));
+            var final = CircleAI.Assistant.Heard.Speech(
+                await session.ReadAgainAsync(CancellationToken.None).ConfigureAwait(false)) ?? string.Empty;
+
+            // AND HOW MUCH OF THE PHONE'S OWN VOICE IT LEFT OUT (2026-12-12): a translation still
+            // being said when a meeting started was written into it. The session skips whatever this
+            // app is saying out loud now (SpokenSession.OwnVoiceNow), and the count is how a run on
+            // the phone shows that it did - a zero alone could also mean it was never asked.
+            Android.Util.Log.Info("CircleAI.Turn",
+                $"session ({tag}): live {session.Text.Length} chars, closing pass {final.Length} chars, "
+                + $"{session.RecordedSeconds:0} s of speech, {session.OwnVoiceSeconds:0} s of this phone's own voice left out");
+            return final;
+        }
+        catch (OperationCanceledException)
+        {
+            updates.Report(new TurnState(TurnPhase.Idle));
+            return string.Empty;
+        }
+        catch (Exception ex)
+        {
+            updates.Report(new TurnState(TurnPhase.Idle, Detail: Trouble.Say(ex)));
+            return string.Empty;
+        }
     }
 
     /// <inheritdoc />
     /// <remarks>
-    /// DECLINED, and the limit is the reason. One link call carries about 25 seconds
-    /// of audio; a file is minutes. Doing this properly means chunking with overlap
-    /// and stitching the transcripts, which is real work and not something to fake
-    /// with a truncated first slice that looks like a complete transcript.
+    /// THE SERVICE WRITES IT DOWN (2026-12-12). This declined every file - not only the long
+    /// ones its own note gave as the reason - by returning Transcript.Nothing, and the screen
+    /// read that as "Nothing was said in that recording" about recordings full of speech. A
+    /// recording now goes to the service by file descriptor and is written down there as the
+    /// in-process head wrote it down: in chunks, timed, and told apart by voice where that
+    /// model is on the phone. A refusal is thrown with its reason, which the screen shows; an
+    /// empty transcript now really is a quiet recording.
     /// </remarks>
     public Task<Transcript> TranscribeFileAsync(string path, string? language = null,
                                                 IProgress<double>? progress = null,
                                                 CancellationToken ct = default)
-        => Task.FromResult(Transcript.Nothing);
+        => brain.TranscribeFileAsync(path, language, progress, ct);
 
     /// <inheritdoc />
-    /// <remarks>DECLINED: the link has no translate transaction.</remarks>
+    /// <remarks>
+    /// THE SERVICE'S TRANSLATE REQUEST, THROUGH THE BRAIN. This returned "Translating is not
+    /// available in this app yet." AS THE TRANSLATION, so the Translate screen put that sentence
+    /// on the other person's half and read it out to them, in their language's voice, as if it
+    /// were what had been said. The request has been on the wire since LinkVerb.Translate; a
+    /// refusal now arrives as an exception carrying the reason, which the screen turns into words
+    /// - a returned sentence would be read out as the translation (LinkedBrain.TranslateAsync).
+    /// </remarks>
     public Task<string> TranslateAsync(string text, string fromTag, string toTag,
                                        CancellationToken ct = default)
-        => Task.FromResult("Translating is not available in this app yet.");
+        => brain.TranslateAsync(text, fromTag, toTag, ct);
 
     /// <inheritdoc />
     /// <remarks>
@@ -144,15 +248,31 @@ public sealed class ServiceConversation(LinkedBrain brain, IRemembers memory) : 
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// IN THE PERSON'S LANGUAGE WHEN NONE IS NAMED, as the in-process head says it
+    /// (DeviceConversation.SayAsync). Unnamed went to the service as no language at all, and the
+    /// service fell back to its own idea of the phone's language - a different store, in a
+    /// different app, from the one this person chose.
+    /// </remarks>
     public async Task SayAsync(string text, string? languageTag = null, CancellationToken ct = default)
     {
-        var audio = await brain.SpeakAsync(text, languageTag, ct).ConfigureAwait(false);
+        var audio = await brain.SpeakAsync(text, languageTag ?? spoken.Current, ct).ConfigureAwait(false);
         if (audio.Length == 0) return;
 
-        // PLAYBACK STAYS HERE. An audio track is cheap and belongs to the app somebody
-        // is looking at — it knows when the screen went off and when to stop.
+        await PlayAsync(audio, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Plays what the service's voice rendered, in this app.</summary>
+    /// <remarks>
+    /// PLAYBACK STAYS HERE. An audio track is cheap and belongs to the app somebody is
+    /// looking at — it knows when the screen went off and when to stop. ONE PLAYER FOR THE
+    /// APP: the voice host plays through this too (MauiProgram), which it was never given,
+    /// so the Translate screen and "Hear it" got the audio back and played nothing.
+    /// </remarks>
+    public static async Task PlayAsync(byte[] pcm, CancellationToken ct)
+    {
         await using var player = new AndroidAudioPlayer();
-        await player.PlayAsync(audio, LinkAudioFormat.SampleRate, LinkAudioFormat.Channels,
+        await player.PlayAsync(pcm, LinkAudioFormat.SampleRate, LinkAudioFormat.Channels,
                                LinkAudioFormat.BitsPerSample, ct).ConfigureAwait(false);
     }
 
@@ -191,13 +311,16 @@ public sealed class ServiceConversation(LinkedBrain brain, IRemembers memory) : 
 
     /// <inheritdoc />
     /// <remarks>
-    /// DECLINED: the wire carries text and audio, and has no transaction for an image.
-    /// Answering anyway would mean the text model replying about a picture it never
-    /// saw — which is a bug this repo has already shipped once.
+    /// THE BRAIN'S, AS IN THE IN-PROCESS HEAD (DeviceConversation.SeeAsync). This declined
+    /// with a sentence shaped like an answer, on the grounds that the wire had no transaction
+    /// for an image; it has had one since protocol 3 (LinkIpc.TransactImage), and the picture
+    /// screens were already asking through the brain. The service shrinks the picture, asks
+    /// whichever brain on the phone can see, and an older service says it cannot take
+    /// pictures rather than the text model answering about one it never saw.
     /// </remarks>
     public Task<string> SeeAsync(string question, byte[] image, Action<string>? token = null,
                                  CancellationToken ct = default)
-        => Task.FromResult("Looking at a picture is not available in this app yet.");
+        => brain.SeeAsync(question, image, token, ct);
 
     /// <summary>Record until they stop talking, then ask the service for the words.</summary>
     /// <remarks>
@@ -224,6 +347,14 @@ public sealed class ServiceConversation(LinkedBrain brain, IRemembers memory) : 
     /// The link limit stays as a ceiling. VoiceTurn stops at twenty seconds, which
     /// is inside it; the slice below only matters if that ever changes.
     /// </para>
+    /// <para>
+    /// HELD AT THE DEVICE LOCK, IT IS HEARD AGAIN ONCE THE PERSON HAS PASSED IT (2026-12-12). The
+    /// ears used to hand back the service's refusal as the transcript, and the turn asked the brain
+    /// "Open Circle AI and confirm it's you to continue." in place of the person's question. The
+    /// ears that start mid-sentence only throw now; once the person has finished, whatever they did
+    /// not manage is heard again through <see cref="LinkedBrain.TranscribeOnceUnlockedAsync"/>,
+    /// which raises the lock in place and waits for it - after the speaking, never during it.
+    /// </para>
     /// </remarks>
     private async Task<string?> ListenOnceAsync(IProgress<TurnState> updates, CancellationToken ct,
                                                 string? language = null)
@@ -243,13 +374,38 @@ public sealed class ServiceConversation(LinkedBrain brain, IRemembers memory) : 
         if (audio.Length == 0) return null;
         if (audio.Length > LinkAudio.MaxAudioBytes) audio = audio[..LinkAudio.MaxAudioBytes];
 
-        updates.Report(new TurnState(TurnPhase.Thinking, Detail: "hearing…"));
-        var heard = turn.Heard is { } early
-            ? await early.ConfigureAwait(false)
-            : await brain.TranscribeAsync(audio.ToArray(), language, ct).ConfigureAwait(false);
+        // THINKING, WITH NO WORDS ON IT (2026-12-12). This said "hearing…" as the turn's Detail, and
+        // a Detail is what a screen keeps as the turn's reason: the bar showed "hearing…" after every
+        // answer and after the conversation had ended. The in-process turn never said it; the mark
+        // already shows it is thinking.
+        updates.Report(new TurnState(TurnPhase.Thinking));
+        var heard = await HeardAsync(turn.Heard, audio, language, ct).ConfigureAwait(false);
 
         // An empty transcript is a RESULT — a quiet room — so it comes back as null
         // rather than an error a screen would show.
         return string.IsNullOrWhiteSpace(heard) ? null : heard;
+    }
+
+    /// <summary>
+    /// What the ears made of the turn, or - when they did not manage it, or never started - the
+    /// whole of it heard again, waiting for the device lock if the service holds it there.
+    /// </summary>
+    private async Task<string> HeardAsync(Task<string>? early, ReadOnlyMemory<byte> audio, string? language,
+                                          CancellationToken ct)
+    {
+        if (early is not null)
+        {
+            try
+            {
+                return await early.ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                // Refused, or the link dropped: heard again below, now that the person has finished.
+                Android.Util.Log.Info("CircleAI.Turn", "hear: the early ears did not manage it (" + ex.Message + "); hearing it again");
+            }
+        }
+
+        return await brain.TranscribeOnceUnlockedAsync(audio.ToArray(), language, ct).ConfigureAwait(false);
     }
 }

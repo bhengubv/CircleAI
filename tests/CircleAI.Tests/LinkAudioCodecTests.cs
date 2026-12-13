@@ -198,4 +198,95 @@ public class LinkAudioCodecTests
         Assert.Equal(16, LinkAudioFormat.BitsPerSample);
         Assert.Equal(32_000, LinkAudioFormat.BytesPerSecond);
     }
+
+    // ── the typed reason, which never reached audio (2026-12-12) ─────────────────
+    //
+    // A transcript held at the device lock crossed as the sentence alone, and the app took the
+    // sentence for what the person had said: on the P30 the brain was asked "Open Circle AI and
+    // confirm it's you to continue." in place of their question.
+
+    [Fact]
+    public void A_transcript_held_at_the_lock_says_why_by_kind_not_only_in_words()
+    {
+        var w = new Wire();
+        LinkAudioCodec.WriteReply(w, LinkAudioReply.Failure(PersonGate.NotUnlocked, EgressDenialCode.Of(EgressDenial.NeedsUnlock)));
+
+        w.Rewind();
+        var reply = LinkAudioCodec.ReadReply(w);
+
+        Assert.False(reply.Ok);
+        Assert.Equal(PersonGate.NotUnlocked, reply.Error);
+        Assert.Equal(EgressDenial.NeedsUnlock, EgressDenialCode.Parse(reply.Reason));
+        Assert.Equal(string.Empty, reply.Text);   // never the sentence in the transcript's place
+    }
+
+    [Fact]
+    public void An_older_services_reply_has_no_reason_and_still_reads()
+    {
+        // WRITTEN AS A SERVICE FROM BEFORE THE REASON WROTE IT: the five fields and nothing after.
+        // This reader throws past its end, where a Parcel answers null - both read as no reason.
+        var w = new Wire();
+        w.WriteInt(LinkAudioCodec.WireVersion);
+        w.WriteInt(0);
+        w.WriteString(string.Empty);
+        w.WriteString(PersonGate.NotUnlocked);
+        w.WriteBytes(Array.Empty<byte>());
+
+        w.Rewind();
+        var reply = LinkAudioCodec.ReadReply(w);
+
+        Assert.False(reply.Ok);
+        Assert.Equal(PersonGate.NotUnlocked, reply.Error);
+        Assert.Null(reply.Reason);
+        Assert.Equal(EgressDenial.None, EgressDenialCode.Parse(reply.Reason));
+    }
+
+    [Fact]
+    public void An_older_app_reads_a_reply_with_a_reason_exactly_as_before()
+    {
+        // THE VERSION DOES NOT MOVE AND NOTHING IS INSERTED: the reason is the last field, after
+        // everything an older reader reads, so that reader stops where it always stopped.
+        var w = new Wire();
+        LinkAudioCodec.WriteReply(w, LinkAudioReply.Failure(PersonGate.NotUnlocked, EgressDenialCode.Of(EgressDenial.NeedsUnlock)));
+
+        w.Rewind();
+        Assert.Equal(LinkAudioCodec.WireVersion, w.ReadInt());
+        Assert.Equal(0, w.ReadInt());
+        Assert.Equal(string.Empty, w.ReadString());
+        Assert.Equal(PersonGate.NotUnlocked, w.ReadString());
+        Assert.Empty(w.ReadBytes());
+
+        Assert.Equal(6, w.Count);
+        Assert.Equal("NeedsUnlock", w.ReadString());   // ...and only then the reason
+    }
+
+    [Fact]
+    public void A_translation_keeps_what_was_heard_with_the_reason_after_it()
+    {
+        var w = new Wire();
+        LinkAudioCodec.WriteReply(w, LinkAudioReply.Translated("Where is the station", "Ekuphi isiteshi", new byte[] { 1, 2 }));
+
+        w.Rewind();
+        var reply = LinkAudioCodec.ReadReply(w);
+
+        Assert.True(reply.Ok);
+        Assert.Equal("Where is the station", reply.Heard);
+        Assert.Equal("Ekuphi isiteshi", reply.Text);
+        Assert.Equal(new byte[] { 1, 2 }, reply.Audio);
+        Assert.Null(reply.Reason);
+    }
+
+    [Fact]
+    public void A_transcript_that_came_back_carries_no_reason()
+    {
+        var w = new Wire();
+        LinkAudioCodec.WriteReply(w, LinkAudioReply.Transcribed("What is the capital of France?"));
+
+        w.Rewind();
+        var reply = LinkAudioCodec.ReadReply(w);
+
+        Assert.True(reply.Ok);
+        Assert.Equal("What is the capital of France?", reply.Text);
+        Assert.Null(reply.Reason);
+    }
 }

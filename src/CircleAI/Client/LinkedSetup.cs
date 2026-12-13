@@ -167,6 +167,26 @@ public sealed class LinkedSetup(LinkedBrain brain)
     }
 
     /// <summary>
+    /// Stop the downloads themselves - the run setup started and the fetch that runs by itself -
+    /// not just the watching. What already arrived is kept.
+    /// </summary>
+    /// <returns>True when the service took the stop; false when it could not be reached or refused it.</returns>
+    /// <remarks>
+    /// THE OTHER HALF OF "CANCELLING STOPS WATCHING, NOT DOWNLOADING" (see <see cref="RunAsync"/>).
+    /// That was the honest answer while a screen had no way to stop anything; the service has had a
+    /// stop since SetupCancel, and nothing here sent it - so a person on mobile data could watch a
+    /// gigabyte arrive with no way to say no.
+    /// </remarks>
+    public async Task<bool> CancelAsync(CancellationToken ct = default)
+    {
+        var client = await brain.LinkAsync(ct).ConfigureAwait(false);
+        if (client is null) return false;
+
+        var reply = await client.SetupCancelAsync(ct).ConfigureAwait(false);
+        return reply.Ok;
+    }
+
+    /// <summary>
     /// Every model on its way in, as the service's setup board says: queued, waiting for a network,
     /// downloading with bytes, speed and time left, verifying, priming, ready, failed or healing
     /// (Step 4) - whichever path is fetching it, the background one included. Empty when the link

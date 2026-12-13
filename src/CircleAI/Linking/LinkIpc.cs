@@ -31,9 +31,12 @@ public static class LinkIpc
     /// Health; a client that reads 1, or gets "unknown verb" for Hello, uses the
     /// blocking <see cref="TransactAsk"/> as before. Revision 3 added the picture
     /// transaction (<see cref="TransactImage"/>) and Step 4's settings verbs; a client
-    /// that reads 2 sends no pictures.
+    /// that reads 2 sends no pictures. Revision 4 added the recording transaction
+    /// (<see cref="TransactRecording"/>) and the Reclaim, Voices, VoiceFetch,
+    /// RecordingStatus and RecordingCancel verbs; a client that reads 3 sends no
+    /// recordings, because an older service does not answer that code at all.
     /// </remarks>
-    public const int Protocol = 3;
+    public const int Protocol = 4;
 
     /// <summary>Transaction code: ask the shared brain one turn.</summary>
     public const int TransactAsk = 1;
@@ -67,6 +70,15 @@ public static class LinkIpc
     /// followed with <see cref="LinkVerb.AskStatus"/>.
     /// </summary>
     public const int TransactImage = 4;
+
+    /// <summary>
+    /// Transaction code: a recording to write down - a voice memo, an interview, a meeting this
+    /// app kept. ALWAYS BY FILE DESCRIPTOR (<see cref="LinkRecording"/>): a recording is minutes and
+    /// the parcel carries seconds (<see cref="LinkAudio.MaxAudioBytes"/>). Answered at once with one
+    /// job row; the job is followed with <see cref="LinkVerb.RecordingStatus"/>, because forty
+    /// minutes of audio is forty minutes of work and no binder thread can wait that long.
+    /// </summary>
+    public const int TransactRecording = 5;
 
     /// <summary>The intent action a client binds the link service by.</summary>
     public const string BindAction = "com.bhengubv.circleai.action.LINK";

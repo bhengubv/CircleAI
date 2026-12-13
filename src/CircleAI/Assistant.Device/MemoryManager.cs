@@ -44,10 +44,11 @@ public sealed class MemoryManager
     /// actually make good on, not a hope. Skills and espeak data are reclaimable too
     /// (see <see cref="Footprint.ReclaimableBytes"/>) but they re-unpack with a
     /// visible pause, so they need a say-so and are NOT counted toward what fits
-    /// automatically.
+    /// automatically. Nor are the brain's working files in the cache folder: no tidy
+    /// frees them, so counting them would be the hope this figure exists to avoid.
     /// </remarks>
     public BudgetDecision CanDownload(long bytes)
-        => MemoryBudget.ForDownload(_resources.Read(), bytes, DeviceFootprint.Measure().CacheBytes);
+        => MemoryBudget.ForDownload(_resources.Read(), bytes, DeviceFootprint.CacheBytes());
 
     /// <summary>
     /// Free what costs the person nothing - the regenerable cache - and report
@@ -60,24 +61,30 @@ public sealed class MemoryManager
     /// nobody waits on. Downloaded models and the person's memory are never
     /// touched here - that needs a say-so, because it costs data or cannot be got
     /// back at all.
+    /// <para>
+    /// AND NEVER THE BRAIN'S WORKING FILES, WHICH SIT IN THE SAME FOLDER (2026-12-12). This
+    /// deleted every file under the cache, and the engine keeps its stores there. On the
+    /// P30 a "Turn on" for Seeing made room this way: 7.0 GB went, the 2B's store with it,
+    /// under the loaded brain, and every question after that failed until the service was
+    /// restarted. "A file in use is skipped" was never true on Android - deleting a file
+    /// the brain has open succeeds, and the brain's next read of it is what fails. The
+    /// files come from <see cref="DeviceFootprint.CacheFiles"/>, whose walk never goes
+    /// into the brain's folders - the same list the automatic trim works from.
+    /// </para>
     /// </remarks>
     public long ReclaimCaches()
     {
         long freed = 0;
         try
         {
-            var cache = AppPaths.Cache;
-            if (string.IsNullOrEmpty(cache) || !Directory.Exists(cache)) return 0;
-
-            foreach (var file in Directory.EnumerateFiles(cache, "*", SearchOption.AllDirectories))
+            foreach (var file in DeviceFootprint.CacheFiles())
             {
                 try
                 {
-                    var size = new FileInfo(file).Length;
-                    File.Delete(file);
-                    freed += size;
+                    File.Delete(file.Path);
+                    freed += file.Bytes;
                 }
-                catch { /* a file in use is skipped, not fatal */ }
+                catch { /* one that will not go is passed over, not fatal */ }
             }
 
             if (freed > 0) Log.Info(Tag, $"reclaimed {MemoryBudget.Human(freed)} of cache");
@@ -100,7 +107,9 @@ public sealed class MemoryManager
     /// cap, so nobody is surprised by a purge of something they wanted a moment
     /// ago. Like Reclaim, it is the CACHE ALONE: models and memory are never
     /// enumerated (see <see cref="DeviceFootprint.CacheFiles"/>), so the person's
-    /// irreplaceable store can never be reached from here.
+    /// irreplaceable store can never be reached from here - and neither can the
+    /// brain's working files, which were the oldest and largest files in the cache
+    /// and so the first the cap would have taken.
     /// <para>
     /// The window and the cap default to <see cref="CacheEviction"/>'s, which is
     /// where those numbers live - they are not retyped here.
@@ -170,7 +179,8 @@ public sealed class MemoryManager
             Log.Info(Tag,
                 $"footprint: {H(f.TotalBytes)} total - models {H(f.ModelsBytes)}, "
                 + $"memory {H(f.MemoryBytes)}, skills {H(f.SkillsBytes)}, "
-                + $"voice {H(f.VoiceDataBytes)}, cache {H(f.CacheBytes)}; "
+                + $"voice {H(f.VoiceDataBytes)}, cache {H(f.CacheBytes)}, "
+                + $"the brain's working files {H(f.BrainBytes)}; "
                 + $"reclaimable {H(f.ReclaimableBytes)}");
         }
         catch (System.Exception ex)

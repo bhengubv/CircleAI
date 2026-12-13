@@ -291,6 +291,38 @@ public enum LinkVerb
     /// cannot vouch that the person is present.
     /// </remarks>
     Unlock,
+
+    // -- WHAT AN APP COULD NOT REACH (2026-12-12) -------------------------------
+    //
+    // Found by reading the sample against the service: the service could free its scratch, list
+    // its voices, fetch one, and write down a whole recording, and an app had no way to ask for
+    // any of them - so "Free up space" freed nothing, the languages screen was empty, "Hear it"
+    // refused, and every recording somebody picked came back "Nothing was said in that
+    // recording". Appended, so an older service answers "unknown verb" and a newer app can say
+    // what it cannot do there.
+
+    /// <summary>Free the regenerable scratch: one row, the sentence saying what came back.</summary>
+    Reclaim,
+
+    /// <summary>Every voice this device could speak in: <see cref="LinkVoiceRows.Voice"/> rows of [tag, bytes, installed].</summary>
+    Voices,
+
+    /// <summary>
+    /// Make sure the voice for <see cref="LinkVerbRequest.Query"/> (a language tag) is on the phone
+    /// and opens, fetching it when it is not. Returns at once with one
+    /// <see cref="LinkVoiceRows.Fetch"/> row; asking again is how the caller follows it.
+    /// </summary>
+    VoiceFetch,
+
+    /// <summary>
+    /// A recording sent with <see cref="LinkIpc.TransactRecording"/>, by its job id in
+    /// <see cref="LinkVerbRequest.Query"/>: the job row, then - once it is written down - the text
+    /// and the timed lines (<see cref="LinkRecordingRows"/>).
+    /// </summary>
+    RecordingStatus,
+
+    /// <summary>Stop writing down a recording, by its job id: the job row.</summary>
+    RecordingCancel,
 }
 
 /// <summary>One structured call across the link. Flat and string-shaped for the Bundle hop.</summary>
@@ -323,7 +355,7 @@ public sealed record LinkVerbRequest(
 /// The columns depend on the verb: recall = [text]; skills = [id, name];
 /// capabilities = [id, status, summary]; remember returns Ok with no rows.
 /// </remarks>
-public sealed record LinkRowsReply(bool Ok, IReadOnlyList<IReadOnlyList<string>> Rows, string? Error)
+public sealed record LinkRowsReply(bool Ok, IReadOnlyList<IReadOnlyList<string>> Rows, string? Error, string? Reason = null)
 {
     /// <summary>A successful reply carrying <paramref name="rows"/> (possibly empty).</summary>
     public static LinkRowsReply Success(IReadOnlyList<IReadOnlyList<string>> rows) => new(true, rows, null);
@@ -331,6 +363,15 @@ public sealed record LinkRowsReply(bool Ok, IReadOnlyList<IReadOnlyList<string>>
     /// <summary>A failed reply. <paramref name="error"/> says why.</summary>
     public static LinkRowsReply Failure(string error) =>
         new(false, Array.Empty<IReadOnlyList<string>>(), error);
+
+    /// <summary>A failed reply carrying the typed <paramref name="reason"/> (an <see cref="EgressDenial"/> name).</summary>
+    /// <remarks>
+    /// A SEPARATE OVERLOAD, NOT AN OPTIONAL PARAMETER — <c>Failure</c> is passed as a method group
+    /// (<c>Func&lt;string, LinkRowsReply&gt;</c>) to the transact helper, and that conversion binds
+    /// only to a one-parameter member; the one-arg overload above preserves it.
+    /// </remarks>
+    public static LinkRowsReply Failure(string error, string? reason) =>
+        new(false, Array.Empty<IReadOnlyList<string>>(), error, reason);
 }
 
 /// <summary>Where a verb's required scope is decided — once, so the service can't under-ask.</summary>
@@ -428,6 +469,16 @@ public static class LinkVerbs
         // nothing; it only re-opens the egress gate for this session.
         LinkVerb.Unlock         => LinkScope.Chat,
 
+        // WHAT AN APP COULD NOT REACH (2026-12-12). Freeing the scratch changes what the service
+        // holds for every app, as a setting does. Listing voices reads nothing private, as Abilities
+        // does. Fetching a voice spends data, as setup does. A recording is the caller's own audio,
+        // as the audio transaction is: Voice.
+        LinkVerb.Reclaim         => LinkScope.Settings,
+        LinkVerb.Voices          => LinkScope.Chat,
+        LinkVerb.VoiceFetch      => LinkScope.Setup,
+        LinkVerb.RecordingStatus => LinkScope.Voice,
+        LinkVerb.RecordingCancel => LinkScope.Voice,
+
         _                       => null,
     };
 
@@ -445,8 +496,9 @@ public static class LinkVerbs
     /// Whether a verb produces an ANSWER or reads the person's own data — the output the
     /// <see cref="PersonGate"/> holds back until the person has passed the device lock.
     /// Setup, status, listening control, translating or embedding the caller's own text,
-    /// and the honest manifest are NOT egress: the engine's upkeep must run with nobody
-    /// there to authenticate.
+    /// writing down a recording the caller sent, the voices and the honest manifest are
+    /// NOT egress: the engine's upkeep must run with nobody there to authenticate, and
+    /// what comes back from the caller's own input is not the person's data leaving.
     /// </summary>
     public static bool IsEgress(LinkVerb verb) => verb switch
     {
@@ -601,14 +653,22 @@ public static class LinkSetupRows
     /// what TryRoute means — see IDeviceFacts: "a row that looks tappable and does
     /// nothing is worse than a plain one".
     /// </para>
+    /// <para>
+    /// SWITCHABLE IS THE SIXTH COLUMN, APPENDED (2026-12-12): whether the person may switch the
+    /// ability off. The service knows - the brain's own abilities stay on, and an ability that
+    /// needs no model has nothing to stop fetching - and an app that guessed would draw a
+    /// "Turn off" that always comes back refused. An older service sends five columns, which
+    /// reads as not switchable: no button, rather than a dead one.
+    /// </para>
     /// </remarks>
     public static IReadOnlyList<string> Ability(
-        string title, string blurb, string state, long? bytes, string? route = null)
+        string title, string blurb, string state, long? bytes, string? route = null, bool switchable = false)
         => new[]
         {
             title, blurb, state,
             bytes?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty,
             route ?? string.Empty,
+            switchable ? "1" : "0",
         };
 
     /// <summary>One permission: [title, why, granted, runtime].</summary>

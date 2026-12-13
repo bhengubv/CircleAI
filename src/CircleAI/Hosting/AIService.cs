@@ -504,7 +504,8 @@ public sealed class AIService : IAIService
 
         var turn = await PrepareTurnAsync(messages, userQuery, plain, generator, ct,
                 retrievalQuery: callOptions?.RetrievalQuery, timing: callOptions?.Timing, readWithin: callOptions?.ReadWithin,
-                spoken: callOptions?.Spoken == true, conversation: callOptions?.Conversation)
+                spoken: callOptions?.Spoken == true, conversation: callOptions?.Conversation, answerWithin: callOptions?.AnswerWithin,
+                writeCost: callOptions?.WriteCost)
             .ConfigureAwait(false);
         var prepared = turn.Messages;
         var effectiveOptions = callOptions;
@@ -581,7 +582,8 @@ public sealed class AIService : IAIService
 
         var turn = await PrepareTurnAsync(messages, userQuery, plain, generator, ct,
                 retrievalQuery: callOptions?.RetrievalQuery, timing: callOptions?.Timing, readWithin: callOptions?.ReadWithin,
-                justRead: justRead, spoken: callOptions?.Spoken == true, conversation: callOptions?.Conversation)
+                justRead: justRead, spoken: callOptions?.Spoken == true, conversation: callOptions?.Conversation,
+                answerWithin: callOptions?.AnswerWithin, writeCost: callOptions?.WriteCost)
             .ConfigureAwait(false);
         var prepared = turn.Messages;
         var effectiveOptions = callOptions;
@@ -682,7 +684,8 @@ public sealed class AIService : IAIService
             yield return new ChatFragment(ChatFragmentKind.Content, CannotSeeIt);
             yield break;
         }
-        var turn = await PrepareTurnAsync(messages, userQuery, plain, generator, ct, readWithin: effectiveOptions?.ReadWithin).ConfigureAwait(false);
+        var turn = await PrepareTurnAsync(messages, userQuery, plain, generator, ct, readWithin: effectiveOptions?.ReadWithin,
+            answerWithin: effectiveOptions?.AnswerWithin, writeCost: effectiveOptions?.WriteCost).ConfigureAwait(false);
         var prepared = turn.Messages;
 
         // AND THE CACHE THIS SERVICE WROTE IS THE CACHE IT READS.
@@ -819,7 +822,16 @@ public sealed class AIService : IAIService
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdownCts.Token);
 
+        // WHAT THIS ASK'S TOOLS HAVE ALREADY DONE, if it has been run before (ToolJournal).
+        var journal = ToolJournal.For(options?.TurnId);
+
+        // THE ANSWER'S TIME IS SPENT AS THE LOOP GOES (2026-12-12). Each pass has what the passes and tools before it left,
+        // not the whole again: on StarDust a pass after a web search was sized as if eight minutes were still ahead of it.
+        var clock = Stopwatch.StartNew();
+
         string lastResponse = string.Empty;
+        var said = string.Empty;                          // what the last pass wrote before its call
+        var fresh = new List<(int At, ToolResult Result)>(); // what the last pass's calls gave back, and where it sits in history
         var retriedMalformed = false;
         for (int iteration = 0; iteration < maxIter; iteration++)
         {
@@ -827,14 +839,51 @@ public sealed class AIService : IAIService
             // like, a caller who invoked the agentic path has already decided.
             // A generator that takes the tools in its own template is handed them
             // there (and holds its call to their form); any other is told in a note.
-            var turn = await PrepareTurnAsync(history, prompt, plain: false, generator, linked.Token, forceTools: true)
+            //
+            // THE LOOP GIVES NO TIME AND TAKES NONE AWAY: it asked for its tools, and it carries no history but its own
+            // calls. Whether a tool turn can afford its tools at all is asked BEFORE the loop (ToolsFitAsync, 2026-12-12):
+            // on StarDust three tools' schemas - 618 tokens at two and a half seconds each - were handed to "explain rain"
+            // with no question asked, and the turn ran out of time 48 tokens in. The time the answer has left still sizes
+            // its notes and its length (AnswerWithin); the retrieval query, the timing and the conversation travel for the
+            // same reasons a streamed turn's do.
+            var left = Left(options?.AnswerWithin, clock.Elapsed);
+            var turn = await PrepareTurnAsync(history, prompt, plain: false, generator, linked.Token, forceTools: true,
+                    retrievalQuery: options?.RetrievalQuery, timing: iteration == 0 ? options?.Timing : null,
+                    spoken: options?.Spoken == true, conversation: options?.Conversation,
+                    answerWithin: left, writeCost: options?.WriteCost)
                 .ConfigureAwait(false);
+
+            // WHAT THE TOOLS GAVE BACK IS READ IN THE TIME LEFT (2026-12-12). On StarDust "Do lions purr too?" wrote its
+            // answer, called web_search, and the search came back as 318 tokens - thirteen minutes of reading with less than
+            // five left - so the answer ran to its end reading it, 80 tokens in. A result that would take more than half of
+            // what is left is cut to that, from its end, on a whole sentence, and the model told so; when not even the
+            // smallest part of it and a sentence of answer fit, the words already written are the answer, and with none the
+            // smallest part is read and the answer's end decides.
+            if (fresh.Count > 0 && left is { } time && turn.ToRead is { } toRead
+                && generator is IReadingGenerator { ReadCost: { Ticks: > 0 } readCost } reader
+                && readCost * toRead > time * NotesShare)
+            {
+                var cut = await CutResultsAsync(history, fresh, turn, reader, readCost, time, prompt, generator, options, linked.Token)
+                    .ConfigureAwait(false);
+                if (cut is null && !string.IsNullOrWhiteSpace(said))
+                {
+                    CircleAI.Core.Logging.CircleLog.Info("Context", string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                        $"tool turn: what the tools gave back cannot be read in the {time.TotalSeconds:F0} s left, so the answer is the {said.Trim().Length} characters written before the call"));
+                    lastResponse = said.Trim();
+                    break;
+                }
+                turn = cut ?? await CutResultsAsync(history, fresh, turn, reader, readCost, time, prompt, generator, options,
+                    linked.Token, smallest: true).ConfigureAwait(false) ?? turn;
+            }
+            fresh.Clear();
             var prepared = turn.Messages;
 
             var sw = Stopwatch.StartNew();
-            var response = await generator
-                .GenerateAsync(prepared, turn.With(effectiveOptions), linked.Token)
-                .ConfigureAwait(false);
+            // READ AS IT IS WRITTEN, WHERE SOMEBODY IS WAITING FOR IT (GenerationOptions.OnAnswer): a brain that writes its
+            // calls in its template's form says so in its opening words, and what cannot be the start of one is handed on.
+            var response = options?.OnAnswer is { } onAnswer && generator is IToolCallingGenerator
+                ? await StreamPassAsync(generator, prepared, turn.With(effectiveOptions), onAnswer, linked.Token).ConfigureAwait(false)
+                : await generator.GenerateAsync(prepared, turn.With(effectiveOptions), linked.Token).ConfigureAwait(false);
             sw.Stop();
 
             lastResponse = response;
@@ -882,6 +931,10 @@ public sealed class AIService : IAIService
 
             if (invocations.Count == 0) break; // No tool call — we're done.
 
+            // THE WORDS THIS PASS WROTE BEFORE ITS CALL: what the person was handed as it was written, and the answer when what
+            // the call gives back cannot be read in the time left.
+            said = BeforeTheCall(response);
+
             if (_options.ToolBridge is null)
             {
                 // No bridge — append an error result and re-prompt so the model
@@ -926,13 +979,30 @@ public sealed class AIService : IAIService
                     continue;
                 }
 
-                // Execute the tool and append the result.
-                var toolResult = await InvokeToolAsync(invocation, linked.Token).ConfigureAwait(false);
-                var toolContent = toolResult.Success
-                    ? $"{{\"tool\": \"{toolResult.ToolName}\", \"result\": {JsonSerializer.Serialize(toolResult.Result)}}}"
-                    : $"{{\"tool\": \"{toolResult.ToolName}\", \"error\": {JsonSerializer.Serialize(toolResult.Error)}}}";
+                // Execute the tool and append the result. RUNNING A TOOL IS PROGRESS TOO (2026-12-12): the turn says so,
+                // and the deadline counts it, where it counted nothing until the next word.
+                options?.Timing?.Began("tool");
 
-                history.Add(new ChatMessage("tool", toolContent));
+                // ONCE PER ASK, HOWEVER OFTEN THE ASK IS RUN (2026-12-12; ToolJournal): a call this ask already ran gives its
+                // result back, and one that started and never finished is not run again - it may have been done.
+                ToolResult toolResult;
+                var key = ToolJournal.KeyOf(invocation);
+                if (journal?.Find(key) is { } seen)
+                {
+                    toolResult = ToolJournal.Replay(invocation.ToolName, seen);
+                    _logger.LogInformation("Tool call \"{Tool}\" was already {State} for this ask; not run again",
+                        invocation.ToolName, seen.Done ? "run" : "started");
+                }
+                else
+                {
+                    journal?.Started(key);
+                    toolResult = await InvokeToolAsync(invocation, linked.Token).ConfigureAwait(false);
+                    journal?.Finished(key, toolResult);
+                }
+
+                // WHERE IT SITS, so the next pass can cut it to the time left (CutResultsAsync).
+                fresh.Add((history.Count, toolResult));
+                history.Add(new ChatMessage("tool", ToolMessage(toolResult)));
             }
             // Loop back to re-prompt with tool results in history.
         }
@@ -941,6 +1011,197 @@ public sealed class AIService : IAIService
         _ = TryStoreEpisodeAsync(prompt, lastResponse, ct);
 
         return lastResponse;
+    }
+
+    /// <summary>How a brain that takes its tools in its template opens a call.</summary>
+    private const string ToolCallOpening = "<tool_call>";
+
+    /// <summary>
+    /// One pass of the tool loop, read as it is written: what cannot be the start of a call is handed to
+    /// <paramref name="onAnswer"/> at once, the last few characters held back while they still could be. A pass that opens
+    /// a call hands on what came before it and nothing after.
+    /// </summary>
+    private static async Task<string> StreamPassAsync(IChatGenerator generator, IReadOnlyList<ChatMessage> messages,
+        GenerationOptions options, Action<string> onAnswer, CancellationToken ct)
+    {
+        var text = new StringBuilder();
+        var shown = 0;
+        var calling = false;
+        await foreach (var piece in generator.StreamAsync(messages, options, ct).ConfigureAwait(false))
+        {
+            if (string.IsNullOrEmpty(piece)) continue;
+            text.Append(piece);
+            if (calling) continue;
+            var sofar = text.ToString();
+            var at = sofar.IndexOf(ToolCallOpening, StringComparison.Ordinal);
+            if (at >= 0)
+            {
+                calling = true;
+                Show(sofar, at);
+                continue;
+            }
+            Show(sofar, sofar.Length - Unsure(sofar));
+        }
+        if (!calling) Show(text.ToString(), text.Length);
+        return text.ToString();
+
+        void Show(string sofar, int upTo)
+        {
+            if (upTo <= shown) return;
+            var part = sofar[shown..upTo];
+            shown = upTo;
+            try { onAnswer(part); }
+            catch { /* a listener that fails costs its own words, never the turn */ }
+        }
+
+        // How many of the last characters could still be the start of a call.
+        static int Unsure(string sofar)
+        {
+            for (var n = Math.Min(ToolCallOpening.Length - 1, sofar.Length); n > 0; n--)
+                if (sofar.EndsWith(ToolCallOpening[..n], StringComparison.Ordinal)) return n;
+            return 0;
+        }
+    }
+
+    /// <summary>What is left of <paramref name="whole"/> once <paramref name="spent"/> is gone; null when no whole time was given.</summary>
+    private static TimeSpan? Left(TimeSpan? whole, TimeSpan spent) =>
+        whole is { } all ? (all > spent ? all - spent : TimeSpan.Zero) : null;
+
+    /// <summary>The words a pass wrote before its call, as the template opens one; empty when it opened with the call, or none is found.</summary>
+    private static string BeforeTheCall(string response)
+    {
+        var at = response.IndexOf(ToolCallOpening, StringComparison.Ordinal);
+        return at > 0 ? response[..at] : string.Empty;
+    }
+
+    /// <summary>
+    /// What a tool gave back, as the model reads it - its name and its result, or its error - with the result's text cut to
+    /// <paramref name="keep"/> characters when that is given (<see cref="CutWithin"/>; none at all at 0), and the model told
+    /// that it was cut. With no <paramref name="keep"/> it is the result whole, as the loop always handed it on.
+    /// </summary>
+    private static string ToolMessage(ToolResult result, int? keep = null)
+    {
+        if (!result.Success)
+            return $"{{\"tool\": \"{result.ToolName}\", \"error\": {JsonSerializer.Serialize(result.Error)}}}";
+        if (keep is not { } most)
+            return $"{{\"tool\": \"{result.ToolName}\", \"result\": {JsonSerializer.Serialize(result.Result)}}}";
+        var text = ResultText(result);
+        var kept = most <= 0 ? string.Empty : CutWithin(text, most);
+        return kept.Length >= text.Length
+            ? $"{{\"tool\": \"{result.ToolName}\", \"result\": {JsonSerializer.Serialize(text)}}}"
+            : $"{{\"tool\": \"{result.ToolName}\", \"result\": {JsonSerializer.Serialize(kept)}, \"cut\": true}}";
+    }
+
+    /// <summary>A tool's result as text: a string as it is, anything else as the JSON the model would have read.</summary>
+    private static string ResultText(ToolResult result) => result.Success
+        ? result.Result switch
+        {
+            null => string.Empty,
+            string s => s,
+            JsonElement { ValueKind: JsonValueKind.String } e => e.GetString() ?? string.Empty,
+            var other => JsonSerializer.Serialize(other),
+        }
+        : string.Empty;
+
+    /// <summary>
+    /// <paramref name="text"/> within <paramref name="keep"/> characters - never fewer than the least worth reading - ending on
+    /// a whole sentence or line where one is in reach, else on a whole word.
+    /// </summary>
+    private static string CutWithin(string text, int keep)
+    {
+        keep = Math.Max(keep, SmallestNote);
+        if (text.Length <= keep) return text;
+        if (FirstSentencesWithin(text, keep) is { } sentences) return sentences;
+        var space = text.LastIndexOf(' ', keep - 1);
+        return (space >= SmallestNote / 2 ? text[..space] : text[..keep]).TrimEnd();
+    }
+
+    /// <summary>
+    /// The tool turn prepared again with what its last calls gave back cut - each result its share - to what half of
+    /// <paramref name="time"/> reads, so the other half writes the answer. Null when not even the smallest part of them and a
+    /// sentence of answer fit in <paramref name="time"/>, unless <paramref name="smallest"/>, which reads that part whatever
+    /// the time. The cut stands in <paramref name="history"/> for the passes after.
+    /// </summary>
+    private async Task<PreparedTurn?> CutResultsAsync(List<ChatMessage> history, List<(int At, ToolResult Result)> fresh,
+        PreparedTurn turn, IReadingGenerator reader, TimeSpan readCost, TimeSpan time, string prompt, IChatGenerator generator,
+        GenerationOptions? options, CancellationToken ct, bool smallest = false)
+    {
+        var conversation = options?.Conversation;
+        var texts = fresh.Select(f => ResultText(f.Result)).ToList();
+        var whole = texts.Sum(t => t.Length);
+        if (whole == 0) return turn;   // errors only: there is nothing to cut, and they are short
+
+        // WHAT THE TURN READS WITH NONE OF IT, prepared as the turn was, and with all of it.
+        var stubbed = new List<ChatMessage>(history);
+        foreach (var (at, result) in fresh) stubbed[at] = new ChatMessage("tool", ToolMessage(result, keep: 0));
+        var bareTurn = await PrepareTurnAsync(stubbed, prompt, plain: false, generator, ct, forceTools: true,
+                retrievalQuery: options?.RetrievalQuery, spoken: options?.Spoken == true, conversation: conversation,
+                answerWithin: time, writeCost: options?.WriteCost)
+            .ConfigureAwait(false);
+        var bare = bareTurn.ToRead ?? reader.Unread(bareTurn.Messages, bareTurn.Tools, conversation);
+        var total = turn.ToRead ?? reader.Unread(turn.Messages, turn.Tools, conversation);
+        var theirs = Math.Max(1, total - bare);
+
+        // NOT EVEN THE SMALLEST PART AND A SENTENCE OF ANSWER: the caller decides - the words already written, or this part.
+        var pace = WritePace(reader, readCost, options?.WriteCost).Pace;
+        var least = (int)Math.Ceiling(theirs * Math.Min(1.0, (double)SmallestNote * fresh.Count / whole));
+        if (!smallest && readCost * (bare + least) + pace * SmallestAnswer > time) return null;
+
+        var room = (int)(time * NotesShare / readCost) - bare;
+        var keep = (int)Math.Max(0, (long)whole * room / theirs);
+        var cut = turn;
+        for (var tries = 0; tries < 4; tries++)
+        {
+            for (var i = 0; i < fresh.Count; i++)
+                history[fresh[i].At] = new ChatMessage("tool",
+                    ToolMessage(fresh[i].Result, Math.Max(SmallestNote, (int)((long)keep * texts[i].Length / whole))));
+            cut = await PrepareTurnAsync(history, prompt, plain: false, generator, ct, forceTools: true,
+                    retrievalQuery: options?.RetrievalQuery, spoken: options?.Spoken == true, conversation: conversation,
+                    answerWithin: time, writeCost: options?.WriteCost)
+                .ConfigureAwait(false);
+            if (cut.ToRead is not { } reads || readCost * reads <= time * NotesShare || keep <= SmallestNote) break;
+            keep = Math.Max(SmallestNote, keep * 4 / 5);
+        }
+
+        CircleAI.Core.Logging.CircleLog.Info("Context", string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"tool turn: what the tools gave back was {whole} characters, {theirs} tokens - about {readCost.TotalSeconds * theirs:F0} s to read with {time.TotalSeconds:F0} s left - so it is cut to about {Math.Min(whole, Math.Max(SmallestNote, keep))} characters{(smallest ? ", the least worth reading" : string.Empty)}, and the turn reads {cut.ToRead ?? -1} tokens"));
+        return cut;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// THE TOOL LOOP'S OWN FIRST TURN, PREPARED AND FITTED, AND NOTHING SENT. The same preparation
+    /// the loop makes - forced tools, the brain's own reading cost - so the answer cannot disagree
+    /// with what the loop would have offered. A brain that does not take tools in its own template,
+    /// or cannot say what reading costs, keeps its tools: there is nothing to measure them against.
+    /// <para>
+    /// THE TOOLS HAVE WHAT NOTES HAVE: half the answer's whole time (<see cref="GenerationOptions.AnswerWithin"/>),
+    /// not the three seconds a first word has. A tool turn asked for its tools, and on the P30 a block nobody has read
+    /// yet is a minute and a quarter it can afford; on StarDust it is twenty-five minutes it cannot, until the block
+    /// has been read in the gaps. With no whole time given, the first word's time decides, as before.
+    /// </para>
+    /// </remarks>
+    public async Task<bool> ToolsFitAsync(string prompt, GenerationOptions? options = null, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(prompt);
+        await EnsureStartedAsync(ct).ConfigureAwait(false);
+
+        var generator = await SelectSlotAsync(prompt, hasImage: false, ct).ConfigureAwait(false);
+        if (generator is not IToolCallingGenerator || generator is not IReadingGenerator { ReadCost.Ticks: > 0 })
+            return true;
+
+        var within = options?.AnswerWithin is { } whole ? whole * NotesShare : options?.ReadWithin;
+        var turn = await PrepareTurnAsync(new List<ChatMessage> { new("user", prompt) }, prompt, plain: false, generator, ct,
+                forceTools: true, retrievalQuery: options?.RetrievalQuery, readWithin: within,
+                spoken: options?.Spoken == true, conversation: options?.Conversation, answerWithin: options?.AnswerWithin,
+                writeCost: options?.WriteCost)
+            .ConfigureAwait(false);
+
+        var fits = turn.Tools.Count > 0;
+        if (!fits)
+            CircleAI.Core.Logging.CircleLog.Info("Context",
+                "tool turn: no tool can be read in this turn's time on this brain, so it is answered as a streamed turn; the tools stay on for a turn that fits");
+        return fits;
     }
 
     /// <summary>What the model is told when its tool call could not be read: the template's own form, spelled out.</summary>
@@ -1718,10 +1979,26 @@ public sealed class AIService : IAIService
             .ConfigureAwait(false)).Messages;
 
     /// <summary>A turn's messages, and the tools to hand a generator that takes them in its own template.</summary>
-    private readonly record struct PreparedTurn(List<ChatMessage> Messages, IReadOnlyList<ToolDefinition> Tools)
+    /// <param name="Messages">The turn as it will be read.</param>
+    /// <param name="Tools">The tools offered in the generator's own template.</param>
+    /// <param name="Notes">
+    /// What the last user message is made of when notes were put in front of the question - so Fit can cut them to
+    /// their ceiling and leave the question whole; null when it carries none.
+    /// </param>
+    /// <param name="MaxTokens">The most the answer may write in the time left, as Fit worked it out; null to leave the call's.</param>
+    /// <param name="ToRead">The tokens the turn reads, by the brain's own count, when Fit measured it; null when it did not.</param>
+    private readonly record struct PreparedTurn(List<ChatMessage> Messages, IReadOnlyList<ToolDefinition> Tools,
+        TurnNotes? Notes = null, int? MaxTokens = null, int? ToRead = null)
     {
-        /// <summary>The call's options, offering this turn's tools when there are any to hand over.</summary>
-        public GenerationOptions With(GenerationOptions options) => Tools.Count > 0 ? options.WithTools(Tools) : options;
+        /// <summary>
+        /// The call's options, offering this turn's tools when there are any to hand over, and writing no more than the
+        /// time left holds (<see cref="Fit"/>) when that is less than the call allowed.
+        /// </summary>
+        public GenerationOptions With(GenerationOptions options)
+        {
+            var with = Tools.Count > 0 ? options.WithTools(Tools) : options;
+            return MaxTokens is { } most && with.MaxTokens > 0 && most < with.MaxTokens ? with.WithMaxTokens(most) : with;
+        }
     }
 
     /// <summary>
@@ -1757,9 +2034,12 @@ public sealed class AIService : IAIService
         TimeSpan? readWithin = null,
         bool justRead = false,
         bool spoken = false,
-        string? conversation = null)
+        string? conversation = null,
+        TimeSpan? answerWithin = null,
+        TimeSpan? writeCost = null)
     {
         if (plain) return new PreparedTurn(messages.ToList(), System.Array.Empty<ToolDefinition>());
+        timing?.Began("preparing");
 
         var toolsByTemplate = generator is IToolCallingGenerator;
         var enrichStarted = TurnTimingRecorder.Now();
@@ -1777,8 +2057,9 @@ public sealed class AIService : IAIService
         // short" drew a note the whole question did not, and the brain read 158 tokens of it for 17 s with
         // the person waiting; a tool cue would have been hundreds.
         var noNotes = justRead || ReadAsItWasSaid(userQuery, spoken);
+        var foundAt = new int[1];
         var enrichment = await BuildEnrichmentAsync(userQuery, ct, retrievalQuery, sources,
-            skills: !noNotes && !(forceTools && toolsByTemplate), pastExchanges: !noNotes, spoken: spoken).ConfigureAwait(false);
+            skills: !noNotes && !(forceTools && toolsByTemplate), pastExchanges: !noNotes, spoken: spoken, foundAt: foundAt).ConfigureAwait(false);
 
         // WHICH NOTES RIDE THIS TURN, BY SOURCE AND LENGTH - NEVER THEIR WORDS, which are the
         // person's. On the P30 on 2026-11-04 a 35-character question carried 210 characters of
@@ -1872,6 +2153,9 @@ public sealed class AIService : IAIService
             // instance of an object" in the chat. Measured on a P30 on
             // 2026-09-13: every question carrying a tool cue - "weather" among
             // them - died on this line.
+            // THE TOOL LOOP OFFERS EVERY TOOL: the block it reads is the one read ahead in the gaps (PrimeToolsAsync),
+            // and any part of it is a block of its own, read from nothing. Whether a tool turn can afford that block
+            // at all is asked before the loop runs (ToolsFitAsync, 2026-12-12) - not decided by offering less of it.
             var wanted = forceTools ? all : RelevantTools(all, userQuery);
             foreach (var t in wanted)
                 if (t is not null) named.Add(t.Name);
@@ -1932,11 +2216,19 @@ public sealed class AIService : IAIService
         for (var i = messages.Count - 1; i >= 0; i--)
             if (string.Equals(messages[i].Role, "user", StringComparison.OrdinalIgnoreCase)) { lastUser = i; break; }
 
+        // WHAT THE LAST MESSAGE IS MADE OF TRAVELS WITH THE TURN (2026-12-12), so Fit can cut its notes to their
+        // ceiling and leave the question whole. A tool note for a generator without template tools is not a note
+        // about the question, so it is never cut with them.
+        TurnNotes? notes = null;
         for (var i = 0; i < messages.Count; i++)
         {
             var m = messages[i];
             if (i == lastUser && !string.IsNullOrWhiteSpace(extra))
+            {
                 prepared.Add(new ChatMessage("user", WithNotes(extra, m.Content)) { ImageBytes = m.ImageBytes });
+                if (!string.IsNullOrWhiteSpace(enrichment) && !string.Equals(extra, toolBlock, StringComparison.Ordinal))
+                    notes = new TurnNotes(enrichment, toolBlock, m.Content ?? string.Empty, foundAt[0]);
+            }
             else
                 prepared.Add(m);
         }
@@ -1953,8 +2245,8 @@ public sealed class AIService : IAIService
                 prepared.FirstOrDefault(m =>
                     string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase))?.Content));
 
-        return Fit(new PreparedTurn(prepared, toolsByTemplate ? offered : System.Array.Empty<ToolDefinition>()),
-            all.Where(t => t is not null).ToList(), generator, readWithin, conversation);
+        return Fit(new PreparedTurn(prepared, toolsByTemplate ? offered : System.Array.Empty<ToolDefinition>(), notes),
+            all.Where(t => t is not null).ToList(), generator, readWithin, conversation, answerWithin, writeCost);
     }
 
     /// <summary>
@@ -1990,66 +2282,272 @@ public sealed class AIService : IAIService
     /// instead when that is what the brain holds. Left out, a sum could never begin a tool call on the
     /// P30, and the tool turn that follows one would never be asked for.
     /// </para>
+    /// <para>
+    /// THE NOTES HAVE A CEILING OF THEIR OWN (2026-12-12): half of the whole answer's time
+    /// (<see cref="GenerationOptions.AnswerWithin"/>), never the first word's. Under it they stand as they always
+    /// did; over it they are cut - the standing notes first, then the oldest of what was found - and left out only
+    /// when nothing worth reading fits. On StarDust, reading a token every two and a half seconds, 536 characters
+    /// of notes were six minutes before a word, with no ceiling at all.
+    /// </para>
+    /// <para>
+    /// AND THE ANSWER IS AS LONG AS WHAT IS LEFT HOLDS (2026-12-12): what the answer has, less what this turn reads,
+    /// at the speed this brain has measured writing here - never shorter than a couple of sentences. A caller that
+    /// allowed 512 tokens on StarDust allowed twenty-one minutes of writing, for a wait of ten. A brain that has written
+    /// nothing since it was loaded goes by what the service remembers of its writing (<paramref name="writeCost"/>,
+    /// <see cref="WritePace"/>), not by how fast it reads.
+    /// </para>
     /// </remarks>
-    private PreparedTurn Fit(PreparedTurn turn, IReadOnlyList<ToolDefinition> whole, IChatGenerator? generator, TimeSpan? within, string? conversation = null)
+    private PreparedTurn Fit(PreparedTurn turn, IReadOnlyList<ToolDefinition> whole, IChatGenerator? generator, TimeSpan? within,
+        string? conversation = null, TimeSpan? answerWithin = null, TimeSpan? writeCost = null)
     {
-        if (within is not { } time || generator is not IReadingGenerator reader || reader.ReadCost is not { Ticks: > 0 } cost)
-            return turn;
+        if (generator is not IReadingGenerator reader || reader.ReadCost is not { Ticks: > 0 } cost) return turn;
+        if (within is null && answerWithin is null) return turn;
 
         var messages = turn.Messages;
         var tools = turn.Tools;
-        if (tools.Count == 0 && OldestExchange(messages) is null) return turn;   // nothing here can be left out
-
+        var pace = WritePace(reader, cost, writeCost);
         var started = Stopwatch.GetTimestamp();
-        var can = (int)(time / cost);
+        var can = within is { } time ? (int)(time / cost) : int.MaxValue;
+        var most = answerWithin is { } all ? (int)(all * NotesShare / cost) : int.MaxValue;
+        var standingMost = answerWithin is { } span ? (int)(span * StandingShare / cost) : int.MaxValue;
         var before = reader.Unread(messages, tools, conversation);
-        if (before <= can) return turn;
+
+        // WHAT THE TURN WILL ACTUALLY READ, IN TOKENS, SAID BEFORE IT IS READ (2026-12-12). The prompt line
+        // above is in characters and comes before this cut; on StarDust nothing said how many tokens a turn
+        // would read, or how much of it was tools or notes, until the engine stopped at the deadline.
+        if (turn.Tools.Count == 0 && OldestExchange(messages) is null && turn.Notes is null)
+            return Done(messages, tools, before, keptNotes: false);   // nothing here can be left out
+        if (before <= can && before <= most && (turn.Notes is null || answerWithin is null))
+            return Done(messages, tools, before, keptNotes: turn.Notes is not null);
 
         var unread = before;
-        if (whole.Count > tools.Count && tools.Count > 0 && reader.Unread(messages, whole, conversation) is var all && all < unread)
-        {
-            tools = whole;
-            unread = all;
-        }
-        if (unread > can && tools.Count > 0 && reader.Unread(messages, System.Array.Empty<ToolDefinition>(), conversation) is var bare && bare < unread)
-        {
-            tools = System.Array.Empty<ToolDefinition>();
-            unread = bare;
-        }
-
         var left = 0;
 
-        // WHERE THE LAST TURN WAS CUT, FIRST. Each look writes the whole turn out, on the way to an
-        // answer somebody is waiting for: one look per exchange took 119 ms by the eighth question of a
-        // talk on the P30 on 2026-11-06. A talk grows at its end, so that place is nearly always this one.
-        if (unread > can && Volatile.Read(ref _leftOut) is > 0 and var last)
+        // EVERY TOOL, WHEN THE BRAIN HOLDS THEM ALL AND READS FOR LESS THAN ANY PART OF THEM: more for less, whatever the time.
+        if (whole.Count > tools.Count && tools.Count > 0 && reader.Unread(messages, whole, conversation) is var every && every < unread)
         {
-            var shorter = new List<ChatMessage>(messages);
-            var gone = 0;
-            while (gone < last && OldestExchange(shorter) is { } oldest)
+            tools = whole;
+            unread = every;
+        }
+        if (unread > can)
+        {
+            if (unread > can && tools.Count > 0 && reader.Unread(messages, System.Array.Empty<ToolDefinition>(), conversation) is var none && none < unread)
             {
-                shorter.RemoveRange(oldest.Start, oldest.Count);
-                gone += oldest.Count;
+                tools = System.Array.Empty<ToolDefinition>();
+                unread = none;
             }
-            if (reader.Unread(shorter, tools, conversation) is var rest && rest <= can)
+
+            // NEVER BELOW WHAT THE QUESTION COSTS WITH NO HISTORY AT ALL (2026-12-12). History the brain already holds
+            // reads for nothing, and cutting it cannot make the turn cheaper than its question: on StarDust the question
+            // alone is more than the three seconds a first word has, so every exchange went - held or not - and a
+            // follow-up was answered as if nothing had been said before it.
+            var floor = unread;
+            if (unread > can && OldestExchange(messages) is not null)
             {
-                messages = shorter;
-                left = gone;
-                unread = rest;
+                var bare = new List<ChatMessage>(messages);
+                while (OldestExchange(bare) is { } gone) bare.RemoveRange(gone.Start, gone.Count);
+                floor = reader.Unread(bare, tools, conversation);
             }
+            var budget = Math.Max(can, floor);
+
+            // WHERE THE LAST TURN WAS CUT, FIRST. Each look writes the whole turn out, on the way to an
+            // answer somebody is waiting for: one look per exchange took 119 ms by the eighth question of a
+            // talk on the P30 on 2026-11-06. A talk grows at its end, so that place is nearly always this one.
+            if (unread > budget && Volatile.Read(ref _leftOut) is > 0 and var last)
+            {
+                var shorter = new List<ChatMessage>(messages);
+                var gone = 0;
+                while (gone < last && OldestExchange(shorter) is { } oldest)
+                {
+                    shorter.RemoveRange(oldest.Start, oldest.Count);
+                    gone += oldest.Count;
+                }
+                if (reader.Unread(shorter, tools, conversation) is var rest && rest <= budget)
+                {
+                    messages = shorter;
+                    left = gone;
+                    unread = rest;
+                }
+            }
+
+            while (unread > budget && OldestExchange(messages) is { } oldest)
+            {
+                messages.RemoveRange(oldest.Start, oldest.Count);
+                left += oldest.Count;
+                unread = reader.Unread(messages, tools, conversation);
+            }
+            Volatile.Write(ref _leftOut, left);
         }
 
-        while (unread > can && OldestExchange(messages) is { } oldest)
-        {
-            messages.RemoveRange(oldest.Start, oldest.Count);
-            left += oldest.Count;
-            unread = reader.Unread(messages, tools, conversation);
-        }
-        Volatile.Write(ref _leftOut, left);
+        // AND THE NOTES, UNDER THEIR OWN CEILING (2026-12-12): cut to what half the answer's time reads, the standing
+        // ones first, and left out only when nothing worth reading fits. The question is never cut.
+        var notesKept = turn.Notes is not null;
+        var notesCut = false;
+        if (turn.Notes is { } parts && (unread > most || standingMost < int.MaxValue))
+            (messages, unread, notesKept, notesCut) = CutNotes(messages, tools, parts, unread, most, standingMost, reader, conversation);
 
         CircleAI.Core.Logging.CircleLog.Info("Context", string.Create(System.Globalization.CultureInfo.InvariantCulture,
-            $"the turn held {before} tokens to read and {can} fit in {time.TotalSeconds:F0} s at {cost.TotalMilliseconds:F0} ms each: {left} older messages left out{(tools.Count == 0 && turn.Tools.Count > 0 ? ", and its tools" : tools.Count > turn.Tools.Count ? ", every tool offered, which the brain holds" : string.Empty)}, {unread} to read, worked out in {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms"));
-        return new PreparedTurn(messages, tools);
+            $"the turn held {before} tokens to read; {(can == int.MaxValue ? "no first-word limit" : $"{can} fit before a first word")}, {(most == int.MaxValue ? "no ceiling" : $"{most} at most")}, at {cost.TotalMilliseconds:F0} ms each: {left} older messages left out{(tools.Count == 0 && turn.Tools.Count > 0 ? ", and its tools" : tools.Count > turn.Tools.Count ? ", every tool offered, which the brain holds" : string.Empty)}{(turn.Notes is not null && !notesKept ? ", and its notes" : notesCut ? ", its notes cut" : string.Empty)}, {unread} to read, worked out in {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms"));
+        return Done(messages, tools, unread, notesKept);
+
+        // The turn as it will be read, said in the brain's own tokens, with the answer it has room to write.
+        PreparedTurn Done(List<ChatMessage> read, IReadOnlyList<ToolDefinition> offered, int total, bool keptNotes)
+        {
+            var toolTokens = offered.Count > 0 ? total - reader.Unread(read, System.Array.Empty<ToolDefinition>(), conversation) : 0;
+            var noteTokens = keptNotes && turn.Notes is { } n && Lean(read, n) is { } plain
+                ? total - reader.Unread(plain, offered, conversation)
+                : 0;
+            var writes = Afford(total);
+            CircleAI.Core.Logging.CircleLog.Info("Context", string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"the turn reads {total} tokens - tools {Math.Max(0, toolTokens)} ({offered.Count} offered), notes {Math.Max(0, noteTokens)}, the rest the question and what is not yet held - at {cost.TotalMilliseconds:F0} ms each, about {total * cost.TotalSeconds:F0} s{(writes is { } w ? $"; then writes {w} tokens at most in three quarters of the time left, at {pace.Pace.TotalMilliseconds:F0} ms each ({pace.From})" : string.Empty)}"));
+            return new PreparedTurn(read, offered, MaxTokens: writes, ToRead: total);
+        }
+
+        // What three quarters of the rest of the answer's time writes at this brain's writing speed (WritePace, WritingShare).
+        // Null with no whole time given.
+        int? Afford(int total)
+        {
+            if (answerWithin is not { } answer) return null;
+            var writing = answer - TimeSpan.FromTicks(cost.Ticks * (long)total);
+            return Math.Max(SmallestAnswer, (int)(writing * WritingShare / pace.Pace));
+        }
+    }
+
+    /// <summary>The share of the writing time left that an answer is sized to; the rest is kept in hand.</summary>
+    /// <remarks>
+    /// AN ANSWER SIZED TO THE LAST SECOND ENDS AT IT (StarDust, 2026-12-13). Sized to all the time left at the speed last
+    /// measured, a watch that grew hotter while it wrote - 2.7 s a word, then 4.0; 6.7, then 11.7 - was stopped at its
+    /// end in mid-sentence twice, 43 and 36 words in. A quarter of the time is kept for the answer to slow down in.
+    /// </remarks>
+    private const double WritingShare = 0.75;
+
+    /// <summary>
+    /// How long one token of an answer takes <paramref name="reader"/> to write, and where that comes from: as it measured
+    /// its own writing since it was loaded; else as the service remembers it (<paramref name="remembered"/>,
+    /// <see cref="GenerationOptions.WriteCost"/>); else as this device remembers it (<see cref="BrainSpeed"/>); else at its
+    /// reading speed, the only measure such a brain has.
+    /// </summary>
+    /// <remarks>
+    /// THE FIRST ANSWER AFTER A LOAD WENT BY THE READING SPEED (2026-12-12). The inference process keeps no memory of the
+    /// device's speeds, and a brain loaded a moment ago - after a heat step, after Android took its process - has measured
+    /// none of its own; on StarDust it read a token in 2.5 s and wrote one in 2.9 to 3.8, so every first answer was allowed
+    /// more words than its time could write. The service, which outlives the brain's process, remembers.
+    /// </remarks>
+    private (TimeSpan Pace, string From) WritePace(IReadingGenerator reader, TimeSpan readCost, TimeSpan? remembered)
+    {
+        if (reader.WriteCost is { Ticks: > 0 } wrote) return (wrote, "measured");
+        if (remembered is { Ticks: > 0 } kept) return (kept, "remembered");
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(_options.ModelId) && BrainSpeed.MeasuredOf(_options.ModelId!) is > 0 and var perSecond)
+                return (TimeSpan.FromSeconds(1 / perSecond), "remembered here");
+        }
+        catch { /* a memory that will not answer leaves the reading speed */ }
+        return (readCost, "its reading speed");
+    }
+
+    /// <summary>The share of an answer's whole time its notes may take to read; the rest is the question's and the answer's.</summary>
+    private const double NotesShare = 0.5;
+
+    /// <summary>The fewest tokens an answer is sized to: a couple of sentences, whatever the clock says.</summary>
+    private const int SmallestAnswer = 32;
+
+    /// <summary>The fewest characters of notes worth reading; less than this and the notes are left out.</summary>
+    private const int SmallestNote = 80;
+
+    /// <summary>
+    /// The turn with its notes cut to fit in <paramref name="most"/> tokens: the standing notes first - persona, mood,
+    /// device, the same for any question - then what was found for the question, from its end, on a whole sentence;
+    /// none when nothing worth reading fits. Each try is one look.
+    /// </summary>
+    private static (List<ChatMessage> Messages, int Unread, bool Kept, bool Cut) CutNotes(List<ChatMessage> messages,
+        IReadOnlyList<ToolDefinition> tools, TurnNotes parts, int unread, int most, int standingMost, IReadingGenerator reader,
+        string? conversation)
+    {
+        if (Lean(messages, parts) is not { } lean) return (messages, unread, true, false);
+        var bare = reader.Unread(lean, tools, conversation);
+        if (bare >= unread) return (messages, unread, true, false);   // the notes are held already: they cost nothing
+
+        // THE STANDING NOTES GO FIRST - when the notes are over their ceiling, or when they alone cost more than the tenth of
+        // the answer's time that persona, mood and device are worth: what was found for the question is what notes are for.
+        var found = parts.FoundAt <= 0 ? parts.Notes
+            : parts.FoundAt >= parts.Notes.Length ? string.Empty
+            : parts.Notes[parts.FoundAt..].Trim();
+        var current = unread;
+        var currentMessages = messages;
+        var cut = false;
+        if (parts.FoundAt > 0)
+        {
+            var withFound = found.Length > 0 ? With(messages, parts, found) ?? lean : lean;
+            var foundCost = found.Length > 0 ? reader.Unread(withFound, tools, conversation) : bare;
+            if (unread > most || unread - foundCost > standingMost)
+            {
+                if (found.Length == 0) return (lean, bare, false, true);
+                (currentMessages, current, cut) = (withFound, foundCost, true);
+            }
+        }
+        if (current <= most) return (currentMessages, current, true, cut);
+
+        // THEN WHAT WAS FOUND, FROM ITS END, ON A WHOLE SENTENCE, AS FAR AS ITS SHARE OF THE TIME READS.
+        if (found.Length < SmallestNote) return (lean, bare, false, true);
+        var noteTokens = current - bare;
+        var room = most - bare;
+        var keep = room <= 0 || noteTokens <= 0 ? 0 : (int)((long)found.Length * room / noteTokens);
+        for (var tries = 0; tries < 4 && keep >= SmallestNote; tries++, keep = keep * 4 / 5)
+        {
+            if (FirstSentencesWithin(found, keep) is not { } kept || With(messages, parts, kept) is not { } shorter) break;
+            var cost = reader.Unread(shorter, tools, conversation);
+            if (cost <= most) return (shorter, cost, true, true);
+        }
+        return (lean, bare, false, true);
+    }
+
+    /// <summary>The share of an answer's whole time the standing notes - persona, mood, device - are worth reading for.</summary>
+    private const double StandingShare = 0.1;
+
+    /// <summary>
+    /// <paramref name="notes"/> within <paramref name="keep"/> characters, ending on a whole sentence or a whole line; null
+    /// when what is left is too little to be worth reading.
+    /// </summary>
+    private static string? FirstSentencesWithin(string notes, int keep)
+    {
+        if (notes.Length <= keep) return notes;
+        for (var end = Math.Min(keep, notes.Length) - 1; end >= SmallestNote - 1; end--)
+        {
+            var c = notes[end];
+            var endsLine = c == '\n';
+            var endsSentence = c is '.' or '!' or '?' && (end + 1 >= notes.Length || char.IsWhiteSpace(notes[end + 1]));
+            if (!endsLine && !endsSentence) continue;
+            var kept = notes[..(endsLine ? end : end + 1)].Trim();
+            return kept.Length >= SmallestNote ? kept : null;
+        }
+        return null;
+    }
+
+    /// <summary>The turn with its last user message read without its notes, or null when it has no such message.</summary>
+    private static List<ChatMessage>? Lean(List<ChatMessage> messages, TurnNotes parts) => With(messages, parts, null);
+
+    /// <summary>The turn with its last user message carrying <paramref name="notes"/> (none when null), or null when it has no such message.</summary>
+    private static List<ChatMessage>? With(List<ChatMessage> messages, TurnNotes parts, string? notes)
+    {
+        var q = messages.FindLastIndex(m => string.Equals(m.Role, "user", StringComparison.OrdinalIgnoreCase));
+        if (q < 0) return null;
+        var turn = new List<ChatMessage>(messages);
+        turn[q] = new ChatMessage("user", parts.Message(notes)) { ImageBytes = messages[q].ImageBytes };
+        return turn;
+    }
+
+    /// <summary>The notes a turn's question carries, and what its last message is made of, so they can be cut.</summary>
+    /// <param name="Notes">The notes: persona, mood, device, past exchanges and skills, in that order.</param>
+    /// <param name="ToolNote">The tools' note for a generator without template tools; empty otherwise. Never cut with the notes.</param>
+    /// <param name="Question">The question as it came.</param>
+    /// <param name="FoundAt">Where in <paramref name="Notes"/> what was found for the question - past exchanges, skills - begins.</param>
+    private sealed record TurnNotes(string Notes, string ToolNote, string Question, int FoundAt = 0)
+    {
+        /// <summary>The last user message with <paramref name="notes"/> in front of the question; without notes when null.</summary>
+        public string Message(string? notes) => string.IsNullOrWhiteSpace(notes)
+            ? (string.IsNullOrWhiteSpace(ToolNote) ? Question : WithNotes(ToolNote, Question))
+            : WithNotes(Combine(notes, ToolNote), Question);
     }
 
     private int _leftOut;
@@ -2394,7 +2892,7 @@ public sealed class AIService : IAIService
 
     private async Task<string> BuildEnrichmentAsync(
         string userQuery, CancellationToken ct, string? retrievalQuery = null, int[]? sources = null, bool skills = true,
-        bool pastExchanges = true, bool spoken = false)
+        bool pastExchanges = true, bool spoken = false, int[]? foundAt = null)
     {
         var sb = new StringBuilder();
         var mark = 0;
@@ -2508,6 +3006,10 @@ public sealed class AIService : IAIService
         }
         Added(2);
 
+        // WHERE WHAT WAS FOUND FOR THE QUESTION BEGINS (2026-12-12): what stands above it - persona, mood, device - is the
+        // same for any question, and is the first thing cut when the notes are over their ceiling (Fit).
+        var standingEnds = sb.Length;
+
         // WHAT TO SEARCH FOR, AS OPPOSED TO WHAT TO SAY. See
         // AIOptions.RetrievalQuery: a head may compose a prompt that carries
         // material meant for the model and not for an index - remembered facts
@@ -2565,7 +3067,14 @@ public sealed class AIService : IAIService
 
         // Each section prefixes a newline, so an empty builder would otherwise
         // hand back leading blank lines.
-        return sb.ToString().Trim();
+        var whole = sb.ToString();
+        var trimmed = whole.Trim();
+        if (foundAt is { Length: > 0 })
+        {
+            var lead = whole.Length - whole.TrimStart().Length;
+            foundAt[0] = Math.Clamp(standingEnds - lead, 0, trimmed.Length);
+        }
+        return trimmed;
     }
 
     /// <summary>

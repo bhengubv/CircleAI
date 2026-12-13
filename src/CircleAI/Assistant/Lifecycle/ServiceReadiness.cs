@@ -210,4 +210,17 @@ public static class ReadinessSettings
     public const string Listening = "listening";
     /// <summary>This caller's grants (the LinkScope names, comma separated).</summary>
     public const string CallerScopes = "caller.scopes";
+
+    // HOW FAST THE BRAIN IS HERE, MEASURED ON ANSWERS, NOT ON A WARM-UP (2026-12-12). "Ready" said the brain had loaded and
+    // read one short warm-up; on StarDust that was a token every two and a half seconds, and nothing a caller could read
+    // said so. These are what real answers measured; absent until one has.
+
+    /// <summary>Milliseconds the brain takes to read one prompt token here, as answers measured it.</summary>
+    public const string ReadMsPerToken = "brain.readMs";
+    /// <summary>Tokens the brain writes a second here, as answers measured it.</summary>
+    public const string WriteTokensPerSecond = "brain.writeTps";
+    /// <summary>The longest an answer somebody waits for may run in all, in seconds (ServiceLimits.AnswerLimit).</summary>
+    public const string AnswerLimitSeconds = "gen.answerLimitS";
+    /// <summary>The longest an answer may go without progress, in seconds (ServiceLimits.GenerationDeadline).</summary>
+    public const string NoProgressSeconds = "gen.noProgressS";
 }

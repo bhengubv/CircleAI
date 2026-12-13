@@ -34,6 +34,7 @@ namespace CircleAI.Linking;
 /// <param name="UpdatedAt">When it last changed.</param>
 /// <param name="Duplicate">The submission repeated an earlier request id; this is that ask.</param>
 /// <param name="Timing">Where the time went, once known.</param>
+/// <param name="Progress">How far it has got while it is answered - reading, thinking, writing, a tool - from a service that says.</param>
 public sealed record LinkAskView(
     string Id,
     AskState? State,
@@ -51,7 +52,8 @@ public sealed record LinkAskView(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
     bool Duplicate,
-    TurnTiming? Timing)
+    TurnTiming? Timing,
+    TurnProgress? Progress = null)
 {
     /// <summary>Whether nothing more will happen to it. An unknown state is treated as open.</summary>
     public bool IsFinal => State is { } s && AskStates.IsFinal(s);
@@ -95,6 +97,8 @@ public static class LinkAskRows
     // 15 t.queue      16 t.wait       17 t.enrich     18 t.prefill    19 t.ptok
     // 20 t.decode     21 t.otok       22 t.ttft       23 t.total      24 t.kv
     // 25 t.finish     26 t.model
+    // 27 p.phase      28 p.toRead     29 p.read       30 p.written    (2026-12-12: how far a running ask has got;
+    //                                                                   empty when nothing has said)
 
     /// <summary>One ask as a row.</summary>
     /// <param name="ask">The ask.</param>
@@ -137,6 +141,10 @@ public static class LinkAskRows
             t?.KvPath ?? string.Empty,
             t?.Finish ?? string.Empty,
             t?.ModelId ?? string.Empty,
+            ask.Progress?.Phase ?? string.Empty,
+            ask.Progress is { } p ? N(p.ToRead) : string.Empty,
+            ask.Progress is { } r ? N(r.Read) : string.Empty,
+            ask.Progress is { } w ? N(w.Written) : string.Empty,
         };
     }
 
@@ -186,7 +194,11 @@ public static class LinkAskRows
             CreatedAt: Ms(LinkSetupRows.Number(row, 12)),
             UpdatedAt: Ms(LinkSetupRows.Number(row, 13)),
             Duplicate: LinkSetupRows.Flag(row, 14),
-            Timing: timing);
+            Timing: timing,
+            // A SERVICE THAT SAYS HOW FAR IT HAS GOT (2026-12-12); an older one sends a shorter row, read as nothing said.
+            Progress: LinkSetupRows.Text(row, 27) is { Length: > 0 } phase
+                ? new TurnProgress(phase, (int)LinkSetupRows.Number(row, 28, -1), (int)LinkSetupRows.Number(row, 29), (int)LinkSetupRows.Number(row, 30))
+                : null);
     }
 
     // ── the handshake ────────────────────────────────────────────────────────

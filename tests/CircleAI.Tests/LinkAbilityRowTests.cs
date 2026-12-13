@@ -60,4 +60,39 @@ public sealed class LinkAbilityRowTests
 
         Assert.Equal(string.Empty, LinkSetupRows.Text(old, 4));
     }
+
+    // ── whether the person may switch it off (2026-12-12) ────────────────────
+
+    [Fact]
+    public void Carries_whether_the_person_may_switch_it_off()
+    {
+        // THE SERVICE DECIDES: the brain's own abilities stay on, and an app that guessed
+        // would draw a "Turn off" that always comes back refused.
+        var seeing = LinkSetupRows.Ability("Seeing", "Looks at a photo", "On", null, "seeing", switchable: true);
+        var answering = LinkSetupRows.Ability("Answering", "Answers questions", "On", null);
+
+        Assert.True(LinkSetupRows.Flag(seeing, 5));
+        Assert.False(LinkSetupRows.Flag(answering, 5));
+        Assert.Equal("seeing", LinkSetupRows.Text(seeing, 4));   // the route did not move
+    }
+
+    [Fact]
+    public void A_five_column_row_from_an_older_service_reads_as_not_switchable()
+    {
+        // No button rather than a dead one: an older service never said, so nothing is offered.
+        var old = new[] { "Seeing", "Looks at a photo", "On", string.Empty, "seeing" };
+
+        Assert.False(LinkSetupRows.Flag(old, 5));
+    }
+
+    [Fact]
+    public void A_row_built_anywhere_else_is_not_switchable_until_a_head_says_so()
+    {
+        // CanTurnOff is an init property, not a positional one, so every existing
+        // construction keeps compiling and reads as not switchable.
+        var row = new CircleAI.Assistant.AbilityRow("Talking", "Reads things out loud", CircleAI.Assistant.AbilityState.On);
+
+        Assert.False(row.CanTurnOff);
+        Assert.True((row with { CanTurnOff = true }).CanTurnOff);
+    }
 }

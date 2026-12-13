@@ -101,7 +101,7 @@ public sealed class EffortRouterTests : IDisposable
         Assert.Equal(ReasoningEffort.XHigh, hard.Effort);
         Assert.Equal(12000, hard.ThinkingBudget);         // five minutes at forty a second
         Assert.Equal(ReasoningEffort.Off, Router(FormFactor.Laptop).Choose("Hello").Effort);
-        Assert.Equal(ReasoningEffort.Low, Router(FormFactor.Watch).Choose("Why is the sky blue?").Effort);
+        Assert.Equal(ReasoningEffort.Low, Router(FormFactor.Watch, speed: 3).Choose("Why is the sky blue?").Effort);
         Assert.Equal(ReasoningEffort.Medium, Router(FormFactor.Unknown).Choose("Why is the sky blue?").Effort);
     }
 
@@ -110,11 +110,42 @@ public sealed class EffortRouterTests : IDisposable
     {
         Assert.Equal(0, EffortRouter.Budget(ReasoningEffort.Off, 10));
         Assert.Equal(1024, EffortRouter.Budget(ReasoningEffort.Medium, null));   // nothing measured: the ceiling
-        Assert.Equal(32, EffortRouter.Budget(ReasoningEffort.Low, 0.5));         // never fewer than 32
+        Assert.Equal(32, EffortRouter.Budget(ReasoningEffort.Low, 1.47));        // never fewer than 32: the P30's 22 s low thought
         Assert.Equal(1024, EffortRouter.Budget(ReasoningEffort.Medium, 500));    // a fast machine meets the ceiling
         Assert.Equal("xhigh", ReasoningEffort.XHigh.TemplateName());
         Assert.Equal(ReasoningEffort.High, ReasoningEfforts.Parse("High"));
         Assert.Null(ReasoningEfforts.Parse("loud"));
+    }
+
+    // ── StarDust, 2026-12-12: a watch reading and writing a token every two and a half seconds ──
+
+    [Fact]
+    public void A_watch_that_has_not_measured_itself_answers_without_a_hidden_thought()
+    {
+        // With no speed the ceiling stood alone - 256 tokens of Low - and at 0,4 tokens a second that is ten minutes of
+        // silence before the first word, on a watch whose answers never finished, so its speed was never measured.
+        var choice = Router(FormFactor.Watch).Choose("Why is the sky blue?");
+        Assert.Equal(TurnWeight.Hard, choice.Weight);
+        Assert.Equal(ReasoningEffort.Off, choice.Effort);
+        Assert.Equal(0, choice.ThinkingBudget);
+
+        // Once an answer has measured it, the wait decides, as everywhere: three a second affords a low thought of 45.
+        var measured = Router(FormFactor.Watch, speed: 3).Choose("Why is the sky blue?");
+        Assert.Equal(ReasoningEffort.Low, measured.Effort);
+        Assert.Equal(45, measured.ThinkingBudget);
+    }
+
+    [Fact]
+    public void A_device_that_cannot_think_the_smallest_thought_in_twice_its_wait_does_not_think()
+    {
+        // 32 tokens at 0,4 a second is 80 s on a 15-second effort: none. The floor used to make it 32 regardless.
+        Assert.Equal(0, EffortRouter.Budget(ReasoningEffort.Low, 0.4));
+        Assert.Equal(0, EffortRouter.Budget(ReasoningEffort.Low, 0.5));
+
+        // And no thought means no thinking at all, not a template told to think with nothing to think in.
+        var slow = Router(FormFactor.Watch, speed: 0.4).Choose("Why is the sky blue?");
+        Assert.Equal(ReasoningEffort.Off, slow.Effort);
+        Assert.Equal(0, slow.ThinkingBudget);
     }
 
     // ── learning from the person ────────────────────────────────────────

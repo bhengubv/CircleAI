@@ -18,8 +18,22 @@ public sealed record LinkTurnRequest(string SessionId, string Message, bool Agen
 /// <param name="Ok">True when <see cref="Reply"/> holds an answer.</param>
 /// <param name="Reply">The answer, when <see cref="Ok"/>.</param>
 /// <param name="Error">Why it failed, when not <see cref="Ok"/>.</param>
-public sealed record LinkTurnReply(bool Ok, string? Reply, string? Error)
+/// <param name="Reason">
+/// The TYPED reason it failed, when one applies — an <see cref="EgressDenial"/> name, so a
+/// caller acts on the kind (raise the device lock) without reading <see cref="Error"/>'s
+/// sentence. Null when none applies. Appended, so an older peer neither writes nor reads it.
+/// </param>
+public sealed record LinkTurnReply(bool Ok, string? Reply, string? Error, string? Reason = null)
 {
     public static LinkTurnReply Success(string reply) => new(true, reply, null);
     public static LinkTurnReply Failure(string error) => new(false, null, error);
+
+    /// <summary>A failed reply carrying the typed <paramref name="reason"/> (an <see cref="EgressDenial"/> name).</summary>
+    /// <remarks>
+    /// A SEPARATE OVERLOAD, NOT AN OPTIONAL PARAMETER. <c>Failure</c> is handed to the transact
+    /// helper as a method group (<c>Func&lt;string, LinkTurnReply&gt;</c>), and a method-group
+    /// conversion needs a one-parameter member to bind to — an optional second parameter does not
+    /// provide one. The one-arg overload above keeps that binding; this one carries the reason.
+    /// </remarks>
+    public static LinkTurnReply Failure(string error, string? reason) => new(false, null, error, reason);
 }

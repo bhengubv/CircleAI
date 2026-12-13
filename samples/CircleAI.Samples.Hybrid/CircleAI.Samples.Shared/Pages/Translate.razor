@@ -446,8 +446,16 @@
                 <textarea class="half-type" rows="2" placeholder="Type it"
                           aria-label="What to translate"
                           @bind="_draft" @bind:event="oninput"></textarea>
+                @* A PICTURE, NOT A WORD, as the keyboard that opened this box is (2026-12-13). *@
                 <button class="half-go" disabled="@(_draft.Trim().Length == 0)"
-                        @onclick="() => Send(s)">Send</button>
+                        @onclick="() => Send(s)" aria-label="Send">
+                    <svg viewBox="0 0 24 24" width="24" height="24" fill="none"
+                         stroke="currentColor" stroke-width="1.8"
+                         stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M21 3 10 14" />
+                        <path d="M21 3 14.5 21 10 14 3 9.5Z" />
+                    </svg>
+                </button>
             </div>
         }
         else
@@ -470,7 +478,21 @@
                         </svg>
                     </button>
                 }
-                <button class="keys" @onclick="() => OpenKeyboard(s)">Type</button>
+                @* A PICTURE, NOT A WORD, like the microphone beside it (2026-12-13): the word
+                   "Type" is English on both halves, and the person on the other half may not
+                   read it. The keyboard reads the same in every language; the spoken name is
+                   for a screen reader, and names the side's language as the microphone's does. *@
+                <button class="keys" @onclick="() => OpenKeyboard(s)"
+                        aria-label="@("Type in " + Name(LangOf(s)))">
+                    <svg viewBox="0 0 24 24" width="26" height="26" fill="none"
+                         stroke="currentColor" stroke-width="1.8"
+                         stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="2" y="5" width="20" height="14" rx="2.5" />
+                        <path d="M6 9.5h.01M9.5 9.5h.01M13 9.5h.01M16.5 9.5h.01" />
+                        <path d="M7.5 12.5h.01M11 12.5h.01M14.5 12.5h.01M18 12.5h.01" />
+                        <path d="M8 15.5h8" />
+                    </svg>
+                </button>
             </div>
         }
 
@@ -478,9 +500,20 @@
                 @bind:get="LangOf(s)" @bind:set="v => SetLang(s, v)">
             @foreach (var l in Languages)
             {
-                <option value="@l.Tag">@l.Name</option>
+                @* IN ITS OWN SCRIPT TOO (2026-12-13): "Japanese / 日本語" - each person finds their own
+                   language by what they call it, not by its English name - AND IN THE OTHER PERSON'S
+                   WORD FOR IT where that is not already there: "English / 英語" across from Japanese. *@
+                <option value="@l.Tag">@SampleLanguages.LabelWith(l.Tag, LangOf(Other(s)))</option>
             }
         </select>
+
+        @* AND WHAT THE OTHER PERSON SPEAKS, IN THIS PERSON'S WORDS (2026-12-13): the Japanese half
+           says 英語, not "English" upside down on the far half. The arrows are the seam's own, so the
+           line reads as "the other side", and need no language of their own. *@
+        <div class="other-lang">
+            <span class="other-lang-arrows" aria-hidden="true">&#8646;</span>
+            <span dir="auto">@SampleLanguages.NameIn(LangOf(Other(s)), LangOf(s))</span>
+        </div>
     </div>;
 
     /// <summary>A failure said in words, not in the name of a .NET type.</summary>

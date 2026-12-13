@@ -13,6 +13,8 @@
 // service already uses for Memory, Skills and Catalog — an interface it names, a
 // host that supplies one.
 
+using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -54,4 +56,36 @@ public interface ILinkSpeech
     /// readable reason rather than throwing inside the reply.
     /// </remarks>
     Task<byte[]> SpeakAsync(string text, string? language, CancellationToken ct = default);
+
+    // ── what an app could not reach (2026-12-12) ─────────────────────────────
+    //
+    // DEFAULTED, so a host that has none of these - the Windows service, a test - still compiles
+    // and says plainly that it cannot, rather than an app being shown an empty list as if it were
+    // the truth about the phone.
+
+    /// <summary>Every voice this device could speak in, what each costs and whether it is here.</summary>
+    /// <remarks>Empty by default: a host with no voices of its own lists none.</remarks>
+    Task<IReadOnlyList<CircleAI.Assistant.VoiceRow>> VoicesAsync(CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<CircleAI.Assistant.VoiceRow>>(Array.Empty<CircleAI.Assistant.VoiceRow>());
+
+    /// <summary>
+    /// Make sure the voice for <paramref name="language"/> is on the phone and opens, fetching it
+    /// when it is not.
+    /// </summary>
+    /// <param name="language">BCP-47 tag.</param>
+    /// <param name="progress">What it is doing, line by line - the screen turns these into plain words.</param>
+    /// <param name="ct">Cancellation.</param>
+    /// <returns>Null when the voice is ready; otherwise why it is not, in a sentence.</returns>
+    Task<string?> PrepareVoiceAsync(string language, IProgress<string>? progress, CancellationToken ct = default)
+        => Task.FromResult<string?>("Voices cannot be fetched here.");
+
+    /// <summary>Write down a whole recording: what was said, when, and - where it can tell - by whom.</summary>
+    /// <param name="path">The recording, in this host's own storage.</param>
+    /// <param name="language">BCP-47 tag, or null to let the host detect it.</param>
+    /// <param name="progress">Fraction done, 0 to 1.</param>
+    /// <param name="ct">Cancels between chunks.</param>
+    /// <returns>What was written down; null when this host cannot write recordings down at all.</returns>
+    Task<CircleAI.Voice.TranscriptionResult?> TranscribeFileAsync(
+        string path, string? language, IProgress<double>? progress, CancellationToken ct = default)
+        => Task.FromResult<CircleAI.Voice.TranscriptionResult?>(null);
 }

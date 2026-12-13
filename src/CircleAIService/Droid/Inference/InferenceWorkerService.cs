@@ -63,6 +63,13 @@ public class InferenceWorkerService : global::Android.App.Service
         public volatile bool Final;
         public TurnTiming? Timing;
         public Failure? Failure;
+
+        // HOW FAR THE TURN HAS GOT (2026-12-12): handed to every poll, and progress, like a word, moves the deadline on.
+        public volatile TurnProgress? Progress;
+
+        // WHO STOPPED IT. The caller's cancel is a cancel; the turn's own deadline is a timeout, and a person was told
+        // "Okay, I've stopped." for an answer nobody stopped.
+        public volatile bool CancelledByCaller;
     }
 
     /// <inheritdoc />
@@ -142,7 +149,10 @@ public class InferenceWorkerService : global::Android.App.Service
             case WorkerWire.OpCancel:
                 lock (Gate)
                     if (_job is { } j && req.TryGetValue(WorkerWire.Job, out var id) && id == j.Id)
+                    {
+                        j.CancelledByCaller = true;
                         try { j.Cts.Cancel(); } catch (ObjectDisposedException) { }
+                    }
                 return res;
 
             case WorkerWire.OpRelease:
@@ -276,6 +286,7 @@ public class InferenceWorkerService : global::Android.App.Service
             && BrainSlot.Next(jobPresent: true, jobFinished: ending.Final, headStart: ending.JustRead,
                               toldToStop: ending.Cts.IsCancellationRequested) == BrainSlotMove.StepAsideThenAdmit)
         {
+            ending.CancelledByCaller = true;   // superseded, not out of time
             ending.Cts.Cancel();
             SpinWait.SpinUntil(() => ending.Final, TimeSpan.FromSeconds(1));
         }
@@ -321,10 +332,14 @@ public class InferenceWorkerService : global::Android.App.Service
             Plain: plain,
             Tools: WorkerWire.GetTools(req),
             JustRead: WorkerWire.Flag(req, WorkerWire.JustRead),
-            Conversation: req.TryGetValue(WorkerWire.Conversation, out var talk) && talk.Length > 0 ? talk : null);
+            Conversation: req.TryGetValue(WorkerWire.Conversation, out var talk) && talk.Length > 0 ? talk : null,
+            Until: WorkerWire.GetUntil(req),
+            WriteCost: WorkerWire.GetWriteCost(req));
 
-        // EACH WORD MOVES THE DEADLINE ON by as long as the answer had when it began: the deadline is a word's.
-        var perWord = deadline - DateTimeOffset.UtcNow;
+        // EACH STEP OF PROGRESS MOVES THE DEADLINE ON by as long as the answer had when it began (2026-12-12): a word, and
+        // now a token read, a phase begun, a tool run - never past the answer's end. The supervisor ends this process a
+        // minute past it, and a watch reading its prompt for minutes was, by that rule, a call that would not stop.
+        var perStep = deadline - DateTimeOffset.UtcNow;
         _ = Task.Run(async () =>
         {
             try
@@ -332,7 +347,12 @@ public class InferenceWorkerService : global::Android.App.Service
                 await foreach (var chunk in brain.GenerateAsync(brainJob, job.Cts.Token).ConfigureAwait(false))
                 {
                     lock (job.Text) job.Text.Append(chunk.Text);
-                    if (chunk.Text.Length > 0 && perWord > TimeSpan.Zero) job.Deadline = DateTimeOffset.UtcNow + perWord;
+                    if (chunk.Progress is { } progress) job.Progress = progress;
+                    if ((chunk.Text.Length > 0 || chunk.Progress is not null) && perStep > TimeSpan.Zero)
+                    {
+                        var next = DateTimeOffset.UtcNow + perStep;
+                        job.Deadline = brainJob.Until is { } end && end < next ? end : next;
+                    }
                     if (chunk.Final) job.Timing = chunk.Timing;
                     job.News.Release();
                 }
@@ -349,8 +369,13 @@ public class InferenceWorkerService : global::Android.App.Service
             }
             catch (System.OperationCanceledException)
             {
-                job.Failure = new Failure(FailureKind.Cancelled, Certainty.Certain, WorkPhase.Decode, brain.ModelId,
-                    "cancelled", "the answer was cancelled", DateTimeOffset.UtcNow);
+                // CANCELLED ONLY WHEN SOMEBODY CANCELLED IT (2026-12-12). Stopped by its own deadline it timed out, and the
+                // service read "cancelled" as the person's own stop: "Okay, I've stopped." for an answer nobody stopped.
+                job.Failure = job.CancelledByCaller
+                    ? new Failure(FailureKind.Cancelled, Certainty.Certain, WorkPhase.Decode, brain.ModelId,
+                        "cancelled", "the answer was cancelled", DateTimeOffset.UtcNow)
+                    : new Failure(FailureKind.TimedOut, Certainty.Certain, job.Progress?.Phase == TurnProgress.Writing ? WorkPhase.Decode : WorkPhase.Prefill,
+                        brain.ModelId, "deadline", "the answer ran out of time" + (job.Progress is { } p ? " (" + p + ")" : string.Empty), DateTimeOffset.UtcNow);
             }
             catch (Exception ex) { job.Failure = InProcessBrainWorker.Classify(ex, WorkPhase.Decode, brain.ModelId, DateTimeOffset.UtcNow); }
             finally
@@ -395,6 +420,7 @@ public class InferenceWorkerService : global::Android.App.Service
         res[WorkerWire.Text] = text;
         res[WorkerWire.Length] = WorkerWire.I(length);
         WorkerWire.PutAnswering(res, brain?.Answering);   // which brain is answering, once its slot is chosen (OPEN-GAPS E33)
+        WorkerWire.PutProgress(res, job.Progress);         // and how far it has got (2026-12-12)
         res[WorkerWire.Final] = job.Final ? "1" : "0";
         if (job.Final && job.Timing is { } t) WorkerWire.PutTiming(res, t);
         if (job.Final && job.Failure is { } f) WorkerWire.PutFailure(res, f);

@@ -28,6 +28,13 @@ public interface IReadingGenerator
     /// <summary>How long one prompt token took to read when last measured; null until one was.</summary>
     TimeSpan? ReadCost { get; }
 
+    /// <summary>
+    /// How long one token of an answer took to write when last measured; null until one was, or for a brain that does
+    /// not say. Measured where the brain runs (2026-12-12): the inference process keeps no memory of the device's speeds,
+    /// and an answer sized to them there was never sized at all.
+    /// </summary>
+    TimeSpan? WriteCost => null;
+
     /// <summary>The tokens of this conversation it would have to read, leaving out what it already holds.</summary>
     int Unread(IReadOnlyList<ChatMessage> messages, IReadOnlyList<ToolDefinition>? tools);
 

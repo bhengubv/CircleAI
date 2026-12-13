@@ -111,7 +111,9 @@ public sealed class SkillContextBuilder
         // The names-only listing goes with it, and was never the answer anyway: it
         // emitted ids - "model.selection, model.catalogue, model.download" - which is
         // the engine room talking, not the product.
-        if (CircleAI.Core.SearchTerms.Significant(userQuery).Count == 0)
+        // WHAT THE QUESTION IS ABOUT (SearchTerms.Subject, 2026-12-12): not the words that say how to answer it - "explain"
+        // - nor what its subject does - the "work" of "How do vaccines work?". Either drew a skill on its own, on StarDust.
+        if (CircleAI.Core.SearchTerms.Subject(userQuery).Count == 0)
             return string.Empty;
 
         var matches = await _store.SearchAsync(userQuery, cancellationToken).ConfigureAwait(false);
@@ -123,7 +125,7 @@ public sealed class SkillContextBuilder
         // enrichment=131 and still wrong. Nothing is the right amount here.
         if (matches.Count == 0) return string.Empty;
 
-        var terms = CircleAI.Core.SearchTerms.Significant(userQuery);
+        var terms = CircleAI.Core.SearchTerms.Subject(userQuery);
         var subject = SubjectOf(terms, matches);
         var candidates = AboutTheSubject(terms, subject, HeadFirst(terms, subject, matches).ToList()).Take(_maxSkills).ToList();
         if (spoken)

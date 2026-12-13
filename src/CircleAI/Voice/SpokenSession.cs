@@ -94,6 +94,7 @@ public sealed class SpokenSession : IAsyncDisposable
     private double _floor = 0.02;
     private double _quietMs;
     private double _speechMs;
+    private double _ownVoiceMs;
     private bool _speaking;
     private bool _disposed;
 
@@ -190,6 +191,29 @@ public sealed class SpokenSession : IAsyncDisposable
     /// </remarks>
     public double MaxRecordedSeconds { get; init; } = 40 * 60;
 
+    /// <summary>Whether the phone's own voice is coming out of its speaker right now.</summary>
+    /// <remarks>
+    /// THE SESSION WROTE THE PHONE DOWN. Measured on the P30 on 2026-12-12: a translation the
+    /// Translate screen had queued was still being said when the person opened Transcribe and
+    /// pressed Start, and the session wrote 23 seconds of the phone's own Japanese into the meeting
+    /// as "ZARBAN! YIBING! ... Elrato, Elrato, Elrato". The turn's microphone has skipped the
+    /// phone's own sounds for a long time (VoiceTurn asks <see cref="OutLoud"/>), and so has the wake
+    /// loop; this was a third microphone, and nothing told it.
+    /// <para>
+    /// <see cref="OutLoud"/> by default - the one owner of that fact, marked by the players that
+    /// speak for the app (AndroidAudioPlayer, AndroidSpeechStream). Settable so a test can say it
+    /// without the static.
+    /// </para>
+    /// </remarks>
+    public Func<bool> OwnVoiceNow { get; init; } = static () => OutLoud.Now;
+
+    /// <summary>How much of the phone's own voice the session left out, in seconds.</summary>
+    /// <remarks>
+    /// A COUNT, so a session that skipped nothing can be told apart from one that was never asked -
+    /// the reason <see cref="OutLoud.Spoken"/> is a count too.
+    /// </remarks>
+    public double OwnVoiceSeconds => _ownVoiceMs / 1000;
+
     /// <summary>True once the recording stopped growing at its ceiling.</summary>
     public bool RecordingFull { get; private set; }
 
@@ -243,6 +267,22 @@ public sealed class SpokenSession : IAsyncDisposable
         if (chunk.Length < BytesPerSample) return;
 
         var ms = chunk.Length / (double)(SampleRate * BytesPerSample) * 1000;
+
+        // THE PHONE'S OWN VOICE IS NOT WHAT WAS SAID (OwnVoiceNow). Skipped before anything is
+        // measured or kept, as the turn skips it: it moves no floor, opens no piece and never
+        // reaches the closing pass. Nor does it end a sentence it talks over - the pause that ends
+        // a piece is the room going quiet, and the phone talking is not that.
+        if (OwnVoiceNow())
+        {
+            _ownVoiceMs += ms;
+
+            // What was held as the run-up to a word was heard before the phone spoke; the next
+            // thing anybody says comes after it.
+            _preRoll.Clear();
+            _preRollBytes = 0;
+            return;
+        }
+
         var rms = Rms(chunk.Span);
 
         // The floor falls quickly to a new quiet and rises slowly, so a room that

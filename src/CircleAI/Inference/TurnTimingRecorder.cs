@@ -44,8 +44,70 @@ public sealed class TurnTimingRecorder
     /// <summary>How the prompt cache was used: reset, prefix-hit, continued, none.</summary>
     public string? KvPath { get => Volatile.Read(ref _kvPath); set => Volatile.Write(ref _kvPath, value); }
 
-    /// <summary>Why generation stopped: eos, length, cancel, error.</summary>
+    /// <summary>
+    /// Why generation stopped: eos, length, time (on a finished sentence, the next not finishable by the answer's end), cancel,
+    /// error.
+    /// </summary>
     public string? Finish { get => Volatile.Read(ref _finish); set => Volatile.Write(ref _finish, value); }
+
+    // ── how far the turn has got ─────────────────────────────────────────────
+    //
+    // PROGRESS, NOT ONLY WORDS (2026-12-12). A turn that reads for two minutes before its first word is working, and the
+    // deadline that read its silence as a hang ended a watch's every turn 48 tokens into its prompt. Each stage says how
+    // far it has got here; whoever holds a deadline over the turn listens (Progressed) and gives it as long again.
+
+    private string? _phase;
+    private int _toRead = -1;
+    private int _read;
+    private int _written;
+
+    /// <summary>What the turn is doing - preparing, reading, thinking, writing, tool - or null before anything has said.</summary>
+    public string? Phase => Volatile.Read(ref _phase);
+
+    /// <summary>The tokens this turn reads: its prompt less what the brain already held; -1 until it is known.</summary>
+    public int ToRead => Volatile.Read(ref _toRead);
+
+    /// <summary>How many of <see cref="ToRead"/> have been read.</summary>
+    public int Read => Volatile.Read(ref _read);
+
+    /// <summary>The tokens written so far, thought and answer together.</summary>
+    public int Written => Volatile.Read(ref _written);
+
+    /// <summary>
+    /// Raised on the stage's own thread each time the turn gets further: a phase begun, a token read or written. A
+    /// handler must be quick and must not throw; it is called from inside the engine's loop.
+    /// </summary>
+    public event Action? Progressed;
+
+    /// <summary>The turn has begun <paramref name="phase"/>.</summary>
+    public void Began(string phase)
+    {
+        Volatile.Write(ref _phase, phase);
+        Tell();
+    }
+
+    /// <summary>The turn is reading: <paramref name="read"/> of <paramref name="toRead"/> tokens.</summary>
+    public void Reading(int toRead, int read)
+    {
+        Volatile.Write(ref _toRead, toRead);
+        Volatile.Write(ref _read, read);
+        Volatile.Write(ref _phase, "reading");
+        Tell();
+    }
+
+    /// <summary>The turn has written <paramref name="written"/> tokens, the last of them in a thought when <paramref name="thinking"/>.</summary>
+    public void Writing(int written, bool thinking)
+    {
+        Volatile.Write(ref _written, written);
+        Volatile.Write(ref _phase, thinking ? "thinking" : "writing");
+        Tell();
+    }
+
+    private void Tell()
+    {
+        try { Progressed?.Invoke(); }
+        catch { /* a listener that fails costs its own news, never the turn */ }
+    }
 
     /// <summary>A stopwatch reading, for stages that time themselves.</summary>
     public static long Now() => Stopwatch.GetTimestamp();

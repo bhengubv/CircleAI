@@ -25,7 +25,23 @@ namespace CircleAI.Assistant;
 /// <param name="Name">English name, for someone who does not read the script.</param>
 /// <param name="Native">What speakers call it, in their own script.</param>
 /// <param name="Greeting">A checked sentence to speak, or null when none was confirmed.</param>
-public sealed record SampleLanguage(string Tag, string Name, string Native, string? Greeting);
+public sealed record SampleLanguage(string Tag, string Name, string Native, string? Greeting)
+{
+    /// <summary>
+    /// How a list shows it: the English name, and what its speakers call it beside that when the
+    /// two differ - "Japanese / 日本語". A language whose own name is the same word stays one word:
+    /// "English", "Afrikaans".
+    /// </summary>
+    /// <remarks>
+    /// THE PERSON CHOOSING MAY NOT READ ENGLISH (2026-12-13). The Translate screen is for two
+    /// people, and the second one looked for their language in a list of English names; on the P30
+    /// the Japanese half offered "Japanese" and nothing a Japanese reader would recognise at a
+    /// glance. Their own name is in their own script - 日本語, not "Nihongo" - because that is what
+    /// they read. The prompt names a language the same way, for the model (BrainTranslation.Name).
+    /// </remarks>
+    public string Label =>
+        string.Equals(Native, Name, System.StringComparison.OrdinalIgnoreCase) ? Name : $"{Name} / {Native}";
+}
 
 /// <summary>The catalogue of offered languages, in tag order.</summary>
 public static class SampleLanguages
@@ -158,4 +174,102 @@ public static class SampleLanguages
 
         return null;
     }
+
+    /// <summary>
+    /// What a language is called in another language - the reader's: English, read by a Japanese
+    /// speaker, is 英語.
+    /// </summary>
+    /// <param name="tag">The language to name.</param>
+    /// <param name="readerTag">The language of the person reading the name.</param>
+    /// <returns>
+    /// The phone's own name for it in the reader's language, where the phone has one; otherwise the
+    /// English name for an English reader, and what its own speakers call it for anybody else; the
+    /// tag itself for a language this table does not know.
+    /// </returns>
+    /// <remarks>
+    /// EACH PERSON HAS TO KNOW WHAT THE OTHER ONE SPEAKS (2026-12-13). The Translate screen named
+    /// each half's own language, so the Japanese half said 日本語 and nothing on it said, in words its
+    /// reader could read, that the other half was English. A table of 79 names in 79 languages would
+    /// be a second thing to keep right by hand; the phone already carries one (Android's language
+    /// data, the names its own Settings shows), so it is asked, and the hand-checked names here are
+    /// what is left when it cannot answer.
+    /// </remarks>
+    public static string NameIn(string tag, string readerTag)
+    {
+        if (string.IsNullOrWhiteSpace(tag)) return string.Empty;
+        var key = (tag.Trim(), readerTag?.Trim() ?? string.Empty);
+
+        // ASKED ONCE PER PAIR: a picker names all 79 languages on every render, and the phone's answer
+        // for a pair does not change while the app runs.
+        return Named.GetOrAdd(key, static k =>
+        {
+            if (PlatformNameIn(k.Item1, k.Item2) is { Length: > 0 } named) return named;
+
+            var language = Find(k.Item1);
+            if (language is null) return k.Item1;
+            var english = Find(k.Item2)?.Tag is { } reader
+                          && string.Equals(reader.Split('-')[0], "en", StringComparison.OrdinalIgnoreCase);
+            return english ? language.Name : language.Native;
+        });
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string, string), string> Named = new();
+
+    /// <summary>
+    /// How a picker in a conversation shows a language: its <see cref="SampleLanguage.Label"/>, and the
+    /// other person's word for it after that when the label does not already say it - "English / 英語"
+    /// across from Japanese, "Japanese / 日本語" unchanged across from English.
+    /// </summary>
+    /// <param name="tag">The language being shown.</param>
+    /// <param name="otherTag">The language of the other half of the conversation.</param>
+    /// <remarks>
+    /// ENGLISH SAID ONLY "ENGLISH" (2026-12-13). Its own name and its English name are the same word,
+    /// so the label had nothing to add - and the Japanese reader across the table found no word of
+    /// theirs on it, while the Japanese half said 日本語. Named for the other half as well, both halves
+    /// read in both languages.
+    /// </remarks>
+    public static string LabelWith(string tag, string otherTag) =>
+        AddWord(Find(tag)?.Label ?? tag, NameIn(tag, otherTag));
+
+    /// <summary>A label with one more word for the language after it, unless the label already says it.</summary>
+    /// <param name="label">"Name" or "Name / Own name".</param>
+    /// <param name="word">Another word for the same language; nothing is added for an empty one.</param>
+    public static string AddWord(string label, string? word)
+    {
+        if (string.IsNullOrWhiteSpace(word)) return label;
+        var w = word.Trim();
+        foreach (var part in label.Split(" / ", StringSplitOptions.TrimEntries))
+            if (string.Equals(part, w, StringComparison.OrdinalIgnoreCase)) return label;
+        return $"{label} / {w}";
+    }
+
+#if ANDROID
+    /// <summary>Android's own name for a language, in the reader's language; null when it has none.</summary>
+    /// <remarks>
+    /// java.util.Locale answers with the tag itself when it has no name for a language in that locale,
+    /// so an answer that is only the tag is no answer. The first letter is raised as a list shows a
+    /// name on its own - French names a language "anglais" in the middle of a sentence.
+    /// </remarks>
+    private static string? PlatformNameIn(string tag, string readerTag)
+    {
+        if (readerTag.Length == 0) return null;
+        try
+        {
+            var name = Java.Util.Locale.ForLanguageTag(tag)?.GetDisplayName(Java.Util.Locale.ForLanguageTag(readerTag));
+            if (string.IsNullOrWhiteSpace(name) || string.Equals(name, tag, StringComparison.OrdinalIgnoreCase)) return null;
+
+            System.Globalization.TextInfo text;
+            try { text = System.Globalization.CultureInfo.GetCultureInfo(readerTag).TextInfo; }
+            catch (System.Globalization.CultureNotFoundException) { text = System.Globalization.CultureInfo.InvariantCulture.TextInfo; }
+            return text.ToUpper(name[0]) + name[1..];
+        }
+        catch (Exception)
+        {
+            return null;   // a name is never worth a crash; the table's own names stand in
+        }
+    }
+#else
+    // NO LANGUAGE DATA TO ASK on the desktop legs: the table's own names stand in, and the tests run that.
+    private static string? PlatformNameIn(string tag, string readerTag) => null;
+#endif
 }

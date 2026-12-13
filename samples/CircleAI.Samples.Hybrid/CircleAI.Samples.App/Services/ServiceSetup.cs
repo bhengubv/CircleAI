@@ -99,6 +99,18 @@ public sealed class ServiceSetup(LinkedBrain brain) : ISetup
 
     /// <inheritdoc />
     /// <remarks>
+    /// THE SERVICE STOPS ITS OWN DOWNLOADS - the run this screen started and the fetch that runs
+    /// by itself - and keeps what already arrived. Leaving the screen only ever stopped this app
+    /// watching; this is the button that stops the data being spent.
+    /// </remarks>
+    public Task<bool> StopAsync(CancellationToken ct = default)
+        => brain.ServiceInstalled ? _link.CancelAsync(ct) : Task.FromResult(false);
+
+    /// <inheritdoc />
+    public bool CanStop => brain.ServiceInstalled;
+
+    /// <inheritdoc />
+    /// <remarks>
     /// CIRCLEAI'S OWN MEASURE, over the link. The optimise happens in the service's inference
     /// process and this app does nothing but show it; until the service is installed there is
     /// nothing being built, so the honest answer is null and the card stays absent.

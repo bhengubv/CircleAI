@@ -196,6 +196,10 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     // How long a read in the gaps waits to see the engine taken by the call that asked for it.
     private static readonly TimeSpan GiveWay = TimeSpan.FromMilliseconds(50);
 
+    // How long the engine has had no call before a read in the gaps takes it: longer than the moments between the looks a
+    // turn takes while it is put together, so the read does not slip in between them.
+    private static readonly TimeSpan QuietBeforeReading = TimeSpan.FromSeconds(2);
+
     // End-of-generation tokens beside the file's eos, eot and eom, as the fork collects them
     // (llama-vocab.cpp): by their text, whatever type the file gives them.
     private static readonly string[] EndOfGenerationTexts =
@@ -386,6 +390,12 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     public TimeSpan? ReadCost => Volatile.Read(ref _readCost) is > 0 and var ticks ? TimeSpan.FromTicks(ticks) : null;
 
     /// <inheritdoc/>
+    public TimeSpan? WriteCost => Volatile.Read(ref _writeCost) is > 0 and var ticks ? TimeSpan.FromTicks(ticks) : null;
+
+    // How long a token of an answer took to write, last measured over a reply long enough to measure (2026-12-12).
+    private long _writeCost;
+
+    /// <inheritdoc/>
     /// <remarks>Counted as a call would run it and changing nothing: what the state holds now, the primed start on disk included.</remarks>
     public int Unread(IReadOnlyList<ChatMessage> messages, IReadOnlyList<CircleAI.Tools.ToolDefinition>? tools) => Unread(messages, tools, null);
 
@@ -396,6 +406,8 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         var offered = tools is { Count: > 0 } ? tools : null;
         var built = BuildPrompt(messages, offered, _options.Thinking, null);
         Volatile.Write(ref _lastCall, Stopwatch.GetTimestamp());
+        var asked = Stopwatch.GetTimestamp();
+        var behindTheGaps = Volatile.Read(ref _readingGaps) != 0;
         Interlocked.Increment(ref _wanted);
         try
         {
@@ -407,12 +419,16 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         }
         try
         {
+            // WHAT A LOOK WAITED FOR THE READ IN THE GAPS, SAID AS A TURN'S WAIT IS (EnterAsync).
+            if (behindTheGaps && Stopwatch.GetElapsedTime(asked) is var waited && waited >= TimeSpan.FromMilliseconds(50))
+                CircleLog.Info(Area, Invariant($"a look at the turn waited {waited.TotalMilliseconds:F0} ms for the read in the gaps to stand aside"));
             ThrowIfDisposed();
             var prompt = GoingOn(conversation, messages, built, offered, _options.Thinking, null, 0) ?? built.Ids;
             return prompt.Count - Reuse(prompt, PrimedLength(messages, prompt)).Position;
         }
         finally
         {
+            Volatile.Write(ref _lastCall, Stopwatch.GetTimestamp());
             _gate.Release();
         }
     }
@@ -445,6 +461,20 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             return false;
         }
 
+        // A START KEPT FOR ANOTHER SHAPE OF THIS BRAIN IS THIS ONE'S IN A MOMENT (2026-12-12; ConvertPrimed): the brain built
+        // again with a tighter working memory reads none of it again. Under the engine's gate, as a turn takes it, so a turn
+        // making the same start cannot write it at the same time.
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+            if (File.Exists(file) || ConvertPrimed(prompt, length, load: false)) return true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
         var started = Stopwatch.GetTimestamp();
         var progress = Path.ChangeExtension(file, ".priming");
         var state = SoFar(progress, prompt, length) ?? _model.NewState(_state.Capacity, _state.KvMode, _state.KeyForm);
@@ -453,7 +483,11 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
 
         while (true)
         {
-            while (Volatile.Read(ref _wanted) > 0) await Task.Delay(GiveWay, ct).ConfigureAwait(false);
+            // AND A QUIET MOMENT AFTER THE LAST CALL, NOT ONLY NO CALL WAITING (2026-12-12). A turn being put together asks
+            // what it would read several times, each a call that takes the engine for a moment; between two of them the read
+            // in the gaps took the engine back for a token - on StarDust two and a half seconds - and the next one waited it.
+            while (Volatile.Read(ref _wanted) > 0 || Stopwatch.GetElapsedTime(Volatile.Read(ref _lastCall)) < QuietBeforeReading)
+                await Task.Delay(GiveWay, ct).ConfigureAwait(false);
             await _gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
@@ -487,25 +521,45 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     }
 
     // Reads on until the system turn is in, somebody wants the engine, or the generator is going.
+    // IN PASSES WHERE A PASS PAYS (2026-12-12). A token at a time cost the paired kernels a pass a token: where the lanes
+    // share a weight's reading across tokens (Arm64), a pass takes as many as the lanes do - about 0.4 s on the P30 - up to
+    // the next place the reading is written down, and a question waits that pass at most. Where they share nothing (the
+    // 32-bit kernels on StarDust, a token is a pass's worth of products whatever the batch), it stays a token at a time: a
+    // bigger pass would only make a question wait longer, and stopping one part-way would need a second copy of the state,
+    // memory a watch with 0.4 GB to spare does not have.
     private void ReadInTheGap(List<int> prompt, int length, ModelState state, string progress, CancellationToken ct)
     {
         // The workers stay busy for the reading as they do for a turn (OPEN-GAPS E34).
         using var spinning = _pool.KeepSpinning();
-        while (state.Position < length && Volatile.Read(ref _wanted) == 0 && Volatile.Read(ref _disposed) == 0)
+        Volatile.Write(ref _readingGaps, 1);
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            _model.Forward(prompt[state.Position], state);
-            if (state.Position % PrimingKeptEvery != 0 || state.Position == length) continue;
-            try
+            while (state.Position < length && Volatile.Read(ref _wanted) == 0 && Volatile.Read(ref _disposed) == 0)
             {
-                WritePrimed(progress, prompt, state.Position, state);
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                CircleLog.Warn(Area, "how far the reading got could not be kept: " + e.Message);
+                ct.ThrowIfCancellationRequested();
+                var at = state.Position;
+                var together = _model.Paired ? Math.Min(Math.Min(LanguageModel.ReadTogether, length - at), PrimingKeptEvery - at % PrimingKeptEvery) : 1;
+                if (together > 1) _model.ForwardBatch(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(prompt).Slice(at, together), state, new float[]?[together]);
+                else _model.Forward(prompt[at], state);
+                if (state.Position % PrimingKeptEvery != 0 || state.Position == length) continue;
+                try
+                {
+                    WritePrimed(progress, prompt, state.Position, state);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    CircleLog.Warn(Area, "how far the reading got could not be kept: " + e.Message);
+                }
             }
         }
+        finally
+        {
+            Volatile.Write(ref _readingGaps, 0);
+        }
     }
+
+    // 1 while a system turn is being read in the gaps between turns: a turn that waits for the engine then says so.
+    private int _readingGaps;
 
     // How far an earlier read of this system turn got, when one was written down for this engine.
     private ModelState? SoFar(string progress, List<int> prompt, int length)
@@ -1034,9 +1088,13 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     private sealed record Outcome(string Content, string? Reasoning, int TokensIn, int TokensOut, FinishReason Finish, TimeSpan Elapsed);
 
     // Takes the engine for a call, saying so first: a read in the gaps sees that and stands aside.
+    // AND SAYS HOW LONG IT WAITED FOR THAT READ (2026-12-12): on StarDust a 609-token system turn began reading in the gaps
+    // during an answer, and nothing could say what it cost the answer. Now the wait is measured where it happens.
     private async Task EnterAsync(CancellationToken ct)
     {
         Volatile.Write(ref _lastCall, Stopwatch.GetTimestamp());
+        var asked = Stopwatch.GetTimestamp();
+        var behindTheGaps = Volatile.Read(ref _readingGaps) != 0;
         Interlocked.Increment(ref _wanted);
         try
         {
@@ -1046,6 +1104,9 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         {
             Interlocked.Decrement(ref _wanted);
         }
+        var waited = Stopwatch.GetElapsedTime(asked);
+        if (behindTheGaps && waited >= TimeSpan.FromMilliseconds(50))
+            CircleLog.Info(Area, Invariant($"the turn waited {waited.TotalMilliseconds:F0} ms for the read in the gaps to stand aside"));
     }
 
     private async Task<Outcome> RunAsync(IReadOnlyList<ChatMessage> messages, GenerationOptions? options, Action<ChatFragment>? emit, CancellationToken ct)
@@ -1145,6 +1206,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         }
 
         Speculator? speculating = null; // the turn's drafting, for what it did when the turn is stopped
+        var inPass = false;             // a pass of the prompt is under way: a stop now leaves the state part-read
         try
         {
             // A STREAMED TRUNK KEEPS NO MARK, NO CONVERSATION COPY AND NO PRIMED START IN RAM. Each is a copy of every recurrent
@@ -1160,13 +1222,33 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             var reused = _history.Count;
             _model.TakeTimes(); // whatever an abandoned call left counted
 
+            // HOW MUCH THERE IS TO READ, SAID BEFORE IT IS READ, AND HOW FAR IT HAS GOT AFTER EVERY PASS (2026-12-12): the
+            // deadline counts reading as progress, and the ask says where it is. On StarDust a pass is twenty seconds.
+            timing?.Reading(Math.Max(0, readTo - reused), 0);
+
+            // A STOP LANDS WITHIN A LAYER, NOT A PASS (2026-12-12). The prompt was checked between passes, and on StarDust a pass
+            // of eight tokens is twenty seconds of a cancelled answer holding the brain. Each layer asks now; a pass stopped
+            // part-way leaves the state part-read, so it goes back to the last whole point it kept (Unwind). Not with a drafting
+            // head or a picture, whose own state would be left part-read with it: those stop at the next token, as before.
+            var interruptible = _speculator is null && built.Slots is null && !options.JustRead;
+            if (interruptible) _model.Interrupt = () => ct.IsCancellationRequested;
+
             // A WORD CAN STILL CHANGE: the ears heard "Why is this?" on their way to "Why is the sky blue?",
             // and a recurrent state only steps back to a mark. So only this read is lost, not all of them.
             if (options.JustRead && reused < readTo && !leanState) _state.Mark();
 
+            // HOW FAR THE SYSTEM TURN'S READING HAS GOT IS WRITTEN DOWN AS IT GOES (2026-12-12; KeepPriming), every
+            // PrimingKeptEvery tokens, as the read in the gaps does: a stop does not cost the next turn what this one read.
+            var nextKeep = (reused / PrimingKeptEvery + 1) * PrimingKeptEvery;
             for (var i = reused; i < readTo; i++)
             {
                 ct.ThrowIfCancellationRequested();
+                if (i > reused) timing?.Reading(readTo - reused, i - reused);
+                if (i >= nextKeep && i < primed && !options.JustRead)
+                {
+                    KeepPriming(prompt, primed);
+                    nextKeep = (i / PrimingKeptEvery + 1) * PrimingKeptEvery;
+                }
 
                 // THE EARS ARE ON THE LAST WORDS (BrainHold): they are what a read ahead is waiting for.
                 while (options.JustRead && BrainHold.Now)
@@ -1201,7 +1283,9 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                         ArmHead();
                     }
                     var at = _state.Position;
+                    inPass = true;
                     _model.ForwardBatch(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(prompt).Slice(i, together), _state, read, hidden);
+                    inPass = false;
                     if (hidden is not null) _speculator!.Observed(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(prompt).Slice(i, together), at, hidden);
                     _history.AddRange(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(prompt).Slice(i, together));
                     i += together - 1;
@@ -1220,7 +1304,9 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                 else if (_speculator is null)
                 {
                     if (i == prompt.Count - 1) ArmHead();
+                    inPass = true;
                     _model.Forward(prompt[i], _state, i == prompt.Count - 1 ? _logits : default);
+                    inPass = false;
                 }
                 else
                 {
@@ -1229,6 +1315,8 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                 }
                 _history.Add(prompt[i]);
             }
+            if (interruptible) _model.Interrupt = null;
+            timing?.Reading(Math.Max(0, readTo - reused), Math.Max(0, readTo - reused));
             var prefilled = Stopwatch.GetTimestamp();
             var prefillTimes = _model.TakeTimes();
             if (options.JustRead)
@@ -1309,6 +1397,13 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             // closes: from the token after "<tool_call>", only tokens that keep it well formed are drawn.
             ToolCallGrammar.State? call = null;
             var overruled = 0;
+            var callAt = 0L;     // when the reply opened a tool call, 0 when it did not
+            var callTokens = 0;  // the reply's tokens until then
+
+            // AN ANSWER WITH AN END ENDS ON A SENTENCE IT HAS FINISHED, BEFORE THAT END (2026-12-13; SentenceStop) - not mid-word
+            // where the end found it. Until the answer has measured its own writing, what this brain last measured of it tells
+            // the time, else what the service remembers.
+            var ending = SentenceStop.For(options.AnswerBy, WriteCost ?? options.WriteCost);
 
             // ONE TOKEN OF THE REPLY from one position's logits: the tool call's form, the sampler, an
             // end of generation (not added), the text, a stop sequence, the length. True when the reply
@@ -1347,6 +1442,18 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                     finish = FinishReason.Stop;
                     return (token, true);
                 }
+
+                // THE ANSWER'S TIME DECIDES AT EACH SENTENCE IT FINISHES (SentenceStop): a token of the answer - not of a thought,
+                // not of a tool call - that begins the next sentence is written only when that sentence can be finished in time.
+                // When it cannot, the reply ends here, as at its own end: the token is not added, and the answer is whole.
+                if (ending is not null && !reasoning && call is null && token != _thinkStart && token != _thinkEnd
+                    && ending.Next(content, _tokenizer.Piece(token, special: false), Stopwatch.GetTimestamp()) is { } why)
+                {
+                    finish = FinishReason.Stop;
+                    if (timing is not null) timing.Finish = "time";
+                    CircleLog.Info(Area, why);
+                    return (token, true);
+                }
                 generated.Add(token);
                 if (call is { } open) call = grammar.TryAdvance(open, _callPiece(token), out var next) ? next : null;
 
@@ -1358,8 +1465,13 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                 else
                 {
                     if (reasoning) thoughtTokens++;
+                    timing?.Writing(generated.Count, reasoning);
                     Text(Decode(decoder, _tokenizer.Piece(token, special: false)));
-                    if (call is null && !reasoning && EndsWith(content, ToolCallGrammar.Opening)) call = grammar.Start;
+                    if (call is null && !reasoning && EndsWith(content, ToolCallGrammar.Opening))
+                    {
+                        call = grammar.Start;
+                        if (callAt == 0) (callAt, callTokens) = (Stopwatch.GetTimestamp(), generated.Count);
+                    }
                     if (!reasoning && Release(final: false))
                     {
                         finish = FinishReason.Stop;
@@ -1407,6 +1519,16 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             var prefillMs = Stopwatch.GetElapsedTime(started, prefilled).TotalMilliseconds;
             var decodeSeconds = Stopwatch.GetElapsedTime(prefilled, done).TotalSeconds;
             var rate = decodeSeconds > 0 ? generated.Count / decodeSeconds : 0;
+
+            // HOW LONG A WORD OF AN ANSWER TAKES TO WRITE, FROM AN ANSWER'S WORDS AND NOT A TOOL CALL'S (2026-12-13). A call is
+            // the same few markup tokens again and again, held to its form, and cheaper to write than words: on StarDust a call
+            // went at 2.7 s a token and the answer after it at 4.0, which the call's measure had sized as if it were 2.7. What
+            // came before a call measures; the call does not.
+            var (wordTokens, wordSeconds) = callAt == 0
+                ? (generated.Count, decodeSeconds)
+                : (callTokens, Stopwatch.GetElapsedTime(prefilled, callAt).TotalSeconds);
+            if (wordTokens >= ReadMeasuredFrom * 2 && wordSeconds > 0)
+                Volatile.Write(ref _writeCost, TimeSpan.FromSeconds(wordSeconds / wordTokens).Ticks);
             var pictures = built.Images.Length == 0 ? "" : Invariant($" ({built.Images.Length} pictures, {built.Images.Sum(p => p.Count)} of them picture tokens)");
             CircleLog.Info(Area, Invariant($"{prompt.Count} prompt tokens{pictures}, {prompt.Count - reused} run ({path}) in {prefillMs:F0} ms; {generated.Count} tokens in {decodeSeconds * 1000:F0} ms ({rate:F2} tok/s); {finish}"));
             CircleLog.Info(Area, Invariant($"where the time went: prompt {prefillTimes}; reply {_model.TakeTimes()}; the {_pool.Threads - 1} workers slept {_pool.Sleeps - sleptBefore} times; {_pool.Runs - runsBefore} pieces of work, {(_pool.Waited - waitedBefore).TotalMilliseconds:F0} ms of them waiting for the slowest"));
@@ -1428,7 +1550,15 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         catch (OperationCanceledException)
         {
             // Cancellation lands between steps - a checked batch's included (Speculator.Step) - so the state and the
-            // history still agree.
+            // history still agree. EXCEPT A PASS STOPPED WITHIN A LAYER (2026-12-12), which left the state part-read: it
+            // goes back to the last whole point it kept, and the history with it.
+            _model.Interrupt = null;
+            if (inPass) Unwind();
+
+            // A TURN STOPPED WHILE IT READ ITS SYSTEM TURN KEEPS WHAT IT READ OF IT (2026-12-12): written down, so the next
+            // turn, the next process or the read in the gaps goes on from here.
+            if (!options.JustRead && primed > 0 && _history.Count < primed && _history.Count > 0 && Holds(prompt, _history.Count))
+                KeepPriming(prompt, primed);
             if (timing is not null) timing.Finish ??= "cancel";
             CircleLog.Info(Area, Invariant($"stopped after {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms with {_history.Count} tokens in the state, the prompt being {prompt.Count}"));
             if (speculating is not null && speculating == _drafting)
@@ -1451,11 +1581,42 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         }
         finally
         {
+            _model.Interrupt = null;   // a turn's stop is its own; a later pass never hears it
             LetHeadGo(surface, headLoading, options.JustRead);
             LetDrafterHeadGo();
             UsedFfn();
             KeepFired();
         }
+    }
+
+    /// <summary>
+    /// After a pass stopped part-way: the state back to the latest whole point it kept - the turn's mark, the end of the
+    /// conversation's last turn, the primed start - and the history cut to match; nothing kept, a clean start.
+    /// </summary>
+    /// <remarks>
+    /// WHAT IS LOST IS THE PASS, NOT THE TALK. A stop within a layer leaves some layers holding tokens the others never saw,
+    /// and a recurrent layer cannot step back through them. A point copied before the pass can be gone back to, and the
+    /// conversation the brain holds is one of them, so stopping an answer does not cost the person what was said before it.
+    /// </remarks>
+    private void Unwind()
+    {
+        var held = _history.Count;
+        var mark = _state.MarkedPosition is var m && m >= 0 && m <= held ? m : -1;
+        var talk = _state.TalkPosition is var t && t >= 0 && t <= held ? t : -1;
+        var start = _state.PrimedPosition is var p && p >= 0 && p <= held ? p : -1;
+        var back = Math.Max(mark, Math.Max(talk, start));
+        if (back < 0)
+        {
+            _state.Reset();
+            _history.Clear();
+            CircleLog.Info(Area, Invariant($"stopped within a pass: nothing whole was kept, so the state starts clean"));
+            return;
+        }
+        if (back == mark) _state.Rewind();
+        else if (back == talk) _state.RewindToTalk();
+        else _state.RewindToPrimed();
+        _history.RemoveRange(back, held - back);
+        CircleLog.Info(Area, Invariant($"stopped within a pass: back to the {(back == mark ? "turn's mark" : back == talk ? "conversation's last turn" : "primed start")} at token {back}"));
     }
 
     // ---- step 3: what fires, and the surface of neuron groups ----
@@ -3348,6 +3509,10 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                 return path;
             case "primed-disk" when LoadPrimed(prompt, primed):
                 return path;
+            case "primed-convert" when ConvertPrimed(prompt, primed, load: true):
+                return path;
+            case "priming-disk" when LoadPriming(prompt, primed, position):
+                return path;
         }
 
         _state.Reset();
@@ -3355,12 +3520,191 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         return "reset";
     }
 
+    // A PRIMED START KEPT FOR ANOTHER SHAPE OF THIS BRAIN (2026-12-12). The balance builds the brain again when the phone is
+    // hot - its working memory packed tighter, its context shorter - and a primed start is kept per shape, so on StarDust the
+    // tools turn read at four bits was no start for the brain at two: 609 tokens, twenty-five minutes on a hot watch, and the
+    // tool turns until then answered without their tools. The recurrent layers are the same in any working memory and the
+    // keys and values are as good from finer codes as from a coarser read (ModelState.ReadAs), so a start kept at as many
+    // bits or more is made into this shape's - the finest, then the newest - and kept under this shape's name. Not a trunk
+    // that streams its layers: its state is 151 MB of the 27B, and a second one beside it is what it cannot hold.
+    private string? ConvertibleSource(List<int> prompt, int primed)
+    {
+        if (_primedDirectory is null || primed <= 0 || Streams() || !Directory.Exists(_primedDirectory)) return null;
+        var target = PrimedPath(prompt, primed);
+        var want = ModelState.Bits(_state.KvMode);
+        string? best = null;
+        var bestBits = 0;
+        var bestTime = DateTime.MinValue;
+        FileInfo[] files;
+        try { files = new DirectoryInfo(_primedDirectory).GetFiles("*.primed"); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        foreach (var file in files)
+        {
+            if (string.Equals(file.FullName, target, StringComparison.OrdinalIgnoreCase)) continue;
+            if (KeptStart(file.FullName, prompt, primed) is not { } kept || kept.Position != primed || kept.Position > _state.Capacity) continue;
+            var bits = ModelState.Bits(kept.Mode);
+            if (bits < want) continue;
+            if (kept.Mode != CircleAI.Core.KvCompressionMode.Off && kept.Form != CircleAI.Core.Compression.TurboQuantForm.Mse) continue;
+            if (_state.KvMode != CircleAI.Core.KvCompressionMode.Off && _state.KeyForm != CircleAI.Core.Compression.TurboQuantForm.Mse) continue;
+            if (bits < bestBits || (bits == bestBits && file.LastWriteTimeUtc <= bestTime)) continue;
+            (best, bestBits, bestTime) = (file.FullName, bits, file.LastWriteTimeUtc);
+        }
+        return best;
+    }
+
+    // What a primed start on disk holds, from its headers: null when it is not this engine's, this model's and exactly this
+    // system turn's, or cannot be read.
+    private (int Capacity, CircleAI.Core.KvCompressionMode Mode, CircleAI.Core.Compression.TurboQuantForm Form, int Position)? KeptStart(string file, List<int> prompt, int primed)
+    {
+        try
+        {
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 12);
+            using var reader = new BinaryReader(stream, Encoding.UTF8);
+            return SameStart(reader, prompt, primed) ? ModelState.Peek(reader) : null;
+        }
+        catch (Exception e) when (e is IOException or EndOfStreamException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return null;
+        }
+    }
+
+    // Whether a primed file names this engine, this model and exactly this system turn; the reader is left after its tokens.
+    private bool SameStart(BinaryReader reader, List<int> prompt, int primed)
+    {
+        if (reader.ReadUInt64() != PrimedMagic || reader.ReadInt32() != EngineNumerics || reader.ReadString() != _modelIdentity) return false;
+        if (reader.ReadInt32() != primed) return false;
+        for (var i = 0; i < primed; i++)
+        {
+            if (reader.ReadInt32() != prompt[i]) return false;
+        }
+        return true;
+    }
+
+    // This shape's primed start made from one kept for another (ConvertibleSource) and kept on disk under this shape's name;
+    // with `load`, taken up as the state, as a start read from disk is. False when there is none, or it could not be made.
+    private bool ConvertPrimed(List<int> prompt, int primed, bool load)
+    {
+        if (ConvertibleSource(prompt, primed) is not { } source) return false;
+        var started = Stopwatch.GetTimestamp();
+        try
+        {
+            var state = _model.NewState(_state.Capacity, _state.KvMode, _state.KeyForm);
+            CircleAI.Core.KvCompressionMode from;
+            using (var stream = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16))
+            using (var reader = new BinaryReader(stream, Encoding.UTF8))
+            {
+                if (!SameStart(reader, prompt, primed)) return false;
+                from = ModelState.ReadAs(reader, _model.Config, state);
+            }
+            if (state.Position != primed) return false;
+
+            var file = PrimedPath(prompt, primed);
+            if (!File.Exists(file))
+            {
+                WritePrimed(file, prompt, primed, state);
+                Forget(Path.ChangeExtension(file, ".priming"));
+            }
+            CircleLog.Info(Area, Invariant($"primed start made from the one kept at {from}: a {primed}-token system turn, now {_state.KvMode} in {_state.Capacity} tokens, in {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms - none of it read again"));
+
+            if (load)
+            {
+                _state = state;
+                _history.Clear();
+                for (var i = 0; i < primed; i++) _history.Add(prompt[i]);
+                _speculator?.Forget();
+                _state.MarkPrimed();
+            }
+            Prune();
+            return true;
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or EndOfStreamException or NotSupportedException)
+        {
+            CircleLog.Warn(Area, "a primed start kept for another shape could not be made into this one's, so it is read: " + e.Message);
+            return false;
+        }
+    }
+
+    // HOW FAR A READING OF THIS SYSTEM TURN GOT, WHEN IT DID NOT FINISH (2026-12-12): the read in the gaps, or a turn that was
+    // stopped while it read. On StarDust a tool turn came while 609 tokens of tools were being read in the gaps, and began
+    // them again from the first; a turn now goes on from where the reading got, and keeps it there when it is stopped.
+    private string PrimingPath(List<int> prompt, int primed) => Path.ChangeExtension(PrimedPath(prompt, primed), ".priming");
+
+    // The tokens a partial reading of this system turn holds, from its header alone; 0 when there is none for this model,
+    // engine and working memory, or it is not how this prompt starts.
+    private int PrimingLength(List<int> prompt, int primed)
+    {
+        var file = PrimingPath(prompt, primed);
+        if (!File.Exists(file)) return 0;
+        try
+        {
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 12);
+            using var reader = new BinaryReader(stream, Encoding.UTF8);
+            if (reader.ReadUInt64() != PrimedMagic || reader.ReadInt32() != EngineNumerics || reader.ReadString() != _modelIdentity) return 0;
+            var count = reader.ReadInt32();
+            if (count <= 0 || count >= primed) return 0;
+            for (var i = 0; i < count; i++)
+            {
+                if (reader.ReadInt32() != prompt[i]) return 0;
+            }
+            return count;
+        }
+        catch (Exception e) when (e is IOException or EndOfStreamException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+    }
+
+    // The partial reading into the state: the turn goes on from its last token.
+    private bool LoadPriming(List<int> prompt, int primed, int count)
+    {
+        var file = PrimingPath(prompt, primed);
+        try
+        {
+            if (ReadPrimed(file, prompt, primed - 1, Lean ? _state : null) is not { } state || state.Position != count) return false;
+            _state = state;
+            _history.Clear();
+            for (var i = 0; i < count; i++) _history.Add(prompt[i]);
+            _speculator?.Forget();
+            CircleLog.Info(Area, Invariant($"going on from a reading of the system turn that got to token {count} of {primed}"));
+            return true;
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or EndOfStreamException)
+        {
+            CircleLog.Warn(Area, "a part-read system turn could not be read back, so it is read from the start: " + e.Message);
+            return false;
+        }
+    }
+
+    // A turn reading its system turn writes down how far it has got, as the read in the gaps does, so a stop - a cancel, the
+    // deadline, Android - does not cost the next turn what this one read. Not a trunk that streams its layers: its state is
+    // 151 MB of the 27B, and it keeps its start on flash only once whole.
+    private void KeepPriming(List<int> prompt, int primed)
+    {
+        if (_primedDirectory is null || Lean || _history.Count <= 0 || _history.Count >= primed) return;
+        if (File.Exists(PrimedPath(prompt, primed))) return;
+        try
+        {
+            WritePrimed(PrimingPath(prompt, primed), prompt, _history.Count, _state);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            CircleLog.Warn(Area, "how far the turn's reading got could not be kept: " + e.Message);
+        }
+    }
+
     // The longest start of the prompt the state can go on from and how, changing nothing: what
     // Resume does, and what Unread counts from.
     private (string Path, int Position) Reuse(List<int> prompt, int primed)
     {
         var held = _history.Count;
-        if (held > 0 && held < prompt.Count && Holds(prompt, held)) return ("continued", held);
+        if (held > 0 && held < prompt.Count && Holds(prompt, held))
+        {
+            // UNLESS A READING ON DISK GOT FURTHER INTO THE SAME SYSTEM TURN (2026-12-12): the read in the gaps went on
+            // while this state held less of it.
+            if (primed > held && _primedDirectory is not null && PrimingLength(prompt, primed) is var part && part > held)
+                return ("priming-disk", part);
+            return ("continued", held);
+        }
 
         // THE LATER OF THE TWO: a mark can be left over from before the conversation's last turn ended.
         var marked = _state.MarkedPosition;
@@ -3373,6 +3717,13 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         {
             if (_state.PrimedPosition == primed && _history.Count >= primed && Holds(prompt, primed)) return ("primed", primed);
             if (_primedDirectory is not null && File.Exists(PrimedPath(prompt, primed))) return ("primed-disk", primed);
+
+            // A START KEPT FOR ANOTHER SHAPE OF THIS BRAIN, made into this one's in a moment (2026-12-12; ConvertPrimed): a
+            // heat step's tighter working memory or shorter context reads nothing of the system turn again.
+            if (ConvertibleSource(prompt, primed) is not null) return ("primed-convert", primed);
+
+            // A PART-READ SYSTEM TURN ON DISK, when nothing longer is held (2026-12-12; PrimingLength).
+            if (_primedDirectory is not null && PrimingLength(prompt, primed) is > 0 and var part) return ("priming-disk", part);
         }
         return ("reset", 0);
     }
@@ -3420,6 +3771,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             var file = PrimedPath(prompt, length);
             if (File.Exists(file)) return;
             WritePrimed(file, prompt, length, state);
+            Forget(Path.ChangeExtension(file, ".priming"));   // whole now: how far a reading of it got is nobody's business
             CircleLog.Info(Area, Invariant($"primed start kept: a {length}-token system turn, {new FileInfo(file).Length / 1024} KB"));
             Prune();
         }
@@ -3528,15 +3880,52 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     // A few primed starts are kept; the least recently used go first. Reads left unfinished are counted
     // apart: on the P30 on 2026-11-05 the one about to finish took a place, the start of the shape the
     // brain had just left went, and growing back to that shape read its 606 tokens all over again.
+    // AND THE FINEST START OF EACH SYSTEM TURN STILL KEPT STAYS BESIDE THEM (2026-12-12). Every other shape is made from it in
+    // a moment (ConvertPrimed), and it from none of them: on StarDust the brain stepped down three shapes as it heated, each
+    // a start of its own, and the four-bit starts it would come back to when it cooled were the oldest four of six.
     private void Prune()
     {
         var folder = new DirectoryInfo(_primedDirectory!);
-        foreach (var kind in new[] { "*.primed", "*.priming" })
+        var starts = folder.GetFiles("*.primed").OrderByDescending(f => f.LastWriteTimeUtc).ToList();
+        var keep = new HashSet<string>(starts.Take(PrimedStartsKept).Select(f => f.FullName), StringComparer.OrdinalIgnoreCase);
+        var turns = starts.Select(f => (File: f, Of: StartOf(f.FullName))).ToList();
+        foreach (var kept in turns.Where(t => t.Of is not null && keep.Contains(t.File.FullName)).Select(t => t.Of!.Value.Turn).Distinct().ToList())
         {
-            foreach (var file in folder.GetFiles(kind).OrderByDescending(f => f.LastWriteTimeUtc).Skip(PrimedStartsKept))
-            {
-                try { file.Delete(); } catch (IOException) { }
-            }
+            var finest = turns.Where(t => t.Of is { } of && of.Turn == kept)
+                              .OrderByDescending(t => t.Of!.Value.Bits).ThenByDescending(t => t.File.LastWriteTimeUtc)
+                              .First();
+            keep.Add(finest.File.FullName);
+        }
+        foreach (var file in starts.Where(f => !keep.Contains(f.FullName)))
+        {
+            try { file.Delete(); } catch (IOException) { }
+        }
+
+        foreach (var file in folder.GetFiles("*.priming").OrderByDescending(f => f.LastWriteTimeUtc).Skip(PrimedStartsKept))
+        {
+            try { file.Delete(); } catch (IOException) { }
+        }
+    }
+
+    // Which system turn of which model a primed start on disk is - its engine, model and tokens, hashed - and how many bits
+    // its working memory holds a coordinate in; null when it cannot be read. Any model's: a folder may hold another brain's.
+    private static (string Turn, int Bits)? StartOf(string file)
+    {
+        try
+        {
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 12);
+            using var reader = new BinaryReader(stream, Encoding.UTF8);
+            if (reader.ReadUInt64() != PrimedMagic) return null;
+            var key = new StringBuilder().Append(reader.ReadInt32()).Append('|').Append(reader.ReadString()).Append('|');
+            var count = reader.ReadInt32();
+            if (count <= 0) return null;
+            for (var i = 0; i < count; i++) key.Append(reader.ReadInt32()).Append(',');
+            if (ModelState.Peek(reader) is not { } state) return null;
+            return (Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key.ToString()))), ModelState.Bits(state.Mode));
+        }
+        catch (Exception e) when (e is IOException or EndOfStreamException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return null;
         }
     }
 

@@ -480,6 +480,21 @@ else
                         {
                             <a class="compact" href="@route">Try it</a>
                         }
+
+                        @*
+                            OFF, WHERE OFF MEANS SOMETHING (2026-12-12). The service decides
+                            which abilities may go off (CanTurnOff) - the brain's stay on - and
+                            off means "never fetched again behind my back", not deleted. Waking
+                            has its own switch below ("Answer to its name"), so it gets no
+                            second one here.
+                        *@
+                        @if (row.CanTurnOff && row.TryRoute != "wake")
+                        {
+                            <button class="compact" disabled="@(_turning is not null)"
+                                    @onclick="() => TurnOff(row)">
+                                @(_turning == row.Title ? "Turning off..." : "Turn off")
+                            </button>
+                        }
                         <span class="on">&#10003;</span>
                     }
                 </div>
@@ -1470,6 +1485,25 @@ else
             // failure this whole row exists to stop. Caught by the test for it.
             await Reload();
             if (why is { Length: > 0 }) _trouble = why;
+        }
+        finally { _turning = null; _turningDetail = null; }
+    }
+
+    /// <summary>Switch one ability off: never fetched again behind the person's back, nothing deleted.</summary>
+    /// <remarks>
+    /// "Off" IS THE CONTRACT'S WORD FOR SUCCESS, as "On" is for TurnOn; anything else is the
+    /// reason, shown where the button was pressed - after the reload, for the reason TurnOn gives.
+    /// </remarks>
+    async Task TurnOff(AbilityRow row)
+    {
+        if (_turning is not null) return;
+        _turning = row.Title;
+        _turningDetail = null;
+        try
+        {
+            var outcome = await Facts.TurnOffAsync(row.Title);
+            await Reload();
+            if (!string.Equals(outcome, "Off", StringComparison.Ordinal)) _trouble = outcome;
         }
         finally { _turning = null; _turningDetail = null; }
     }

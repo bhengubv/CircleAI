@@ -54,8 +54,32 @@ public sealed class LinkedDeviceFacts(LinkedBrain brain)
                 LinkSetupRows.Text(r, 1),
                 Enum.TryParse<AbilityState>(LinkSetupRows.Text(r, 2), out var st) ? st : AbilityState.NotCatalogued,
                 string.IsNullOrEmpty(bytes) ? null : LinkSetupRows.Number(r, 3),
-                string.IsNullOrEmpty(route) ? null : route);
+                string.IsNullOrEmpty(route) ? null : route)
+            {
+                // THE SIXTH COLUMN: the service's word on whether this may go off. An older service
+                // sends five, which reads as no - no button rather than one that is always refused.
+                CanTurnOff = LinkSetupRows.Flag(r, 5),
+            };
         })];
+    }
+
+    /// <summary>Free the service's regenerable scratch, and say what came back, in a sentence.</summary>
+    /// <remarks>
+    /// THE ONE-TAP FREE THE STORAGE SCREEN OFFERS, reaching the service at last (2026-12-12). It
+    /// returned nothing here, so "Free up space" freed nothing and said nothing while the figure
+    /// beside it said how much could go. Only the scratch: what costs data to get back is never
+    /// touched by this.
+    /// </remarks>
+    public async Task<string> ReclaimStorageAsync(CancellationToken ct = default)
+    {
+        var client = await brain.LinkAsync(ct).ConfigureAwait(false);
+        if (client is null) return "CircleAI is not linked to this app yet.";
+
+        var reply = await client.ReclaimAsync(ct).ConfigureAwait(false);
+        if (reply.Ok) return reply.Rows.Count > 0 ? LinkSetupRows.Text(reply.Rows[0], 0) : string.Empty;
+        return reply.Error == "unknown verb"
+            ? "This Circle AI cannot free space from here yet - update it."
+            : reply.Error ?? "Circle AI could not free any space.";
     }
 
     /// <summary>What CircleAI is allowed to do on this device.</summary>

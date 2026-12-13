@@ -87,6 +87,7 @@ public class MainActivity : MauiAppCompatActivity
     {
         base.OnResume();
         CircleAI.Assistant.AppLifecycle.RaiseResumed();
+        SubscribeToWithheld();
         EnsureUnlocked();
     }
 
@@ -160,6 +161,39 @@ public class MainActivity : MauiAppCompatActivity
         {
             _asking = false;
         }
+    }
+
+    // ── RAISE THE SHEET WHEN AN ANSWER IS HELD, not only on a fresh launch ──────
+    //
+    // EnsureUnlocked fires once per process on resume. But the service can re-lock
+    // while this app stays open and still believes it is unlocked - it restarts, or a
+    // scheduled re-validation runs - so a question comes back "confirm it's you" and the
+    // once-per-process latch means nothing asks. That is the dead end a person hits.
+    // LinkedBrain raises AnswerWithheld with the typed reason the moment the service holds
+    // an answer; we clear the latch and raise the device-lock sheet IN PLACE. A phone with
+    // no lock at all has nothing to prompt for - the service's "set a screen lock" answer
+    // is already on screen - so only NeedsUnlock acts here.
+    private CircleAI.Client.LinkedBrain? _brain;
+
+    private void SubscribeToWithheld()
+    {
+        if (_brain is not null) return;   // once; the brain is a singleton (MauiProgram)
+        _brain = Microsoft.Maui.IPlatformApplication.Current?.Services?
+            .GetService(typeof(CircleAI.Assistant.IBrain)) as CircleAI.Client.LinkedBrain;
+        if (_brain is not null) _brain.AnswerWithheld += OnAnswerWithheld;
+    }
+
+    private void OnAnswerWithheld(CircleAI.Linking.EgressDenial denial)
+    {
+        if (denial != CircleAI.Linking.EgressDenial.NeedsUnlock) return;
+        System.Threading.Volatile.Write(ref _unlocked, 0);   // the latch is stale: the service wants the person again
+        Microsoft.Maui.ApplicationModel.MainThread.BeginInvokeOnMainThread(EnsureUnlocked);
+    }
+
+    protected override void OnDestroy()
+    {
+        if (_brain is not null) { _brain.AnswerWithheld -= OnAnswerWithheld; _brain = null; }
+        base.OnDestroy();
     }
 
     /// <summary>

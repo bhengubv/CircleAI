@@ -47,6 +47,32 @@ public static class ToolTurn
         return await brain.AgenticChatAsync(prompt, options, ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// The answer to <paramref name="prompt"/> with tools - or null when no tool can be read in the
+    /// turn's time, which is the caller's cue to answer it as an ordinary streamed turn.
+    /// </summary>
+    /// <remarks>
+    /// THE TOOLS STAY ON; ONLY THIS TURN CANNOT AFFORD THEM (2026-12-12). The engine's own tool for a
+    /// plain intent still runs first, whatever the time, because it costs the model nothing to read.
+    /// Past that, a brain that measures its reading is asked whether any tool fits
+    /// (<see cref="IAIService.ToolsFitAsync"/>): on StarDust none did, and the loop answered nothing
+    /// for two minutes before the deadline. A streamed turn answers the same question in words that
+    /// arrive as they are written.
+    /// </remarks>
+    public static async Task<string?> TryRunAsync(
+        IAIService brain, string prompt, string? question, GenerationOptions? options = null, CancellationToken ct = default)
+    {
+        var need = ToolIntent.Classify(question);
+        if (InvocationFor(need, question) is { } invocation)
+        {
+            var result = await brain.InvokeToolAsync(invocation, ct).ConfigureAwait(false);
+            return AnswerFrom(need, result);
+        }
+
+        if (!await brain.ToolsFitAsync(prompt, options, ct).ConfigureAwait(false)) return null;
+        return await brain.AgenticChatAsync(prompt, options, ct).ConfigureAwait(false);
+    }
+
     /// <summary>The concrete tool for a plain intent, or null to leave it to the model.</summary>
     internal static ToolInvocation? InvocationFor(ToolNeed need, string? question) => need switch
     {

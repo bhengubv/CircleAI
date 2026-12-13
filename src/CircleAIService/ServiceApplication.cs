@@ -610,9 +610,12 @@ public sealed partial class ServiceApplication : Application
             // big flash-streamed brain (BestFit - the 27B on the P30) beside it. What is STILL device-only:
             // there is no big-core split or BrainHold throttle to hold the floor's latency flat while the
             // deep brain runs flat out, and the P30 RAM fit of holding BOTH at once is unmeasured.
+            // AND ONLY WHERE THERE IS A SECOND MIND TO TAKE IT (2026-12-12): on a watch that runs one, the deep slot loads
+            // nothing, and background work routed there waited on a brain that would never come, told it was "still being
+            // set up". There it goes to the floor's background lane, and gives way to anybody who speaks.
             var slotted = new CircleAI.Assistant.Requests.SlottedAskFront(
                 floor: coordinator, deep: deepCoordinator,
-                toDeep: s => CircleAI.Assistant.ConcurrentMinds.RoutesToDeep(s.Lane));
+                toDeep: s => CircleAI.Assistant.ConcurrentMinds.RoutesToDeep(s.Lane) && deepSupervisor.RunsASecondMind());
 
             CircleNeuronService.Brain = brain;
             CircleNeuronService.Asks = slotted;

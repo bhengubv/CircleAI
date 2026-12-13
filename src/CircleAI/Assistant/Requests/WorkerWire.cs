@@ -69,7 +69,15 @@ public static class WorkerWire
                         Drafts = "drafts", Seed = "seed",
                         // THE WORKER'S OWN ACCOUNT OF A TURN (OPEN-GAPS E33): the brain answering it, the
                         // process's CPU time, and how far past its deadline the job in flight is.
-                        Working = "working", WorkingSlot = "slot", CpuMs = "cpu", OverdueMs = "overdue";
+                        Working = "working", WorkingSlot = "slot", CpuMs = "cpu", OverdueMs = "overdue",
+                        // THE ANSWER'S END, AND HOW FAR IT HAS GOT (2026-12-12): the latest the whole answer may run to, and
+                        // its progress - phase, tokens to read, read, written - handed back with every poll. Absent means a
+                        // job with no end but its deadline's, and a turn that has said nothing of its progress.
+                        UntilMs = "until", ProgressPhase = "p.phase", ProgressToRead = "p.toread", ProgressRead = "p.read",
+                        ProgressWritten = "p.written",
+                        // HOW FAST THE BRAIN WRITES HERE, AS THE SERVICE REMEMBERS IT (2026-12-12): microseconds a token, from
+                        // the answers before this one. Absent means none has measured it, and a brain just loaded knows no better.
+                        WriteUs = "writeus";
 
     /// <summary>The largest image a message may carry between the two processes.</summary>
     public const int MaxImageBytes = 16 * 1024 * 1024;
@@ -143,7 +151,36 @@ public static class WorkerWire
         if (job.Tools) map[Tools] = "1";
         if (job.JustRead) map[JustRead] = "1";
         if (job.Conversation is { Length: > 0 } talk) map[Conversation] = talk;
+        if (job.Until is { } until) map[UntilMs] = L(until.ToUnixTimeMilliseconds());
+        if (job.WriteCost is { Ticks: > 0 } write) map[WriteUs] = L((long)Math.Round(write.TotalMicroseconds));
     }
+
+    /// <summary>The latest the whole answer may run to, read back; null when the job set none.</summary>
+    public static DateTimeOffset? GetUntil(IReadOnlyDictionary<string, string> map) =>
+        Long(map, UntilMs) is > 0 and var ms ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : null;
+
+    /// <summary>How long a token took to write when the service last measured it, read back; null when the job carried none.</summary>
+    public static TimeSpan? GetWriteCost(IReadOnlyDictionary<string, string> map) =>
+        Long(map, WriteUs) is > 0 and var us ? TimeSpan.FromMicroseconds(us) : null;
+
+    // ── progress ─────────────────────────────────────────────────────────────
+
+    /// <summary>Write how far a turn has got; nothing when it has said nothing yet.</summary>
+    public static void PutProgress(IDictionary<string, string> map, TurnProgress? progress)
+    {
+        ArgumentNullException.ThrowIfNull(map);
+        if (progress is null) return;
+        map[ProgressPhase] = progress.Phase;
+        map[ProgressToRead] = I(progress.ToRead);
+        map[ProgressRead] = I(progress.Read);
+        map[ProgressWritten] = I(progress.Written);
+    }
+
+    /// <summary>How far a turn has got, read back; null when the map carries none (an older worker, or nothing said yet).</summary>
+    public static TurnProgress? GetProgress(IReadOnlyDictionary<string, string> map) =>
+        map.TryGetValue(ProgressPhase, out var phase) && !string.IsNullOrWhiteSpace(phase)
+            ? new TurnProgress(phase, Int(map, ProgressToRead, -1), Math.Max(0, Int(map, ProgressRead)), Math.Max(0, Int(map, ProgressWritten)))
+            : null;
 
     /// <summary>Whether the job allows tools (OPEN-GAPS A16), read back.</summary>
     public static bool GetTools(IReadOnlyDictionary<string, string> map) => Flag(map, Tools);

@@ -185,6 +185,61 @@ internal sealed class TurboKvCache
         HadamardRotation.Unrotate(sum, output);
     }
 
+    /// <summary>
+    /// What the codes hold for one head at <paramref name="position"/>: each coordinate's centroid in the turned space, and
+    /// the vector's norm - the key's and the value's. MSE keys only: a Prod key's residual is a sign, not a value.
+    /// </summary>
+    internal void Coded(int position, int head, Span<float> key, out float keyNorm, Span<float> value, out float valueNorm)
+    {
+        if (_qjl is not null) throw new NotSupportedException("A key in the Prod form carries the sign of its residual, not a value to hold again.");
+        if ((uint)position >= (uint)_capacity) throw new ArgumentOutOfRangeException(nameof(position));
+        var slot = position * _heads + head;
+        Unpack(_keyCodes.AsSpan(slot * _keyBytes, _keyBytes), _keyBits, _codes);
+        for (var j = 0; j < _dim; j++) key[j] = _keyBook.Centroids[_codes[j]];
+        keyNorm = _keyNorms[slot];
+        Unpack(_valueCodes.AsSpan(slot * _valueBytes, _valueBytes), _valueBits, _codes);
+        for (var j = 0; j < _dim; j++) value[j] = _valueBook.Centroids[_codes[j]];
+        valueNorm = _valueNorms[slot];
+    }
+
+    /// <summary>
+    /// Holds one head's key and value at <paramref name="position"/> as another cache's codes said them (<see cref="Coded"/>):
+    /// each coordinate's centroid binned in this cache's codebook, the norm as it was. From a cache with more bits that is
+    /// the code a read at these bits would have written, but where a coordinate sat within one finer step of a coarser
+    /// boundary; from one with the same bits, the same codes - a centroid lies inside its own bin.
+    /// </summary>
+    internal void Recode(int position, int head, ReadOnlySpan<float> key, float keyNorm, ReadOnlySpan<float> value, float valueNorm)
+    {
+        if (_qjl is not null) throw new NotSupportedException("A key in the Prod form needs its residual, which another cache's codes do not carry.");
+        if ((uint)position >= (uint)_capacity) throw new ArgumentOutOfRangeException(nameof(position));
+        var slot = position * _heads + head;
+        for (var j = 0; j < _dim; j++) _codes[j] = (byte)BetaLloydMaxCodebook.BinFor(key[j], _keyBook.Boundaries);
+        Pack(_codes, _keyBits, _keyCodes.AsSpan(slot * _keyBytes, _keyBytes));
+        _keyNorms[slot] = keyNorm;
+        for (var j = 0; j < _dim; j++) _codes[j] = (byte)BetaLloydMaxCodebook.BinFor(value[j], _valueBook.Boundaries);
+        Pack(_codes, _valueBits, _valueCodes.AsSpan(slot * _valueBytes, _valueBytes));
+        _valueNorms[slot] = valueNorm;
+    }
+
+    // The bins of one packed vector, `bits` a coordinate, low bit first - as LookupSum and Mix read them.
+    private static void Unpack(ReadOnlySpan<byte> packed, int bits, Span<byte> codes)
+    {
+        var mask = (1u << bits) - 1;
+        uint buffer = 0;
+        int have = 0, at = 0;
+        for (var j = 0; j < codes.Length; j++)
+        {
+            if (have < bits)
+            {
+                buffer |= (uint)packed[at++] << have;
+                have += 8;
+            }
+            codes[j] = (byte)(buffer & mask);
+            buffer >>= bits;
+            have -= bits;
+        }
+    }
+
     // Sessions: the mode and the first `count` positions, as they are held.
     public void WriteTo(BinaryWriter writer, int count)
     {

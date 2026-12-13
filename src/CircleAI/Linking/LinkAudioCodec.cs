@@ -142,6 +142,7 @@ public static class LinkAudioCodec
             w.WriteString(string.Empty);
             w.WriteString(refusal);
             w.WriteBytes(Array.Empty<byte>());
+            w.WriteString(null);   // no typed reason: the size is this app's to fix, not the person's
             return;
         }
 
@@ -154,6 +155,11 @@ public static class LinkAudioCodec
         w.WriteString(reply.Error);
         w.WriteBytes(audio);
         if (translated) w.WriteString(reply.Heard);
+
+        // THE TYPED REASON, LAST AND ALWAYS (2026-12-12): after every field either version has,
+        // so a reader that stops where it always stopped never meets it, and the version stays
+        // what it was - an older app reads its reply exactly as before.
+        w.WriteString(reply.Reason);
     }
 
     /// <summary>Read a reply.</summary>
@@ -172,8 +178,21 @@ public static class LinkAudioCodec
         var error = r.ReadString();
         var audio = r.ReadBytes();
         var heard = version == TranslateWireVersion ? r.ReadString() ?? string.Empty : null;
+        var reason = Trailing(r);
 
         return ok ? new LinkAudioReply(true, text, audio, null, heard)
-                  : LinkAudioReply.Failure(error ?? "CircleAI could not handle the audio.");
+                  : LinkAudioReply.Failure(error ?? "CircleAI could not handle the audio.", reason);
+    }
+
+    /// <summary>The typed reason after the last field, or null when the writer put none there.</summary>
+    /// <remarks>
+    /// AN OLDER SERVICE WROTE NOTHING HERE. A Parcel read past its end answers null; a reader that
+    /// throws instead is read the same way, because a missing reason is the old behaviour - never a
+    /// reply lost for want of a field it did not have to carry.
+    /// </remarks>
+    private static string? Trailing(IReader r)
+    {
+        try { return r.ReadString(); }
+        catch (Exception) { return null; }
     }
 }

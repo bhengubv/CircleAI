@@ -95,6 +95,19 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
             : new BrainState(false, probe.Error ?? "This app is not linked to CircleAI yet.");
     }
 
+    /// <summary>
+    /// Raised when the service withheld an answer because the person must pass the device lock
+    /// first — carrying the typed reason the <see cref="CircleAI.Linking.PersonGate"/> gave. The
+    /// app head listens and raises the lock in place (a sheet needs a foreground Activity, which
+    /// the service does not have), instead of leaving the person a sentence and no way to act.
+    /// </summary>
+    /// <remarks>
+    /// THE FLAG NEEDS A WAY IN. The gated reply carries a typed reason now, but a reason the app
+    /// never sees is this repo's commonest defect — a thing built with no caller. This event is
+    /// that caller: thin, fired on the ask path, for the foreground head to subscribe to.
+    /// </remarks>
+    public event Action<EgressDenial>? AnswerWithheld;
+
     /// <inheritdoc />
     public Task<string> AskAsync(string prompt, Action<string>? token = null,
                                  CancellationToken ct = default) => AskAsync(prompt, spoken: false, token, ct);
@@ -103,7 +116,26 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
     public Task<string> AskSpokenAsync(string prompt, Action<string>? token = null, CancellationToken ct = default) =>
         AskAsync(prompt, spoken: true, token, ct);
 
-    private async Task<string> AskAsync(string prompt, bool spoken, Action<string>? token, CancellationToken ct)
+    /// <summary>
+    /// Asks as somebody speaking asks, with the words they said given apart from what the model
+    /// should read.
+    /// </summary>
+    /// <param name="prompt">What the model reads - the words, and anything this app put after them.</param>
+    /// <param name="question">The words alone, for the service to look things up with.</param>
+    /// <param name="token">Called with each new piece of the answer.</param>
+    /// <param name="ct">Cancellation.</param>
+    /// <remarks>
+    /// RETRIEVAL IS NOT PROMPTING (Recalling.Question). A spoken turn tells the model which
+    /// language to reply in, after the words, and that instruction is the least useful thing the
+    /// service could search its memory and skills for - the in-process turn passes the heard words
+    /// as the question for the same reason (DeviceConversation).
+    /// </remarks>
+    public Task<string> AskSpokenAsync(string prompt, string? question, Action<string>? token = null,
+                                       CancellationToken ct = default) =>
+        AskAsync(prompt, spoken: true, token, ct, question);
+
+    private async Task<string> AskAsync(string prompt, bool spoken, Action<string>? token, CancellationToken ct,
+                                        string? question = null)
     {
         // TRACED AT EVERY STEP, because the first end-to-end run of this produced a
         // question on screen with no reply, no error and not one line anywhere. A
@@ -120,29 +152,53 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
         var streamed = string.Empty;
         var rid = Guid.NewGuid().ToString("N");
         Journal(add: new PendingAsk(rid, prompt, DateTimeOffset.UtcNow));
-        var reply = await client.AskDurablyAsync(
-            prompt, CircleAI.Assistant.Recalling.Question(prompt), _session, spoken: spoken,
-            clientRequestId: rid,
-            partial: text =>
-            {
-                // FRAGMENTS, NOT THE WHOLE: the typed screen appends what it is given.
-                if (text.Length <= streamed.Length || !text.StartsWith(streamed, StringComparison.Ordinal)) return;
-                var delta = text[streamed.Length..];
-                streamed = text;
-                token?.Invoke(delta);
-            },
-            ct: ct).ConfigureAwait(false);
-        Trace($"ask: replied ok={reply.Ok} error={reply.Error ?? "-"} len={(reply.Reply ?? string.Empty).Length} streamed={streamed.Length}");
-        Journal(remove: rid);   // delivered to whoever asked
 
-        // A REFUSAL IS AN ANSWER AND MUST TRAVEL THE SAME ROAD. Returning it without
-        // calling `token` looks harmless and is not: the typed screen builds its
-        // bubble ONLY from streamed fragments, so an unstreamed refusal left the
-        // bubble empty, and that screen then deletes an empty bubble as "the model
-        // produced nothing". The service said "not linked for Chat - approve in
-        // Circle AI first", the app received it in under a second, and a person saw
-        // their question sitting there with no reply, no error and nothing in logcat.
-        // Every caller that can render an answer can render this.
+        // ONE PARTIAL SINK AND ONE SUBMIT, so the first ask and any retry after the device lock
+        // stream into the same bubble and stay the same recorded ask (same id).
+        void Stream(string fragment)
+        {
+            // FRAGMENTS, NOT THE WHOLE: the typed screen appends what it is given.
+            if (fragment.Length <= streamed.Length || !fragment.StartsWith(streamed, StringComparison.Ordinal)) return;
+            var delta = fragment[streamed.Length..];
+            streamed = fragment;
+            token?.Invoke(delta);
+        }
+        Task<LinkTurnReply> SubmitAsync() => client.AskDurablyAsync(
+            prompt, question ?? CircleAI.Assistant.Recalling.Question(prompt), _session, spoken: spoken,
+            clientRequestId: rid, partial: Stream, ct: ct);
+
+        var reply = await SubmitAsync().ConfigureAwait(false);
+        Trace($"ask: replied ok={reply.Ok} error={reply.Error ?? "-"} reason={reply.Reason ?? "-"} len={(reply.Reply ?? string.Empty).Length} streamed={streamed.Length}");
+
+        // THE PERSON-GATE IS THE ONE REFUSAL THE APP CAN FIX IN PLACE, AND IT FIXES ITSELF. A
+        // NeedsUnlock refusal means the brain's answer is held until the person confirms at the
+        // device lock. Raise the sheet (AnswerWithheld -> the app head's fingerprint/PIN prompt),
+        // then WAIT for the gate to open and re-ask on its own - the SAME question, same id, so it
+        // is one ask - so the answer arrives after they confirm instead of leaving them to ask
+        // again. Bounded, so a lock never passed does not wait forever; NoDeviceLock gets the signal
+        // and no retry, because there is nothing to pass.
+        if (!reply.Ok)
+        {
+            var denial = EgressDenialCode.Parse(reply.Reason);
+            if (denial != EgressDenial.None) AnswerWithheld?.Invoke(denial);
+            if (denial == EgressDenial.NeedsUnlock)
+            {
+                var give = DateTimeOffset.UtcNow.AddSeconds(90);
+                while (DateTimeOffset.UtcNow < give && !ct.IsCancellationRequested)
+                {
+                    await Task.Delay(1500, ct).ConfigureAwait(false);
+                    reply = await SubmitAsync().ConfigureAwait(false);
+                    if (reply.Ok || EgressDenialCode.Parse(reply.Reason) != EgressDenial.NeedsUnlock) break;
+                }
+                Trace($"ask: after the lock ok={reply.Ok} reason={reply.Reason ?? "-"} streamed={streamed.Length}");
+            }
+        }
+
+        Journal(remove: rid);   // delivered (answered, or the person did not confirm in time)
+
+        // A REFUSAL IS AN ANSWER AND MUST TRAVEL THE SAME ROAD. Returning it without calling
+        // `token` leaves the typed screen's bubble empty, and that screen deletes an empty bubble
+        // as "the model produced nothing" - so a refusal that outlived the wait is streamed too.
         if (!reply.Ok)
         {
             var why = reply.Error ?? "CircleAI could not answer.";
@@ -281,29 +337,150 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
     /// which is a spoken question rather than a recording. Longer audio is refused
     /// with a sentence measured in seconds, not a crash.
     /// </para>
+    /// <para>
+    /// A REFUSAL IS THROWN, NEVER RETURNED AS WHAT SOMEBODY SAID (2026-12-12). This returned the
+    /// service's sentence in place of the transcript, so a turn held at the device lock heard
+    /// "Open Circle AI and confirm it's you to continue." and asked the brain that - on the P30 the
+    /// person's own question was lost. The reason travels in the exception, as it does for a
+    /// recording and a translation. This never raises the lock: it is what the ears call while
+    /// somebody is still talking (<see cref="TranscribeOnceUnlockedAsync"/> is for after).
+    /// </para>
     /// </remarks>
+    /// <exception cref="InvalidOperationException">The service refused or could not be reached; the message says why.</exception>
     public async Task<string> TranscribeAsync(byte[] pcm16, string? language = null,
                                               CancellationToken ct = default)
     {
         var client = await ConnectAsync(ct).ConfigureAwait(false);
-        if (client is null) return NotLinked();
+        if (client is null) throw new InvalidOperationException(NotLinked());
 
         var reply = await client.TranscribeAsync(pcm16, language, ct).ConfigureAwait(false);
         // An empty transcript is a RESULT — silence, a cough, an empty room — so it
         // comes back as an empty string rather than an error a screen would show.
-        return reply.Ok ? reply.Text : reply.Error ?? "CircleAI could not hear that.";
+        return reply.Ok ? reply.Text : throw new InvalidOperationException(reply.Error ?? "CircleAI could not hear that.");
+    }
+
+    /// <summary>
+    /// Transcribe what somebody has finished saying; if the service holds it until they pass the
+    /// device lock, ask them to - in place - and hear the SAME audio again once they have.
+    /// </summary>
+    /// <remarks>
+    /// THE ASK'S WAY WITH THE LOCK, FOR THE EARS (the private <c>AskAsync</c> above):
+    /// raise <see cref="AnswerWithheld"/> once, then try again every second and a half for up to
+    /// ninety, so what they said survives their passing the lock instead of being asked again or
+    /// lost. Called AFTER the turn has stopped listening, never from the ears mid-sentence: the
+    /// sheet takes the screen, and a phone stops hearing an app that is behind one.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">Refused for another reason, or the lock was not passed in time.</exception>
+    public async Task<string> TranscribeOnceUnlockedAsync(byte[] pcm16, string? language = null,
+                                                          CancellationToken ct = default)
+    {
+        var client = await ConnectAsync(ct).ConfigureAwait(false);
+        if (client is null) throw new InvalidOperationException(NotLinked());
+
+        var reply = await client.TranscribeAsync(pcm16, language, ct).ConfigureAwait(false);
+        if (!reply.Ok)
+        {
+            var denial = EgressDenialCode.Parse(reply.Reason);
+            if (denial != EgressDenial.None) AnswerWithheld?.Invoke(denial);
+            if (denial == EgressDenial.NeedsUnlock)
+            {
+                Trace("hear: held at the device lock; waiting for the person");
+                var give = DateTimeOffset.UtcNow.AddSeconds(90);
+                while (DateTimeOffset.UtcNow < give && !ct.IsCancellationRequested)
+                {
+                    await Task.Delay(1500, ct).ConfigureAwait(false);
+                    reply = await client.TranscribeAsync(pcm16, language, ct).ConfigureAwait(false);
+                    if (reply.Ok || EgressDenialCode.Parse(reply.Reason) != EgressDenial.NeedsUnlock) break;
+                }
+                Trace($"hear: after the lock ok={reply.Ok} reason={reply.Reason ?? "-"}");
+            }
+        }
+
+        return reply.Ok ? reply.Text : throw new InvalidOperationException(reply.Error ?? "CircleAI could not hear that.");
+    }
+
+    /// <summary>Write down a recording this app holds, with the service's ears.</summary>
+    /// <param name="path">The recording, in this app's own storage.</param>
+    /// <param name="language">BCP-47 of what is said, or null to let the service decide.</param>
+    /// <param name="progress">Fraction done, 0 to 1. A recording takes about as long as it lasts on a P30.</param>
+    /// <param name="ct">Stops following, and stops the service writing it down.</param>
+    /// <returns>What was said, when, and - where the service can tell - by whom.</returns>
+    /// <remarks>
+    /// A REFUSAL IS THROWN, NOT RETURNED. An empty transcript is a real answer - a recording of a
+    /// quiet room - and a screen that got one for "the service is too old" would tell somebody
+    /// nothing was said in a recording full of speech, which is exactly what this replaced. The
+    /// reason travels in the exception, in words the screen can show.
+    /// </remarks>
+    public async Task<Transcript> TranscribeFileAsync(string path, string? language = null,
+                                                     IProgress<double>? progress = null,
+                                                     CancellationToken ct = default)
+    {
+        var client = await ConnectAsync(ct).ConfigureAwait(false);
+        if (client is null) throw new InvalidOperationException(NotLinked());
+
+        Trace("recording: sending");
+        var result = await client.TranscribeRecordingAsync(path, language, progress, ct).ConfigureAwait(false);
+        Trace($"recording: ok={result.Ok} chars={result.Transcript.Text.Length} lines={result.Transcript.Lines.Count} error={result.Error ?? "-"}");
+
+        return result.Ok
+            ? result.Transcript
+            : throw new InvalidOperationException(result.Error ?? "Circle AI could not write that recording down.");
     }
 
     /// <summary>Say these words with the device voice; the caller plays the audio.</summary>
-    /// <returns>PCM in <see cref="LinkAudioFormat"/>, or empty when it could not.</returns>
+    /// <returns>PCM in <see cref="LinkAudioFormat"/>, or empty when it could not - the log says why.</returns>
+    /// <remarks>
+    /// HELD AT THE DEVICE LOCK, IT ASKS FOR THE LOCK (2026-12-13), as <see cref="SpeakOnceUnlockedAsync"/>
+    /// does; a caller that has to say why it went quiet uses that one and reads the reply.
+    /// </remarks>
     public async Task<byte[]> SpeakAsync(string text, string? language = null,
                                          CancellationToken ct = default)
     {
-        var client = await ConnectAsync(ct).ConfigureAwait(false);
-        if (client is null) return Array.Empty<byte>();
-
-        var reply = await client.SpeakAsync(text, language, ct).ConfigureAwait(false);
+        var reply = await SpeakOnceUnlockedAsync(text, language, ct).ConfigureAwait(false);
         return reply.Ok ? reply.Audio : Array.Empty<byte>();
+    }
+
+    /// <summary>
+    /// Say these words with the device voice; if the service holds the voice until the person passes
+    /// the device lock, ask them to - in place - and say it once they have.
+    /// </summary>
+    /// <returns>The service's reply: the audio, for the caller to play, or why there is none.</returns>
+    /// <remarks>
+    /// THE VOICE WENT QUIET AT THE LOCK AND SAID NOTHING ABOUT IT (2026-12-13). The service holds every
+    /// audio request until the person has passed the device lock (CircleNeuronLinkService.ServeAudioAsync)
+    /// and starts every run with the lock closed; translating is not held. So after the service was
+    /// replaced on the P30 the Translate screen showed the Japanese and the voice said none of it: each
+    /// sentence came back refused, this returned empty audio, the passage was "0/3 sentences" in 211 ms,
+    /// nothing asked for the lock, and neither process logged a word. The ask and the ears have raised
+    /// the lock in place since 2026-12-12 (<see cref="AnswerWithheld"/>); the voice does it the same way
+    /// now (<see cref="LinkAudioLock.OnceUnlockedAsync"/>), and a refusal that outlives the wait is
+    /// returned with its reason and logged, never turned into silence here.
+    /// </remarks>
+    public async Task<LinkAudioReply> SpeakOnceUnlockedAsync(string text, string? language = null,
+                                                             CancellationToken ct = default)
+    {
+        var client = await ConnectAsync(ct).ConfigureAwait(false);
+        if (client is null)
+        {
+            Trace("speak: NOT CONNECTED");
+            return LinkAudioReply.Failure(NotLinked());
+        }
+
+        var held = false;
+        var reply = await LinkAudioLock.OnceUnlockedAsync(
+            tok => client.SpeakAsync(text, language, tok),
+            denial =>
+            {
+                held = denial == EgressDenial.NeedsUnlock;
+                Trace(held ? "speak: held at the device lock; asking the person and waiting"
+                           : $"speak: refused at the device lock ({denial})");
+                AnswerWithheld?.Invoke(denial);
+            },
+            ct).ConfigureAwait(false);
+
+        if (held) Trace($"speak: after the lock ok={reply.Ok} reason={reply.Reason ?? "-"}");
+        if (!reply.Ok) Trace($"speak: not said - {reply.Error ?? "no reason given"}");
+        return reply;
     }
 
     /// <inheritdoc />

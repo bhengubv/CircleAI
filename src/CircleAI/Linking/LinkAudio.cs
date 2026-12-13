@@ -24,6 +24,9 @@
 // and building streaming before anything needs it would be guessing at the shape.
 
 using System;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace CircleAI.Linking;
 
@@ -88,7 +91,19 @@ public sealed record LinkAudioRequest(
 /// <param name="Audio">PCM, for Speak and Translate.</param>
 /// <param name="Error">Why not, when not ok.</param>
 /// <param name="Heard">What was heard before it was translated, for Translate; null otherwise.</param>
-public sealed record LinkAudioReply(bool Ok, string Text, byte[] Audio, string? Error, string? Heard = null)
+/// <param name="Reason">
+/// The TYPED reason it failed, when one applies - an <see cref="EgressDenial"/> name, as a turn's
+/// reply carries it (<see cref="LinkTurnReply.Reason"/>), so a caller acts on the kind (raise the
+/// device lock) without reading <paramref name="Error"/>'s sentence. Null when none applies.
+/// Appended, so an older peer neither writes nor reads it.
+/// </param>
+/// <remarks>
+/// THE REASON NEVER REACHED AUDIO (2026-12-12). It was added to the turn and the verbs, and a
+/// transcript held at the device lock still crossed as nothing but the sentence - which the app
+/// then took for what the person had said: on the P30 the question asked of the brain was "Open
+/// Circle AI and confirm it's you to continue.", and the person's own was lost.
+/// </remarks>
+public sealed record LinkAudioReply(bool Ok, string Text, byte[] Audio, string? Error, string? Heard = null, string? Reason = null)
 {
     /// <summary>A transcript came back.</summary>
     public static LinkAudioReply Transcribed(string text) => new(true, text, Array.Empty<byte>(), null);
@@ -105,6 +120,78 @@ public sealed record LinkAudioReply(bool Ok, string Text, byte[] Audio, string? 
 
     /// <summary>It did not work, and this is why in words safe to show a person.</summary>
     public static LinkAudioReply Failure(string error) => new(false, string.Empty, Array.Empty<byte>(), error);
+
+    /// <summary>A failure carrying the typed <paramref name="reason"/> (an <see cref="EgressDenial"/> name).</summary>
+    /// <remarks>
+    /// A SEPARATE OVERLOAD, NOT AN OPTIONAL PARAMETER, for the reason <see cref="LinkTurnReply.Failure(string, string?)"/>
+    /// gives: <c>Failure</c> is handed to the transact helper as a method group, and that conversion
+    /// needs the one-parameter member above.
+    /// </remarks>
+    public static LinkAudioReply Failure(string error, string? reason) =>
+        new(false, string.Empty, Array.Empty<byte>(), error, Reason: reason);
+}
+
+/// <summary>
+/// What an app does when the service holds its audio until the person passes the device lock: say so,
+/// once, and ask again until they have.
+/// </summary>
+/// <remarks>
+/// THE ASK'S WAY WITH THE LOCK (LinkedBrain), FOR SOUND. The service holds every audio request at
+/// the <see cref="PersonGate"/> and starts every run with it closed, and only a foreground screen can
+/// show the lock. So the app is told - <c>withheld</c>, which the app head turns into its lock sheet -
+/// and the same request is made again every <see cref="Every"/> until it is let through, the reason
+/// changes, or <see cref="Wait"/> is up. What came back last is returned, so a caller that is still
+/// refused can say why. A phone with no lock is told and not waited for: there is nothing to pass.
+/// <para>
+/// HERE AND NOT IN THE CLIENT because the client is Android-only and this is the part that can be
+/// wrong: the test legs run it.
+/// </para>
+/// </remarks>
+public static class LinkAudioLock
+{
+    /// <summary>How long a request held at the lock waits for the person: ninety seconds, as an ask waits.</summary>
+    public static readonly TimeSpan Wait = TimeSpan.FromSeconds(90);
+
+    /// <summary>How often it asks again while it waits: every second and a half, as an ask does.</summary>
+    public static readonly TimeSpan Every = TimeSpan.FromSeconds(1.5);
+
+    /// <summary>
+    /// Makes the request; when it is held at the device lock, says so once and makes it again until it
+    /// is let through, the reason changes, or the wait is up.
+    /// </summary>
+    /// <param name="attempt">The request - made once, and again only while it is held at the lock.</param>
+    /// <param name="withheld">Told the reason, once, when the reply is a <see cref="EgressDenial"/>.</param>
+    /// <param name="ct">Stops the waiting; thrown when it does.</param>
+    /// <param name="wait">How long to wait for the person; <see cref="Wait"/> when null.</param>
+    /// <param name="every">How often to ask again; <see cref="Every"/> when null.</param>
+    /// <returns>The last reply: let through, refused for another reason, or still held when the wait ran out.</returns>
+    public static async Task<LinkAudioReply> OnceUnlockedAsync(
+        Func<CancellationToken, Task<LinkAudioReply>> attempt,
+        Action<EgressDenial>? withheld,
+        CancellationToken ct = default,
+        TimeSpan? wait = null,
+        TimeSpan? every = null)
+    {
+        ArgumentNullException.ThrowIfNull(attempt);
+
+        var reply = await attempt(ct).ConfigureAwait(false);
+        if (reply.Ok) return reply;
+
+        var denial = EgressDenialCode.Parse(reply.Reason);
+        if (denial != EgressDenial.None) withheld?.Invoke(denial);
+        if (denial != EgressDenial.NeedsUnlock) return reply;
+
+        var waited = Stopwatch.StartNew();
+        var limit = wait ?? Wait;
+        var step = every ?? Every;
+        while (waited.Elapsed < limit)
+        {
+            await Task.Delay(step, ct).ConfigureAwait(false);
+            reply = await attempt(ct).ConfigureAwait(false);
+            if (reply.Ok || EgressDenialCode.Parse(reply.Reason) != EgressDenial.NeedsUnlock) break;
+        }
+        return reply;
+    }
 }
 
 /// <summary>Limits and checks for audio on the link.</summary>

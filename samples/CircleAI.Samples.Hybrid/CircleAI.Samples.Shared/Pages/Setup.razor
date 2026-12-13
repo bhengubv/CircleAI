@@ -69,6 +69,19 @@
             }
         </p>
 
+        @*
+            STOP MEANS THE DOWNLOAD STOPS (2026-12-12). Leaving this screen only ever stopped
+            it WATCHING: the download belongs to the service and carried on, so somebody on
+            mobile data watching a gigabyte arrive had no way to say no. Offered only where
+            the head can actually stop it - a browser tab has nothing to stop.
+        *@
+        @if (Wizard.CanStop)
+        {
+            <button class="tour-action" disabled="@_stopping" @onclick="Stop">
+                @(_stopping ? "Stopping…" : "Stop downloading")
+            </button>
+        }
+
         @* THE WAIT, SPENT. On a slow link this is most of an hour somebody has to
            spend anyway; offering something useful during it is the difference
            between a progress bar and an app. *@
@@ -261,6 +274,28 @@
     /// <summary>Whether a permission prompt is open, so it cannot be asked twice.</summary>
     bool _asking;
 
+    /// <summary>Whether the person asked the download to stop, so its ending reads as their choice.</summary>
+    bool _stopping;
+
+    /// <summary>Stop the download itself, not just this screen following it.</summary>
+    /// <remarks>
+    /// THE RUN ENDS BY ITSELF ONCE THE SERVICE HAS STOPPED - its progress then says so - and
+    /// <see cref="Attach"/> shows the plan again with Start under it. Only a stop that could
+    /// not be sent is reported here.
+    /// </remarks>
+    async Task Stop()
+    {
+        if (_stopping) return;
+        _stopping = true;
+        StateHasChanged();
+
+        if (!await Wizard.StopAsync())
+        {
+            _stopping = false;
+            _error = "It could not be stopped from here just now. Try again in a moment.";
+        }
+    }
+
     /// <summary>What the last grant did, in the person's words.</summary>
     string? _granted;
 
@@ -296,6 +331,11 @@
         try
         {
             await Wizard.RunAsync(progress);
+
+            // A RUN THAT ENDED QUIETLY AFTER A STOP is still the person's stop, not a finished
+            // setup: "It is ready" under their own Stop button would be the opposite of true.
+            if (_stopping) throw new OperationCanceledException();
+
             _done = true;
 
             // AND NOW THE WAKE BUNDLE EXISTS, SO TRY TO LISTEN.
@@ -324,8 +364,16 @@
             // The reason, and the state it stopped in. Setup resumes where it
             // died - FirstRun.Plan skips whatever already landed - so saying so
             // is the difference between "try again" and "start over".
-            _error = $"Stopped: {ex.Message}. Nothing already fetched is lost — "
-                   + "starting again picks up where it left off.";
+            //
+            // THE PERSON'S OWN STOP IS NOT A FAILURE, and its sentence says what
+            // happens next: the service's fetch starts again by itself later, as it
+            // always has, and Start carries on now.
+            _error = _stopping
+                ? "Stopped. Nothing already fetched is lost — it carries on later by itself, "
+                  + "or straight away when you press Start."
+                : $"Stopped: {ex.Message}. Nothing already fetched is lost — "
+                  + "starting again picks up where it left off.";
+            _stopping = false;
             _running = false;
             _plan = await Wizard.PlanAsync();
             _census = await Wizard.CensusAsync();

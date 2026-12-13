@@ -594,7 +594,16 @@ public sealed class DeviceFacts : IDeviceFacts
         // only after clearing regenerable cache: clear it and go. It will not fit
         // even then: refuse with the shortfall named, rather than let the fetch
         // die halfway with "Not enough space."
-        var budget = _memory.CanDownload(best.TotalBytes);
+        //
+        // A MODEL ALREADY HERE DOWNLOADS NOTHING, SO NOTHING IS MADE ROOM FOR (2026-12-12).
+        // The budget was asked for the model's whole size whether or not a byte of it was
+        // missing. On the P30, turning Seeing back on - its model on the phone all along -
+        // read as a download that would not fit above the floor, and "making room" cleared
+        // 7.0 GB of cache, the 2B's store among it, under the loaded brain: every question
+        // after that failed until the service was restarted. Size, not SHA-256, as the
+        // abilities list reads it (ModelChoice.For).
+        var present = loader.ModelPresent(best.Name);
+        var budget = _memory.CanDownload(present ? 0 : best.TotalBytes);
         if (budget.Verdict == FootprintVerdict.ReclaimFirst)
         {
             progress?.Report("Making room…");
@@ -658,6 +667,20 @@ public sealed class DeviceFacts : IDeviceFacts
         => Catalogue.FirstOrDefault(a => a.Title == title) is { Modality: ModelModality.Chat, NeedsNoModel: false };
 
     /// <summary>
+    /// Whether the person may switch an ability off: it needs a model, and it is not one the brain
+    /// does.
+    /// </summary>
+    /// <remarks>
+    /// THE RULE <see cref="Switch"/> AND <see cref="TurnOffAsync"/> ALREADY KEEP, said once so a
+    /// screen can ask it (2026-12-12). The brain's abilities stay on - "answering is what the brain
+    /// is for" - and an ability that needs no model has nothing to stop fetching, so a switch on
+    /// either would come back refused or do nothing at all.
+    /// </remarks>
+    public static bool CanSwitchOff(string title)
+        => Catalogue.FirstOrDefault(x => x.Title == title) is { NeedsNoModel: false } entry
+           && entry.Modality != ModelModality.Chat;
+
+    /// <summary>
     /// Allows, or refuses, every model that serves an ability, so the fetchers follow the person's
     /// switch. Returns how many models it touched; 0 for an unknown ability or one that needs none.
     /// </summary>
@@ -697,12 +720,19 @@ public sealed class DeviceFacts : IDeviceFacts
             Add("What it remembers", f.MemoryBytes, false);
             Add("Skills", f.SkillsBytes, true);
             Add("Voice data", f.VoiceDataBytes, true);
+
+            // THE BRAIN'S WORKING FILES ARE A LINE OF THEIR OWN (2026-12-12). They sat inside
+            // "Scratch & audio" - gigabytes of it on the P30 - and so inside the figure the
+            // one-tap button offered to free, which is how freeing space could stop the brain.
+            Add("The brain's working files", f.BrainBytes, true);
             Add("Scratch & audio", f.CacheBytes, true);
 
             // Freeable is the CACHE alone — exactly what ReclaimStorageAsync frees
             // without a say-so. Skills and voice data are regenerable too but
             // re-unpack with a visible pause, so they are shown, not offered to a
-            // one-tap button. The keep/cap the person can pick are their own
+            // one-tap button; the brain's working files come back by themselves when
+            // a model loads, and are shown, never offered, because deleting them under
+            // a loaded brain stops it answering. The keep/cap the person can pick are their own
             // controls in the fold, read straight off AppSettings, not restated here.
             return new StorageReport(lines, H(f.TotalBytes),
                 f.CacheBytes > 0 ? H(f.CacheBytes) : string.Empty);

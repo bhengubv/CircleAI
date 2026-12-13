@@ -135,10 +135,10 @@ public sealed class DeviceConversation : IConversation
             // still detected from what was actually heard, a few lines down, so
             // somebody who switches language mid-conversation is still answered
             // in the language they used.
+            //
+            // ONE RULE FOR BOTH HEADS NOW (TurnLanguage): the linked turn sent no language at all.
             var settings = await _settings.LoadAsync(ct).ConfigureAwait(false);
-            var expect = settings.Policy == LanguagePolicy.Fixed && settings.FixedLanguage is { } fixedExpect
-                ? fixedExpect
-                : _spoken.Current;
+            var expect = TurnLanguage.Expect(settings, _spoken);
 
             var heard = Speech(await ListenAsync(updates, ct, expect).ConfigureAwait(false));
             var listened = clock.ElapsedMilliseconds;
@@ -172,9 +172,7 @@ public sealed class DeviceConversation : IConversation
             // fixed a language in Settings keeps it; otherwise every turn is
             // answered in the language it was asked in. Read from the same
             // settings the decoder hint came from, loaded once above.
-            var tag = settings.Policy == LanguagePolicy.Fixed && settings.FixedLanguage is { } fixedTag
-                ? fixedTag
-                : LanguageGuess.Detect(heard) ?? _spoken.Current;
+            var tag = TurnLanguage.Of(settings, heard, _spoken);
 
             // NOT WRITTEN TO MEMORY HERE ANY MORE, AND THAT IS THE POINT OF THE
             // STORE. A spoken turn ends with TurnEnded, whose effect carries the
@@ -254,10 +252,7 @@ public sealed class DeviceConversation : IConversation
             // other head appended this instruction to the turn and this one never
             // did, so CircleAISpeaker.NameForLanguage had exactly one caller in
             // the repo and it was in a sample being retired.
-            var replyIn = CircleAI.Assistant.Voice.CircleAISpeaker.NameForLanguage(tag);
-            if (replyIn is not null)
-                asked = asked + Environment.NewLine + Environment.NewLine
-                      + $"(Reply only in {replyIn}.)";
+            asked = TurnLanguage.Instruct(asked, tag);
 
             // ALWAYS, INCLUDING ZERO. "Recall found nothing" and "recall never
             // ran" are different faults and this line used to print for only one

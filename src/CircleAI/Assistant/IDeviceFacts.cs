@@ -67,7 +67,18 @@ public sealed record AbilityRow(
     string Blurb,
     AbilityState State,
     long? Bytes = null,
-    string? TryRoute = null);
+    string? TryRoute = null)
+{
+    /// <summary>Whether the person may switch this ability off from here.</summary>
+    /// <remarks>
+    /// A PROPERTY RATHER THAN A SIXTH POSITIONAL PARAMETER, so every existing construction keeps
+    /// compiling and reads as not switchable - which is the truth for a head with nothing to
+    /// switch. Set by the head that can: the service decides which abilities may go off (the
+    /// brain's stay on), and a screen draws "Turn off" only where this is true, because a button
+    /// that always comes back refused is worse than no button.
+    /// </remarks>
+    public bool CanTurnOff { get; init; }
+}
 
 /// <summary>One labelled fact about the phone.</summary>
 public sealed record PhoneFact(string Title, string Value);

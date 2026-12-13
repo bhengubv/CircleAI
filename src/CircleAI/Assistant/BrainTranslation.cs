@@ -45,6 +45,24 @@ public static class BrainTranslation
     /// <remarks>
     /// THE FULLER TABLE (SampleLanguages, the languages the app offers), as every head that
     /// translates already passes it - "from English to Japanese", never "from English to ja".
+    /// <para>
+    /// AND IN ITS OWN WORDS WHERE THOSE ARE DIFFERENT (2026-12-12): "from English to Japanese (日本語)".
+    /// The engine scores only the vocabulary of the writing systems its prompt uses - the output
+    /// head's surface is the prompt's scripts (ManagedChatGenerator.StartHead, HeadStore.Surface) -
+    /// and a translation's prompt was all English. So on the P30 a translation into Japanese could not
+    /// write one Japanese character: it came back in Latin letters ("head: Special, Neutral, Latin")
+    /// and the Japanese voice read those out. The language's own name, checked by hand in
+    /// SampleLanguages, puts its script into the prompt - the one way a caller can - and it is the
+    /// plainest cue a small model has for which script to answer in.
+    /// </para>
     /// </remarks>
-    public static string Name(string tag) => SampleLanguages.Find(tag)?.Name ?? tag;
+    public static string Name(string tag)
+    {
+        var language = SampleLanguages.Find(tag);
+        if (language is null) return tag;
+
+        return string.Equals(language.Native, language.Name, StringComparison.OrdinalIgnoreCase)
+            ? language.Name
+            : $"{language.Name} ({language.Native})";
+    }
 }

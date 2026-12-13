@@ -65,9 +65,15 @@ public static class MauiProgram
         //
         // Playback stays HERE deliberately: an audio track is cheap and belongs to
         // the app somebody is looking at, which knows when to duck and when to stop.
+        //
+        // AND IT WAS NEVER HANDED A PLAYER (2026-12-12). Without one the host gets the audio
+        // back and plays nothing - "this head has no player wired" - so the Translate screen,
+        // whose whole promise is that the other person HEARS the translation, was silent, and
+        // so was "Hear it" on every language. The same player the spoken turn uses.
         builder.Services.AddSingleton<IVoiceHost>(sp =>
             new CircleAI.Client.LinkedVoiceHost(
-                (CircleAI.Client.LinkedBrain)sp.GetRequiredService<IBrain>()));
+                (CircleAI.Client.LinkedBrain)sp.GetRequiredService<IBrain>(),
+                Services.ServiceConversation.PlayAsync));
         builder.Services.AddSingleton<IDeviceFacts>(sp => new Services.ServiceDeviceFacts((CircleAI.Client.LinkedBrain)sp.GetRequiredService<IBrain>()));
         // THE DEEP BRAIN, REACHABLE FROM A SCREEN AT LAST. A deliverable the person is not
         // waiting on in the moment - "write this up as a document" - runs on the deep slot
@@ -165,7 +171,10 @@ public static class MauiProgram
         builder.Services.AddSingleton<ISetup>(sp => new Services.ServiceSetup((CircleAI.Client.LinkedBrain)sp.GetRequiredService<IBrain>()));
         builder.Services.AddSingleton<IConversation>(sp => new Services.ServiceConversation(
             (CircleAI.Client.LinkedBrain)sp.GetRequiredService<IBrain>(),
-            sp.GetRequiredService<IRemembers>()));
+            sp.GetRequiredService<IRemembers>(),
+            // THE LANGUAGE TRAVELS WITH EACH TURN: what to expect, and what to answer in.
+            sp.GetRequiredService<ISpokenLanguage>(),
+            sp.GetRequiredService<ISettings>()));
         builder.Services.AddSingleton<IProfile, DeviceProfile>();
         // LISTENING RUNS IN THE SERVICE. DeviceResidentAssistant did it here — found
         // the bundle, installed the wake word, started the resident service, held the
@@ -219,7 +228,7 @@ public static class MauiProgram
         // CircleNeuronLinkService's grant store, first-party set and memory, because
         // this app WAS the host — LinkIpc.HostPackage literally named it, so the
         // shared brain on a device was something a person got by installing a sample.
-        // All of it moved to samples/CircleAIService, which is a separate
+        // All of it moved to src/CircleAIService, which is a separate
         // store listing that owns the models.
         //
         // This app is now one of its clients, and asks through LinkedBrain above.
@@ -233,10 +242,10 @@ public static class MauiProgram
         // anything in a process that holds no model - and wiring them here is what
         // referenced CircleAI.Hosting, and behind it the whole inference engine.
         //
-        // THE SCREEN STAYS. ServiceHealing renders Wolverine and says where the
-        // watching happens, rather than showing an empty dashboard - "healed: 0,
-        // needs you: 0" reads as "nothing has gone wrong" when the truth is
-        // "nothing here is watching".
+        // THE SCREEN READS THE SERVICE'S LOOP (2026-12-12). ServiceHealing used to render
+        // Wolverine as three zeroes and a row saying "Open CircleAI" - an app with no icon
+        // to open. It is the service's healing now, over the Healing and HealingSet verbs
+        // (LinkedHealing), and only says "not installed" when there is no service at all.
         builder.Services.AddSingleton<IHealingView>(sp =>
             new Services.ServiceHealing((CircleAI.Client.LinkedBrain)sp.GetRequiredService<IBrain>()));
 
@@ -264,9 +273,10 @@ public static class MauiProgram
         // runtime's two channels are where a failure nobody caught turns up. They go
         // to logcat here rather than into a loop, because the loop is in CircleAI.
         //
-        // WHAT IS LOST BY THAT, PLAINLY: this app's own failures no longer reach
-        // Wolverine. Closing it means a healing verb on the link - a protocol change
-        // with its own scope, not something to paper over here.
+        // WHAT IS LOST BY THAT, PLAINLY: this app's own failures do not reach
+        // Wolverine. The healing verbs read the service's loop and change its dial;
+        // none carries a failure of THIS app across - that would be a request of its
+        // own, not something to paper over here.
         Trouble.Observer = ex => Note(ex, "app");
 
         System.AppDomain.CurrentDomain.UnhandledException += (_, e) =>

@@ -35,6 +35,8 @@ public static class LinkVerbCodec
     public const string KeyOk = "ok";
     /// <summary>Bundle key: the failure reason, when not ok.</summary>
     public const string KeyError = "error";
+    /// <summary>Bundle key: the TYPED reason a reply failed (an <see cref="EgressDenial"/> name), when one applies. Appended.</summary>
+    public const string KeyReason = "reason";
     /// <summary>Bundle key: the number of rows in a reply.</summary>
     public const string KeyRowCount = "rows";
     /// <summary>Prefix for a row entry: <c>r0</c>, <c>r1</c>, …</summary>
@@ -116,6 +118,7 @@ public static class LinkVerbCodec
             [KeyOk] = reply.Ok ? "1" : "0",
         };
         if (reply.Error is not null) map[KeyError] = reply.Error;
+        if (reply.Reason is not null) map[KeyReason] = reply.Reason;
 
         map[KeyRowCount] = reply.Rows.Count.ToString(CultureInfo.InvariantCulture);
         for (var i = 0; i < reply.Rows.Count; i++)
@@ -131,7 +134,8 @@ public static class LinkVerbCodec
         if (ok != "1")
         {
             map.TryGetValue(KeyError, out var error);
-            return LinkRowsReply.Failure(string.IsNullOrEmpty(error) ? "unknown error" : error);
+            map.TryGetValue(KeyReason, out var reason);
+            return LinkRowsReply.Failure(string.IsNullOrEmpty(error) ? "unknown error" : error, reason);
         }
 
         map.TryGetValue(KeyRowCount, out var countText);

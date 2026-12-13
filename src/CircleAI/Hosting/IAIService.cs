@@ -91,6 +91,24 @@ public interface IAIService : IAsyncDisposable
         CancellationToken ct = default);
 
     /// <summary>
+    /// Whether a tool turn for <paramref name="prompt"/> can offer any tool within the time its
+    /// options allow, by the brain's own measure of how fast it reads - and when it cannot, the
+    /// turn is answered as an ordinary streamed one, with the tools still on for a turn that fits.
+    /// </summary>
+    /// <remarks>
+    /// A TOOLS BLOCK NOBODY CAN READ IN TIME IS NOT A CAPABILITY, IT IS A TIMEOUT. On StarDust on
+    /// 2026-12-12 "explain rain" went to the tool loop with three tools' schemas in front of it,
+    /// 618 tokens on a watch reading one every two and a half seconds, and stopped at the deadline
+    /// 48 tokens in. Default <c>true</c>: a brain that cannot measure its reading offers its tools
+    /// exactly as before.
+    /// </remarks>
+    Task<bool> ToolsFitAsync(
+        string prompt,
+        CircleAI.Inference.GenerationOptions? options = null,
+        CancellationToken ct = default)
+        => Task.FromResult(true);
+
+    /// <summary>
     /// Records a <see cref="FeedbackSignal"/> from the user against a past
     /// B! response. Stored in <see cref="AIOptions.FeedbackStore"/> and
     /// used to evolve the persona over time.

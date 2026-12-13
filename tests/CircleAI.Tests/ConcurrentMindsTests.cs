@@ -22,6 +22,8 @@ using System.Threading.Tasks;
 using CircleAI.Assistant;
 using CircleAI.Assistant.Lifecycle;
 using CircleAI.Assistant.Requests;
+using CircleAI.Core;
+using CircleAI.Core.Models;
 using CircleAI.Inference;
 using Xunit;
 
@@ -30,6 +32,16 @@ namespace CircleAI.Tests;
 public sealed class ConcurrentMindsTests
 {
     private static MindsNow Quiet => new(FloorSpeaking: false, DeepWorking: true, CallerSpeaking: false);
+
+    private static ModelEntry Brain(string name, int rank) =>
+        new(name, "1.0", "MNN-Q4")
+        {
+            Engine = ModelEngine.Mnn,
+            Modality = ModelModality.Chat,
+            TotalBytes = 1_000_000_000,
+            MinRamGb = 1.0,
+            QualityRank = rank,
+        };
 
     #region the floor holds the live conversation
 
@@ -48,6 +60,47 @@ public sealed class ConcurrentMindsTests
     [Fact]
     public void Barge_in_with_no_voice_in_the_air_cancels_nothing()
         => Assert.Equal(MindMove.Unchanged, ConcurrentMinds.Floor(LiveEvent.CallerBargedIn, new MindsNow(FloorSpeaking: false, DeepWorking: true, CallerSpeaking: true)));
+
+    #endregion
+
+    #region one mind or two, by what the device can hold
+
+    [Fact]
+    public void A_device_that_holds_a_floor_in_ram_and_has_a_bigger_brain_runs_two_minds()
+    {
+        // The P30: it keeps the 2B whole in RAM (the floor) and has the 27B for the deep slot.
+        var installed = new List<ModelEntry> { Brain("qwen-2b", 30), Brain("qwen-27b", 90) };
+        Assert.True(ConcurrentMinds.RunsASecondMind(installed, e => e.Name == "qwen-2b"));
+    }
+
+    [Fact]
+    public void A_device_that_streams_even_its_best_brain_runs_one_mind()
+    {
+        // The watch (~1.8 GB): it cannot keep even its only brain whole in RAM, so there is no room
+        // for a second one beside it - two 2Bs ran it out of memory and took other apps with it.
+        var installed = new List<ModelEntry> { Brain("qwen-2b", 30) };
+        Assert.False(ConcurrentMinds.RunsASecondMind(installed, _ => false));
+    }
+
+    [Fact]
+    public void A_device_whose_only_brain_is_the_floors_own_runs_one_mind()
+    {
+        // Even able to hold the 2B in RAM, a second slot running the SAME 2B is a duplicate.
+        var installed = new List<ModelEntry> { Brain("qwen-2b", 30) };
+        Assert.False(ConcurrentMinds.RunsASecondMind(installed, _ => true));
+    }
+
+    [Fact]
+    public void A_bigger_distinct_brain_above_a_ram_fit_floor_runs_two_minds()
+    {
+        // Floor is the best RAM-fit brain (the 4B); the deep slot takes the bigger 27B above it.
+        var installed = new List<ModelEntry> { Brain("qwen-2b", 30), Brain("qwen-4b", 40), Brain("qwen-27b", 90) };
+        Assert.True(ConcurrentMinds.RunsASecondMind(installed, e => e.Name is "qwen-2b" or "qwen-4b"));
+    }
+
+    [Fact]
+    public void An_empty_phone_runs_one_mind_rather_than_throwing()
+        => Assert.False(ConcurrentMinds.RunsASecondMind([], _ => true));
 
     #endregion
 

@@ -38,7 +38,10 @@
 // (measured tight on 2026-11-13) is a device question these rules do not answer.
 
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using CircleAI.Assistant.Requests;
+using CircleAI.Core.Models;
 
 namespace CircleAI.Assistant;
 
@@ -142,6 +145,44 @@ public static class ConcurrentMinds
 
     /// <summary>Whether a submitted ask is served by the deep brain rather than the floor (<see cref="SlotFor"/>).</summary>
     public static bool RoutesToDeep(AskLane lane) => SlotFor(lane) == Mind.Deep;
+
+    /// <summary>
+    /// Whether this device runs a second (deep) mind beside the floor at all, or holds the whole
+    /// conversation on one brain. Two conditions, both read from what is installed:
+    /// <list type="bullet">
+    /// <item><description>
+    /// the device can keep a brain WHOLE in RAM to be the floor (<paramref name="couldKeepInRam"/>) —
+    /// so the deep brain works beside a RESIDENT floor, not as a second brain streamed from flash. A
+    /// device that streams even its best brain (a watch holding only the 2B) has no room for a second
+    /// mind: two 2Bs on a 1.8 GB watch ran it out of memory and took other apps with it.
+    /// </description></item>
+    /// <item><description>
+    /// the best brain installed is NOT the one the floor would run — where the only brain is the
+    /// floor's own, a second slot is a duplicate that only strains the device for nothing.
+    /// </description></item>
+    /// </list>
+    /// Pure, so it is tested with no device (as <see cref="CircleAI.Inference.Residency.CapabilityLadder"/>
+    /// is): the caller passes the brains this device may use now and <c>ModelFit.CouldKeepInRam</c>.
+    /// </summary>
+    public static bool RunsASecondMind(
+        IReadOnlyList<ModelEntry> usableInstalled,
+        Func<ModelEntry, bool> couldKeepInRam)
+    {
+        ArgumentNullException.ThrowIfNull(usableInstalled);
+        ArgumentNullException.ThrowIfNull(couldKeepInRam);
+
+        // The floor must be a brain this device keeps whole in RAM; if it streams even its best, it
+        // cannot also carry a second mind.
+        var floor = usableInstalled.Where(couldKeepInRam)
+                                   .OrderByDescending(m => m.QualityRank)
+                                   .FirstOrDefault();
+        if (floor is null) return false;
+
+        // The deep slot needs a DIFFERENT, higher-ranked brain than the floor's; if the best brain
+        // here is the floor's own, a second slot is just a duplicate.
+        var best = usableInstalled.OrderByDescending(m => m.QualityRank).FirstOrDefault();
+        return best is not null && !string.Equals(best.Name, floor.Name, StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>
     /// What the FLOOR does on <paramref name="e"/>, given what each mind is doing (<paramref name="now"/>):

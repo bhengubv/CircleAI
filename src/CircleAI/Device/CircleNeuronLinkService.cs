@@ -360,7 +360,8 @@ public sealed class CircleNeuronLinkService : Service
             if (data is null || (code != LinkIpc.TransactAsk
                                  && code != LinkIpc.TransactVerb
                                  && code != LinkIpc.TransactAudio
-                                 && code != LinkIpc.TransactImage))
+                                 && code != LinkIpc.TransactImage
+                                 && code != LinkIpc.TransactRecording))
                 return base.OnTransact(code, data, reply, flags);
 
             data.EnforceInterface(LinkIpc.Descriptor);
@@ -422,6 +423,46 @@ public sealed class CircleNeuronLinkService : Service
                     catch (Exception ex) { imageResult = LinkRowsReply.Failure(ex.Message); }
                 }
                 WriteMap(reply, LinkVerbCodec.Encode(imageResult));
+                return true;
+            }
+
+            // A RECORDING IS NOT A STRING MAP EITHER (2026-12-12): its request, then its descriptor,
+            // both read before the binder thread goes back - the parcel goes with the transaction.
+            // The copy and the writing-down are the job's, not this thread's.
+            if (code == LinkIpc.TransactRecording)
+            {
+                LinkRecordingRequest? recordingRequest = null;
+                ParcelFileDescriptor? recording = null;
+                try
+                {
+                    recordingRequest = LinkRecordingCodec.TryReadRequest(new ParcelReader(data));
+                    if (recordingRequest is not null) recording = data.ReadFileDescriptor();
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn(Tag, "recording: could not be read: " + ex.GetType().Name);
+                    recordingRequest = null;
+                }
+                reply?.WriteNoException();
+
+                LinkRowsReply recordingResult;
+                if (recordingRequest is null || recording is null)
+                {
+                    recording?.Dispose();
+                    recordingResult = LinkRowsReply.Failure(
+                        "CircleAI could not read that recording - check the app and CircleAI are both up to date, "
+                        + $"and that the recording is under {LinkRecording.MaxBytes / 1_000_000_000} GB.");
+                }
+                else
+                {
+                    try { recordingResult = _service.ServeRecordingAsync(uid, recordingRequest, recording).GetAwaiter().GetResult(); }
+                    catch (Exception ex)
+                    {
+                        recording.Dispose();
+                        recordingResult = LinkRowsReply.Failure(ex.Message);
+                    }
+                }
+                WriteMap(reply, LinkVerbCodec.Encode(recordingResult));
                 return true;
             }
 
@@ -540,7 +581,7 @@ public sealed class CircleNeuronLinkService : Service
 
         // AND THE PERSON MUST BE PRESENT. An answer is egress; a locked or unsecured
         // phone gets the sentence that says what to do, not a reply.
-        if (Gate?.RefuseEgress() is { } locked) { Log.Info(Tag, "serve: held - the person has not passed the device lock"); return LinkTurnReply.Failure(locked); }
+        if (Gate is { } serveGate && serveGate.EgressDecision() is { Bar: not EgressDenial.None } d) { Log.Info(Tag, $"serve: held - reason={d.Bar}"); return LinkTurnReply.Failure(d.Message!, EgressDenialCode.Of(d.Bar)); }
 
         // AN OLDER APP'S BLOCKING ASK IS STILL A RECORD. It is submitted like every
         // other question - saved, queued, answered by the same worker - and this
@@ -708,8 +749,11 @@ public sealed class CircleNeuronLinkService : Service
         // THE EGRESS VERBS WAIT FOR THE PERSON. Reading a question's answer or the
         // person's memory is data leaving the phone; setup, status and listening control
         // are not, and run with nobody there (LinkVerbs.IsEgress).
-        if (LinkVerbs.IsEgress(req.Verb) && Gate?.RefuseEgress() is { } locked)
-            return LinkRowsReply.Failure(locked);
+        if (LinkVerbs.IsEgress(req.Verb) && Gate is { } egressGate && egressGate.EgressDecision() is { Bar: not EgressDenial.None } d)
+        {
+            Log.Info(Tag, $"verb {req.Verb}: egress held - reason={d.Bar}");
+            return LinkRowsReply.Failure(d.Message!, EgressDenialCode.Of(d.Bar));
+        }
 
         switch (req.Verb)
         {
@@ -798,7 +842,15 @@ public sealed class CircleNeuronLinkService : Service
                 {
                     try { _setupCancel?.Cancel(); } catch (ObjectDisposedException) { }
                 }
-                Log.Info(Tag, "setup: cancelled by the caller; downloaded bytes are kept");
+
+                // AND THE BACKGROUND FETCH, WHICH IS USUALLY THE ONE DOWNLOADING (2026-12-12). This
+                // stopped only the run SetupStart began, while ModelFetchService - the fetch that
+                // starts by itself and finishes what was half down - went on spending the person's
+                // data under a screen that said "Stopped". What either has fetched is kept, and the
+                // fetch starts again by itself later, as it always has.
+                ModelFetchService.Stop(this);
+
+                Log.Info(Tag, "setup: stopped by the caller; downloaded bytes are kept");
                 return LinkRowsReply.Success(Array.Empty<IReadOnlyList<string>>());
             }
 
@@ -834,8 +886,12 @@ public sealed class CircleNeuronLinkService : Service
                 var facts = Facts;
                 if (facts is null) return LinkRowsReply.Failure("device facts not available");
                 var rows = await facts.AbilitiesAsync().ConfigureAwait(false);
+
+                // WHETHER IT MAY GO OFF TRAVELS WITH IT (2026-12-12): the rule is DeviceFacts', and an
+                // app that guessed would draw a "Turn off" the brain's own abilities always refuse.
                 return LinkRowsReply.Success(rows
-                    .Select(a => LinkSetupRows.Ability(a.Title, a.Blurb, a.State.ToString(), a.Bytes, a.TryRoute))
+                    .Select(a => LinkSetupRows.Ability(a.Title, a.Blurb, a.State.ToString(), a.Bytes, a.TryRoute,
+                                                       CircleAI.Assistant.Device.DeviceFacts.CanSwitchOff(a.Title)))
                     .ToList());
             }
 
@@ -985,6 +1041,14 @@ public sealed class CircleNeuronLinkService : Service
                             // P30 on 2026-10-16 a run that finished and a run still going
                             // looked identical from outside the phone.
                             Log.Info(Tag, "setup run finished");
+                        }
+                        catch (System.OperationCanceledException) when (stop.IsCancellationRequested)
+                        {
+                            // STOPPED IS NOT FAILED, and it is said in the words a setup screen can
+                            // show: this was "The operation was canceled.", which is a sentence about
+                            // a thread, printed under somebody's own Stop button.
+                            _setupFailed = "Stopped. What already arrived is kept.";
+                            Log.Info(Tag, "setup run stopped by the caller");
                         }
                         catch (Exception ex)
                         {
@@ -1171,6 +1235,62 @@ public sealed class CircleNeuronLinkService : Service
                 return LinkRowsReply.Success(Array.Empty<IReadOnlyList<string>>());
             }
 
+            // ── what an app could not reach (2026-12-12) ─────────────────────
+
+            case LinkVerb.Reclaim:
+            {
+                // THE ONE-TAP FREE THE STORAGE SCREEN OFFERS: only the regenerable scratch, the same
+                // figure the Footprint verb reports as freeable. An app's "Free up space" freed
+                // nothing, because nothing could ask this.
+                var facts = Facts;
+                if (facts is null) return LinkRowsReply.Failure("device facts not available");
+                var said = await facts.ReclaimStorageAsync().ConfigureAwait(false);
+                Log.Info(Tag, "reclaim: " + said);
+                return LinkRowsReply.Success([[said]]);
+            }
+
+            case LinkVerb.Voices:
+            {
+                var speech = Speech;
+                if (speech is null) return LinkRowsReply.Failure("Speech is not available on this device yet.");
+                var voices = await speech.VoicesAsync().ConfigureAwait(false);
+                return LinkRowsReply.Success(voices.Select(LinkVoiceRows.Voice).ToList());
+            }
+
+            case LinkVerb.VoiceFetch:
+            {
+                // STARTED HERE, FOLLOWED BY ASKING AGAIN: a voice can be a quarter of a gigabyte, and
+                // a binder thread waiting for one would be a thread every cheap verb is short of.
+                var speech = Speech;
+                if (speech is null) return LinkRowsReply.Failure("Speech is not available on this device yet.");
+                if (string.IsNullOrWhiteSpace(req.Query)) return LinkRowsReply.Failure("no language named");
+
+                var tag = req.Query!.Trim();
+                var (view, refusal) = VoiceFetches.Ask(tag, (progress, ct) => speech.PrepareVoiceAsync(tag, progress, ct));
+                if (view is null) return LinkRowsReply.Failure(refusal ?? LinkVoiceFetches.Busy);
+                if (view.IsFinal) Log.Info(Tag, $"voice {tag}: {view.State} - {view.Detail}");
+                return LinkRowsReply.Success(new[] { LinkVoiceRows.Fetch(view) });
+            }
+
+            case LinkVerb.RecordingStatus:
+            case LinkVerb.RecordingCancel:
+            {
+                if (string.IsNullOrWhiteSpace(req.Query)) return LinkRowsReply.Failure("no recording named");
+                if (CallerKeyOf(uid) is not { } caller) return LinkRowsReply.Failure("unknown caller");
+
+                if (req.Verb == LinkVerb.RecordingCancel)
+                {
+                    var stopping = Recordings.Cancel(caller, req.Query!);
+                    if (stopping is null) return LinkRowsReply.Failure("no such recording");
+                    Log.Info(Tag, "recording: stopped by the caller");
+                    return LinkRowsReply.Success(new[] { LinkRecordingRows.Job(stopping) });
+                }
+
+                return Recordings.Status(caller, req.Query!) is { } status
+                    ? LinkRowsReply.Success(LinkRecordingRows.Status(status.Job, status.Result))
+                    : LinkRowsReply.Failure("no such recording");
+            }
+
             default:
                 return LinkRowsReply.Failure("unknown verb");
         }
@@ -1313,7 +1433,7 @@ public sealed class CircleNeuronLinkService : Service
         if (denied is not null) return LinkRowsReply.Failure(denied);
 
         // A PICTURE'S ANSWER IS EGRESS. Held until the person has passed the device lock.
-        if (Gate?.RefuseEgress() is { } locked) return LinkRowsReply.Failure(locked);
+        if (Gate is { } pictureGate && pictureGate.EgressDecision() is { Bar: not EgressDenial.None } d) return LinkRowsReply.Failure(d.Message!, EgressDenialCode.Of(d.Bar));
 
         var images = Images;
         var asks = CircleNeuronService.Asks;
@@ -1377,6 +1497,88 @@ public sealed class CircleNeuronLinkService : Service
                 at += read;
             }
             return bytes;
+        }
+    }
+
+    // ── a recording, written down (2026-12-12) ───────────────────────────────
+
+    /// <summary>The recordings being written down here, one at a time.</summary>
+    private static readonly LinkRecordingJobs Recordings = new();
+
+    /// <summary>The voices being made ready here, one at a time.</summary>
+    private static readonly LinkVoiceFetches VoiceFetches = new();
+
+    /// <summary>
+    /// A recording to write down: the caller's scope checked, then a job started that copies the
+    /// recording into this app's own storage and writes it down there. Answers at once with the job.
+    /// </summary>
+    /// <remarks>
+    /// THE COPY IS THE JOB'S FIRST STEP, NOT THE BINDER THREAD'S. A long recording is hundreds of
+    /// megabytes, and a thread from the pool every cheap verb shares must not spend a minute copying
+    /// one. The descriptor is this process's own duplicate, so it stays good after the transaction
+    /// has returned; the job closes it and deletes the copy however it ends.
+    /// <para>
+    /// NOT EGRESS (LinkVerbs.IsEgress): it is the caller's own audio, as a translation is the
+    /// caller's own text, and the person picked the file on a screen in front of them.
+    /// </para>
+    /// </remarks>
+    private async Task<LinkRowsReply> ServeRecordingAsync(int uid, LinkRecordingRequest request, ParcelFileDescriptor recording)
+    {
+        var denied = await AuthorizeAsync(uid, LinkScope.Voice).ConfigureAwait(false);
+        if (denied is not null) { recording.Dispose(); return LinkRowsReply.Failure(denied); }
+
+        var speech = Speech;
+        if (speech is null) { recording.Dispose(); return LinkRowsReply.Failure("Speech is not available on this device yet."); }
+        if (CallerKeyOf(uid) is not { } caller) { recording.Dispose(); return LinkRowsReply.Failure("unknown caller"); }
+
+        var folder = System.IO.Path.Combine(CacheDir?.AbsolutePath ?? System.IO.Path.GetTempPath(), "link-recordings");
+        var language = string.IsNullOrWhiteSpace(request.Language) ? null : request.Language.Trim();
+
+        var start = Recordings.Start(caller, request.ClientRequestId, async (progress, ct) =>
+        {
+            var copy = System.IO.Path.Combine(folder, Guid.NewGuid().ToString("N") + request.Extension);
+            try
+            {
+                System.IO.Directory.CreateDirectory(folder);
+                CopyTo(recording, copy, request.Length, ct);
+                Log.Info(Tag, $"recording: {request.Length / 1024} kB received, writing it down");
+
+                var result = await speech.TranscribeFileAsync(copy, language, progress, ct).ConfigureAwait(false);
+                Log.Info(Tag, result is null
+                    ? "recording: this host cannot write recordings down"
+                    : $"recording: written down - {result.Text.Length} chars, {result.Timed.Count} lines, {result.LanguageCode}");
+                return result;
+            }
+            finally
+            {
+                recording.Dispose();
+                try { System.IO.File.Delete(copy); } catch { /* the cache; swept with it */ }
+            }
+        });
+
+        // A REFUSED OR REPEATED REQUEST NEVER RAN, so its descriptor is closed here.
+        if (!start.Started) recording.Dispose();
+        if (start.Job is null) return LinkRowsReply.Failure(start.Refusal ?? LinkRecordingJobs.Busy);
+
+        if (start.Started) Log.Info(Tag, $"recording: job {start.Job.Id} started ({request.Length / 1024} kB{(language is null ? string.Empty : ", " + language)})");
+        return LinkRowsReply.Success(new[] { LinkRecordingRows.Job(start.Job) });
+    }
+
+    /// <summary>Copies exactly <paramref name="length"/> bytes from a received descriptor into a file of this app's.</summary>
+    /// <remarks>SHORTER THAN IT SAID IS REFUSED, NEVER PADDED - the rule the picture reader keeps.</remarks>
+    private static void CopyTo(ParcelFileDescriptor from, string to, long length, CancellationToken ct)
+    {
+        using var input = new Java.IO.FileInputStream(from.FileDescriptor);
+        using var output = new System.IO.FileStream(to, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write);
+        var buffer = new byte[1 << 20];
+        long at = 0;
+        while (at < length)
+        {
+            ct.ThrowIfCancellationRequested();
+            var read = input.Read(buffer, 0, (int)Math.Min(buffer.Length, length - at));
+            if (read <= 0) throw new InvalidOperationException("The recording arrived shorter than it said it was.");
+            output.Write(buffer, 0, read);
+            at += read;
         }
     }
 
@@ -1734,7 +1936,12 @@ public sealed class CircleNeuronLinkService : Service
 
         // VOICE IS EGRESS TOO: a transcript is what the microphone heard, and a spoken
         // answer is an answer. Held until the person has passed the device lock.
-        if (Gate?.RefuseEgress() is { } locked) return LinkAudioReply.Failure(locked);
+        //
+        // WITH ITS TYPED REASON, AS A PICTURE'S AND A VERB'S ARE (2026-12-12). This sent the sentence
+        // alone, and the app took it for what the person had said: on the P30 the brain was asked
+        // "Open Circle AI and confirm it's you to continue." in place of their own question.
+        if (Gate is { } audioGate && audioGate.EgressDecision() is { Bar: not EgressDenial.None } held)
+            return LinkAudioReply.Failure(held.Message!, EgressDenialCode.Of(held.Bar));
 
         var speech = Speech;
         if (speech is null)

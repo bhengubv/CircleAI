@@ -164,6 +164,60 @@ public class TranslationPromptTests
         Assert.Equal("zu", result.TargetBcpTag);
     }
 
+    // -- A language in another script is named in it too ---------------------
+    //
+    // MEASURED ON THE P30 ON 2026-12-12. A translation into Japanese came back in
+    // Latin letters and the Japanese voice read them out. The engine scores only
+    // the vocabulary of the writing systems its prompt uses (the head's surface,
+    // ManagedChatGenerator.StartHead) - "head: Special, Neutral, Latin" - and the
+    // prompt was all English, so not one Japanese token could be written. Naming
+    // the language in its own script is what puts that script in the prompt.
+
+    [Fact]
+    public async Task A_translation_into_japanese_names_japanese_in_its_own_script()
+    {
+        Assert.Equal("Japanese (日本語)", CircleAI.Assistant.BrainTranslation.Name("ja"));
+
+        var spy = new PromptSpy();
+        await new LlmTranslationEngine(spy, CircleAI.Assistant.BrainTranslation.Name).TranslateAsync(
+            new TranslationRequest("thank you for showing me around", "en", "ja"));
+
+        Assert.StartsWith("Translate the following text from English to Japanese (日本語).", spy.Last, StringComparison.Ordinal);
+
+        // The script the engine reads the name as: the classifier it runs over the prompt's tokens.
+        Assert.Equal(CircleAI.Inference.Managed.Store.Script.Cjk,
+            CircleAI.Inference.Managed.Store.TokenScripts.Of(System.Text.Encoding.UTF8.GetBytes("日本語"), special: false));
+    }
+
+    [Fact]
+    public void Every_offered_language_written_in_another_script_puts_that_script_in_the_prompt()
+    {
+        // ALL OF THEM, not Japanese alone: Russian, Arabic, Hindi, Thai, Korean, Amharic and the
+        // rest were as unable to write themselves as Japanese was.
+        var checkedAny = 0;
+        foreach (var (tag, language) in CircleAI.Assistant.SampleLanguages.All)
+        {
+            var script = CircleAI.Inference.Managed.Store.TokenScripts.Of(
+                System.Text.Encoding.UTF8.GetBytes(language.Native), special: false);
+            if (script is CircleAI.Inference.Managed.Store.Script.Latin or CircleAI.Inference.Managed.Store.Script.Neutral)
+                continue;
+
+            checkedAny++;
+            Assert.Contains(language.Native, CircleAI.Assistant.BrainTranslation.Name(tag));
+        }
+
+        Assert.True(checkedAny >= 20, $"only {checkedAny} offered languages are written in another script");
+    }
+
+    [Fact]
+    public void A_name_that_is_the_same_in_its_own_words_is_not_said_twice()
+    {
+        Assert.Equal("English", CircleAI.Assistant.BrainTranslation.Name("en"));
+        Assert.Equal("isiZulu", CircleAI.Assistant.BrainTranslation.Name("zu"));
+        Assert.Equal("Afrikaans", CircleAI.Assistant.BrainTranslation.Name("af"));
+        Assert.Equal("qq", CircleAI.Assistant.BrainTranslation.Name("qq"));   // not offered: still its tag
+    }
+
     /// <summary>Records the prompt instead of running a model.</summary>
     private sealed class PromptSpy : IChatGenerator
     {

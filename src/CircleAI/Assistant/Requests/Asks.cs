@@ -218,6 +218,13 @@ public sealed record AskRecord(
     /// </summary>
     public bool Plain { get; init; }
 
+    /// <summary>
+    /// How far the answer has got while it is being answered - reading, thinking, writing, a tool - and how much of its
+    /// prompt and answer is done; null when nothing has said. Held by the coordinator while the ask runs, never stored:
+    /// it is news about now, and a record read back after a restart has none.
+    /// </summary>
+    public TurnProgress? Progress { get; init; }
+
     /// <summary>A new record for an accepted submission. The store assigns <see cref="Seq"/>.</summary>
     public static AskRecord Accept(string id, AskSubmission s, DateTimeOffset now) => new(
         Id: id,

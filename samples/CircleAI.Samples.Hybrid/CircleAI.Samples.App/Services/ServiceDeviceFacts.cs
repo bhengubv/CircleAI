@@ -9,6 +9,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using CircleAI.Assistant;
@@ -43,7 +44,7 @@ public sealed class ServiceDeviceFacts(LinkedBrain brain) : IDeviceFacts
     public async Task<IReadOnlyList<AbilityRow>> AbilitiesAsync(CancellationToken ct = default)
     {
         var rows = await _link.AbilitiesAsync(ct).ConfigureAwait(false);
-        if (rows.Count > 0) return rows;
+        if (rows.Count > 0) return await WithSwitchesAsync(rows, ct).ConfigureAwait(false);
 
         var state = await brain.StateAsync(ct).ConfigureAwait(false);
         return new[]
@@ -138,20 +139,43 @@ public sealed class ServiceDeviceFacts(LinkedBrain brain) : IDeviceFacts
             Array.Empty<string>());
     }
 
+    /// <summary>
+    /// The rows, with what the person switched off shown as off.
+    /// </summary>
+    /// <remarks>
+    /// THE ABILITIES VERB READS THE DISK; IT DOES NOT KNOW ABOUT THE SWITCH. A voice the person
+    /// switched off is still on the phone, so the row came back "On" with a tick - and the
+    /// "Turn off" beside it would have looked as if it did nothing. What the service says is
+    /// switched off (CanDoNow) is drawn the way the contract already has for "everything is here
+    /// and it is not switched on": Ready, with a "Turn on" button and no size.
+    /// <para>
+    /// A service too old to say, or one that will not, changes nothing: the rows stand as read.
+    /// </para>
+    /// </remarks>
+    private async Task<IReadOnlyList<AbilityRow>> WithSwitchesAsync(IReadOnlyList<AbilityRow> rows, CancellationToken ct)
+    {
+        var (now, _) = await _link.CanDoNowAsync(ct).ConfigureAwait(false);
+        if (now.Count == 0) return rows;
+
+        var off = new HashSet<string>(
+            now.Where(r => r.State == NowState.Off).Select(r => r.Title), StringComparer.Ordinal);
+        if (off.Count == 0) return rows;
+
+        return [.. rows.Select(r => off.Contains(r.Title) && r.State == AbilityState.On
+            ? r with { State = AbilityState.Ready, CanTurnOff = false }
+            : r)];
+    }
+
     /// <inheritdoc />
     /// <remarks>
-    /// IT TURNS THINGS ON NOW. This returned "Open CircleAI and approve the link to
-    /// use this" for every ability, on every device, whatever was tapped and whether
-    /// or not the link was already approved - so every "Turn on" button on the
-    /// abilities screen was dead, and the sentence it printed sent people to an app
-    /// with no launcher icon. It was written before the setup verbs existed, when
-    /// fetching a model really was something only the other side could begin.
+    /// ONE ABILITY, NOT THE WHOLE PLAN (2026-12-12). This used to start the service's whole setup
+    /// run whatever was tapped, because there was no way to ask for one ability; there has been
+    /// since AbilitySet. It switches the ability on - withdrawing the person's earlier "off" -
+    /// starts what it needs downloading in the service, and this follows it on the service's own
+    /// live answer (CanDoNow) until it can do it, reporting how far it has got.
     /// <para>
-    /// ONE RUN, NOT ONE ABILITY, and the wording says so rather than implying
-    /// otherwise. The service plans for the DEVICE - what it needs to see, hear,
-    /// speak and think - and turning on any one of those starts that plan. A
-    /// per-ability fetch would need the service to split its plan, which is a change
-    /// over there, not a sentence over here.
+    /// LEAVING THE SCREEN STOPS THE FOLLOWING, NOT THE DOWNLOAD: that belongs to the service and
+    /// carries on. A service too old to switch one ability gets the whole plan, as before.
     /// </para>
     /// </remarks>
     public async Task<string> TurnOnAsync(string title, IProgress<string>? progress = null,
@@ -165,23 +189,100 @@ public sealed class ServiceDeviceFacts(LinkedBrain brain) : IDeviceFacts
 
         try
         {
-            // The progress the screen already knows how to show: one line per step.
-            var relay = progress is null
-                ? null
-                : new Progress<SetupProgressReport>(p =>
-                    progress.Report($"{p.Title} — {p.Fraction:P0}"));
+            var (_, why) = await _link.SetAbilityAsync(title, on: true, ct).ConfigureAwait(false);
+            if (why == "unknown verb") return await WholePlanAsync(progress, ct).ConfigureAwait(false);
+            if (why is not null) return why;
 
-            await _setup.RunAsync(relay, ct).ConfigureAwait(false);
-
-            // "On" IS THE CONTRACT'S WORD FOR SUCCESS, NOT A SENTENCE ABOUT IT.
-            // The screen compares this to "On" and treats anything else as the
-            // reason it failed - so the friendly "Waking is ready." was printed in
-            // the warning slot under the heading, on a successful run, every time.
-            return "On";
+            return await FollowAsync(title, progress, ct).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
             return Trouble.Say(ex);
         }
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// OFF MEANS NOT FETCHED AGAIN, NOT DELETED - the service's rule (DeviceFacts.TurnOffAsync):
+    /// what the ability needs is never brought back behind the person's back, and what is already
+    /// on the phone stays until they clear it. "Off" is the contract's word for success; anything
+    /// else is the reason, for the row to show.
+    /// </remarks>
+    public async Task<string> TurnOffAsync(string title, CancellationToken ct = default)
+    {
+        if (!brain.ServiceInstalled) return "Install CircleAI to use this.";
+
+        var (_, why) = await _link.SetAbilityAsync(title, on: false, ct).ConfigureAwait(false);
+        return why switch
+        {
+            null => "Off",
+            "unknown verb" => "This Circle AI cannot switch abilities off yet - update it.",
+            _ => why,
+        };
+    }
+
+    /// <inheritdoc />
+    public Task<string> ReclaimStorageAsync(CancellationToken ct = default) => _link.ReclaimStorageAsync(ct);
+
+    /// <summary>How long nothing at all may be on its way before the follow says so.</summary>
+    /// <remarks>
+    /// A FETCH TAKES A MOMENT TO APPEAR. Switching an ability on starts its download in the service's
+    /// background, and the first poll or two can land before the setup board has it - "not on this
+    /// phone yet" is then true and not final. Past this, it is final: nothing is coming.
+    /// </remarks>
+    private static readonly TimeSpan NothingComing = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Follows an ability the service has just switched on, until it can do it - or says why not.
+    /// </summary>
+    private async Task<string> FollowAsync(string title, IProgress<string>? progress, CancellationToken ct)
+    {
+        var since = DateTimeOffset.UtcNow;
+        while (true)
+        {
+            var (rows, _) = await _link.CanDoNowAsync(ct).ConfigureAwait(false);
+            var row = rows.FirstOrDefault(r => r.Title == title);
+
+            if (row is null || row.State == NowState.Missing)
+            {
+                if (DateTimeOffset.UtcNow - since > NothingComing)
+                    return "It could not start downloading - check the connection and try again.";
+                progress?.Report("Starting…");
+            }
+            else if (row.State is NowState.Now or NowState.NotOn)
+            {
+                // "On" IS THE CONTRACT'S WORD FOR SUCCESS, NOT A SENTENCE ABOUT IT. The screen
+                // compares this to "On" and treats anything else as the reason it failed. NotOn is
+                // "everything is here and nothing is listening yet" - the wake word, whose listener
+                // the screen starts itself once this says On.
+                return "On";
+            }
+            else if (row.State == NowState.Soon)
+            {
+                // THE NUMBER WHEN THERE IS ONE, which is what fits on the row's button; the
+                // sentence otherwise - "waiting for Wi-Fi" is worth more than a frozen 0%.
+                progress?.Report(row.Progress is { } p ? $"{Math.Round(p * 100):0}%" : row.Detail);
+                since = DateTimeOffset.UtcNow;
+            }
+            else
+            {
+                // Off, Resting, Cannot: the service's own sentence says why.
+                return row.Detail;
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The whole setup run - what an older service, which cannot switch one ability, still gets.</summary>
+    private async Task<string> WholePlanAsync(IProgress<string>? progress, CancellationToken ct)
+    {
+        var relay = progress is null
+            ? null
+            : new Progress<SetupProgressReport>(p => progress.Report($"{p.Title} — {p.Fraction:P0}"));
+
+        await _setup.RunAsync(relay, ct).ConfigureAwait(false);
+        return "On";
     }
 }

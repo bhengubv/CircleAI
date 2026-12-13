@@ -414,6 +414,148 @@ public sealed class ModelState : IDisposable
         return state;
     }
 
+    /// <summary>
+    /// What a state written by <see cref="Write"/> is, from its header alone: its capacity, its working memory and how far
+    /// it reads; null when it is not a state this engine writes. The reader is left after the header.
+    /// </summary>
+    internal static (int Capacity, KvCompressionMode Mode, TurboQuantForm Form, int Position)? Peek(BinaryReader reader)
+    {
+        var magic = reader.ReadUInt64();
+        if (magic != Magic && magic != MagicModes && magic != MagicRope) return null;
+        var shape = new int[ShapeLength];
+        for (var i = 0; i < shape.Length; i++) shape[i] = reader.ReadInt32();
+        var mode = KvCompressionMode.Off;
+        var form = TurboQuantForm.Mse;
+        if (magic != Magic)
+        {
+            mode = (KvCompressionMode)reader.ReadInt32();
+            form = (TurboQuantForm)reader.ReadInt32();
+            if (!Enum.IsDefined(mode) || !Enum.IsDefined(form)) return null;
+        }
+        return (shape[^1], mode, form, reader.ReadInt32());
+    }
+
+    /// <summary>The bits a coordinate of a key or value takes in <paramref name="mode"/>: 16 for fp16.</summary>
+    internal static int Bits(KvCompressionMode mode) => mode switch
+    {
+        KvCompressionMode.TurboQuant4Bit => 4,
+        KvCompressionMode.TurboQuant3Bit => 3,
+        KvCompressionMode.TurboQuant2Bit => 2,
+        _ => 16,
+    };
+
+    /// <summary>
+    /// A state written by <see cref="Write"/> for a model of this shape, in any working memory, read into
+    /// <paramref name="target"/> - which may hold another capacity and another working memory. The recurrent layers come
+    /// as they are; each position's keys and values are held again in the target's form: from fp16 as a read writes them,
+    /// from codes by each coordinate's centroid (<see cref="TurboKvCache.Recode"/>). Only into a working memory as coarse
+    /// as the one written or coarser, never the Prod form either side, and never past the target's capacity; anything
+    /// else is refused. The target's marks are forgotten. Returns the working memory it was written in.
+    /// </summary>
+    /// <remarks>
+    /// A HEAT STEP WAS A SYSTEM TURN READ AGAIN (StarDust, 2026-12-12). The balance packs the working memory tighter when
+    /// the phone is hot - four bits a coordinate, then three, then two - and a primed start is kept per working memory, so
+    /// the tools turn primed at four bits was no start at all for the brain at two: 609 tokens at two and a half seconds,
+    /// twenty-five minutes on a hot watch, with tool turns answered without their tools until the watch cooled. The keys
+    /// and values are the only part a working memory holds differently, and they are as good from the finer codes as from
+    /// a read at the coarser - better, since the layers after them were computed from finer ones.
+    /// </remarks>
+    internal static KvCompressionMode ReadAs(BinaryReader reader, ModelConfig config, ModelState target)
+    {
+        if (!BitConverter.IsLittleEndian) throw new PlatformNotSupportedException("Sessions are read little-endian.");
+        var magic = reader.ReadUInt64();
+        if (magic != Magic && magic != MagicModes && magic != MagicRope) throw new InvalidDataException("This is not a qwen35 session.");
+        var shape = Shape(config, 0);
+        var stored = new int[shape.Length];
+        for (var i = 0; i < stored.Length; i++) stored[i] = reader.ReadInt32();
+        if (!stored.AsSpan(0, shape.Length - 1).SequenceEqual(shape.AsSpan(0, shape.Length - 1)))
+            throw new InvalidDataException("The session was written by a model of another shape.");
+        var mode = KvCompressionMode.Off;
+        var form = TurboQuantForm.Mse;
+        if (magic != Magic)
+        {
+            mode = (KvCompressionMode)reader.ReadInt32();
+            form = (TurboQuantForm)reader.ReadInt32();
+            if (!Enum.IsDefined(mode) || !Enum.IsDefined(form)) throw new InvalidDataException("The session names a working-memory mode this engine does not know.");
+        }
+        if (Bits(mode) < Bits(target.KvMode))
+            throw new NotSupportedException($"A session at {mode} cannot be held at {target.KvMode}: the finer codes were never read.");
+        if ((mode != KvCompressionMode.Off && form != TurboQuantForm.Mse) || (target.KvMode != KvCompressionMode.Off && target.KeyForm != TurboQuantForm.Mse))
+            throw new NotSupportedException("A key in the Prod form is not held again in another working memory.");
+        if (target.Spill is not null) throw new NotSupportedException("The attention spill is not filled from a session.");
+
+        var position = reader.ReadInt32();
+        if (position < 0 || position > stored[^1]) throw new InvalidDataException($"The session's position {position} is outside its {stored[^1]} tokens.");
+        if (position > target.Capacity) throw new InvalidDataException($"The session's {position} tokens do not fit the {target.Capacity} the state holds.");
+        var rope = magic == MagicRope ? reader.ReadInt32() : position;
+        if (rope < 0 || rope > position) throw new InvalidDataException($"The session's rotary position {rope} is outside its {position} tokens.");
+
+        target.ForgetPoints();
+        target.Position = position;
+        target.RopePosition = rope;
+
+        var kvWidth = config.KvHeads * config.HeadDim;
+        var keys = new float[kvWidth];
+        var values = new float[kvWidth];
+        for (var layer = 0; layer < config.Layers; layer++)
+        {
+            if (config.IsRecurrent(layer))
+            {
+                Fill(reader, System.Runtime.InteropServices.MemoryMarshal.AsBytes(target.Conv[layer].AsSpan()));
+                Fill(reader, System.Runtime.InteropServices.MemoryMarshal.AsBytes(target.Ssm[layer].AsSpan()));
+                continue;
+            }
+            if (position == 0)
+            {
+                if (mode != KvCompressionMode.Off) { reader.ReadInt32(); reader.ReadInt32(); }   // an empty layer still names its form
+                continue;
+            }
+
+            if (mode == KvCompressionMode.Off)
+            {
+                var halfKeys = new Half[position * kvWidth];
+                var halfValues = new Half[position * kvWidth];
+                Fill(reader, System.Runtime.InteropServices.MemoryMarshal.AsBytes(halfKeys.AsSpan()));
+                Fill(reader, System.Runtime.InteropServices.MemoryMarshal.AsBytes(halfValues.AsSpan()));
+                if (target.Turbo[layer] is not { } into)
+                {
+                    halfKeys.AsSpan().CopyTo(target.Keys[layer]);
+                    halfValues.AsSpan().CopyTo(target.Values[layer]);
+                    continue;
+                }
+                for (var t = 0; t < position; t++)
+                {
+                    for (var i = 0; i < kvWidth; i++)
+                    {
+                        keys[i] = (float)halfKeys[t * kvWidth + i];
+                        values[i] = (float)halfValues[t * kvWidth + i];
+                    }
+                    into.Write(t, keys, values);
+                }
+                continue;
+            }
+
+            // CODES INTO CODES: the session's cache read as it was written, then each head's centroids binned again.
+            var from = new TurboKvCache(position, config.KvHeads, config.HeadDim, mode, form);
+            from.ReadFrom(reader, position);
+            var to = target.Turbo[layer] ?? throw new InvalidDataException("An attention layer holds no codes to fill.");
+            var key = keys.AsSpan(0, config.HeadDim);
+            var value = values.AsSpan(0, config.HeadDim);
+            for (var t = 0; t < position; t++)
+            {
+                for (var head = 0; head < config.KvHeads; head++)
+                {
+                    from.Coded(t, head, key, out var keyNorm, value, out var valueNorm);
+                    to.Recode(t, head, key, keyNorm, value, valueNorm);
+                }
+            }
+        }
+        return mode;
+    }
+
+    // How many numbers the shape a session is written with holds; the last is the capacity.
+    private const int ShapeLength = 10;
+
     // What a session must agree on with the model reading it; the last entry is the capacity.
     private static int[] Shape(ModelConfig c, int capacity) =>
         [c.Layers, c.Embedding, c.KvHeads, c.HeadDim, c.ConvKernel, c.ConvChannels, c.SsmHeads, c.SsmState, c.FullAttentionInterval, capacity];

@@ -336,6 +336,22 @@ public interface ISetup
     Task RunAsync(IProgress<SetupProgressReport> progress, CancellationToken ct = default);
 
     /// <summary>
+    /// Stop the downloads themselves, not just the watching. What already arrived is kept, and
+    /// starting again carries on from it.
+    /// </summary>
+    /// <returns>True when the downloads were told to stop; false when this head cannot stop them.</returns>
+    /// <remarks>
+    /// THE TOKEN PASSED TO <see cref="RunAsync"/> STOPS A SCREEN FOLLOWING; it never stopped the
+    /// download, which on a phone belongs to a service that outlives the screen. Somebody on mobile
+    /// data watching a gigabyte arrive had no way to say no. False by default, so a head with
+    /// nothing to stop - a browser tab, every test fake - offers no button.
+    /// </remarks>
+    Task<bool> StopAsync(CancellationToken ct = default) => Task.FromResult(false);
+
+    /// <summary>Whether <see cref="StopAsync"/> can do anything on this head, so a screen knows to offer it.</summary>
+    bool CanStop => false;
+
+    /// <summary>
     /// How far the brain's background index-build has got, or null when nothing is being built.
     /// </summary>
     /// <remarks>

@@ -38,6 +38,21 @@ using System.Threading.Tasks;
 
 namespace CircleAI.Assistant;
 
+/// <summary>What saying a whole passage came to.</summary>
+/// <param name="Sentences">How many sentences the passage was cut into.</param>
+/// <param name="Heard">How many of them were rendered and played to the end.</param>
+/// <param name="AudioBytes">The audio that was played, in bytes.</param>
+/// <param name="FirstWords">How long after the start the first sentence began to play; null when none did.</param>
+/// <param name="Took">How long the whole passage took, to the end of its last sentence.</param>
+/// <param name="PlayFailure">Why playback stopped, when it failed; nothing more is played after it.</param>
+/// <param name="Refused">
+/// Why the voice stopped, when a sentence was refused rather than merely left out: no sentence after it
+/// was asked for, and what had already been made was still said.
+/// </param>
+public sealed record SpokenPassage(
+    int Sentences, int Heard, long AudioBytes, TimeSpan? FirstWords, TimeSpan Took, Exception? PlayFailure,
+    Exception? Refused = null);
+
 /// <summary>Turns a streamed reply into speech, sentence by sentence, in order.</summary>
 public sealed class SpokenReply : IAsyncDisposable
 {
@@ -191,6 +206,112 @@ public sealed class SpokenReply : IAsyncDisposable
     {
         try { await CompleteAsync().ConfigureAwait(false); }
         catch { /* the turn is over either way */ }
+    }
+
+    /// <summary>
+    /// Says a passage that is already whole - a translation, a greeting - one sentence at a time,
+    /// each rendered while the one before it plays.
+    /// </summary>
+    /// <param name="text">The passage, cut where <see cref="CircleAI.Voice.SentenceSplitter"/> cuts it.</param>
+    /// <param name="render">
+    /// Renders one sentence, or returns null if it could not; that sentence is left out. A render that
+    /// THROWS has been refused, and no sentence after it is asked for (<see cref="SpokenPassage.Refused"/>).
+    /// </param>
+    /// <param name="play">Plays one rendered sentence to the end. A failure stops the passage there.</param>
+    /// <param name="ct">Ends the passage; thrown once it has stopped.</param>
+    /// <returns>How many sentences there were, how many were heard, and how long the first words took.</returns>
+    /// <remarks>
+    /// A WHOLE PASSAGE WAS RENDERED WHOLE BEFORE A SOUND PLAYED. Measured on the P30 on 2026-12-12:
+    /// the Translate screen's last translation, 138 characters of Japanese, was asked of the
+    /// service's voice in one call (LinkedVoiceHost) and took it 48,0 s to render - five sentences,
+    /// the first of them ready after 9,4 s - so the person it was for heard nothing for 48 seconds.
+    /// By then they had opened Transcribe, and the phone said 23 seconds of Japanese into a meeting
+    /// being written down. Said a sentence at a time, the first is heard after its own render, the
+    /// rest render while it plays, and the passage ends sooner as well as starting sooner.
+    /// <para>
+    /// CUT WHERE THE VOICE CUTS IT. SentenceSplitter is how the service's own voice splits a passage
+    /// (PhrasedTtsEngine), and it knows every script this product speaks: Japanese ends a sentence
+    /// with 。 and puts no space after it, which the boundary in <see cref="TakeComplete"/> - written
+    /// for a model that is still typing - does not look for.
+    /// </para>
+    /// <para>
+    /// WHOLE SENTENCES GO STRAIGHT IN. A streamed reply is cleaned on its way in, code and tool calls
+    /// left out with a line in the persona's words to say so, because a model wrote it; a passage
+    /// somebody asked to hear is said as it was given.
+    /// </para>
+    /// <para>
+    /// A REFUSAL ENDS THE ASKING, NOT THE SOUND (2026-12-13). A sentence the voice could not make says
+    /// nothing about the next, so it is left out and the next is tried. A sentence REFUSED - held at the
+    /// device lock and never let through - says the next will be refused too, so nothing after it is
+    /// asked for: one refusal per passage, not one per sentence, each with its own wait for a lock that
+    /// was not passed. What was made before it is still said, and the caller gets the reason to show.
+    /// </para>
+    /// </remarks>
+    public static async Task<SpokenPassage> SayWholeAsync(
+        string text,
+        Func<string, CancellationToken, Task<byte[]?>> render,
+        Func<byte[], CancellationToken, Task> play,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(render);
+        ArgumentNullException.ThrowIfNull(play);
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var sentences = global::CircleAI.Voice.SentenceSplitter.Split(text);
+        if (sentences.Count == 0) return new SpokenPassage(0, 0, 0, null, clock.Elapsed, null);
+
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        TimeSpan? first = null;
+        var heard = 0;
+        var bytes = 0L;
+        Exception? failed = null;
+        Exception? refused = null;
+
+        // ONE RENDERER, IN ORDER, so the sentences after a refusal see it here and are not asked for.
+        Func<string, CancellationToken, Task<byte[]?>> asked = async (sentence, tok) =>
+        {
+            if (refused is not null) return null;
+            try
+            {
+                return await render(sentence, tok).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                refused = ex;
+                return null;
+            }
+        };
+
+        await using (var reply = new SpokenReply(asked, async (pcm, tok) =>
+        {
+            // NOT ONCE IT HAS BEEN STOPPED. A sentence already rendered is handed over without the
+            // channel looking at the token again, so it is looked at here, before a sound is made.
+            tok.ThrowIfCancellationRequested();
+
+            first ??= clock.Elapsed;
+            try
+            {
+                await play(pcm, tok).ConfigureAwait(false);
+                heard++;
+                bytes += pcm.Length;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // A SENTENCE THAT WOULD NOT RENDER IS LEFT OUT; A PLAYER THAT FAILS STOPS THE PASSAGE.
+                // The voice failing on one sentence says nothing about the next, but an audio track
+                // that would not play this one will not play the next either - and the caller has
+                // to be able to say why it went quiet.
+                failed = ex;
+                await stop.CancelAsync().ConfigureAwait(false);
+            }
+        }, stop.Token))
+        {
+            foreach (var sentence in sentences) reply.Enqueue(sentence.Text);
+            await reply.CompleteAsync().ConfigureAwait(false);
+        }
+
+        ct.ThrowIfCancellationRequested();
+        return new SpokenPassage(sentences.Count, heard, bytes, first, clock.Elapsed, failed, refused);
     }
 
     // WHAT CANNOT BE SAID NEVER REACHES A VOICE. Code and a tool's call are written to be read by

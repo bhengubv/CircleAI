@@ -294,6 +294,46 @@ public sealed class LinkingTests
         Assert.False(empty.Ok);
     }
 
+    // ---- the person-gate's typed reason, carried beside the sentence ----
+
+    [Fact]
+    public void TurnCodec_carries_the_typed_reason_on_a_withheld_answer()
+    {
+        var reply = LinkTurnReply.Failure(PersonGate.NotUnlocked, EgressDenialCode.Of(EgressDenial.NeedsUnlock));
+        var back = LinkTurnCodec.DecodeReply(LinkTurnCodec.Encode(reply));
+        Assert.False(back.Ok);
+        Assert.Equal(PersonGate.NotUnlocked, back.Error);
+        Assert.Equal(EgressDenial.NeedsUnlock, EgressDenialCode.Parse(back.Reason));
+    }
+
+    [Fact]
+    public void A_turn_failure_without_a_reason_decodes_to_a_null_reason()
+        => Assert.Null(LinkTurnCodec.DecodeReply(LinkTurnCodec.Encode(LinkTurnReply.Failure("busy"))).Reason);
+
+    [Fact]
+    public void VerbCodec_carries_the_typed_reason_on_a_withheld_rows_reply()
+    {
+        var reply = LinkRowsReply.Failure(PersonGate.NoDeviceLock, EgressDenialCode.Of(EgressDenial.NoDeviceLock));
+        var back = LinkVerbCodec.DecodeReply(LinkVerbCodec.Encode(reply));
+        Assert.False(back.Ok);
+        Assert.Equal(PersonGate.NoDeviceLock, back.Error);
+        Assert.Equal(EgressDenial.NoDeviceLock, EgressDenialCode.Parse(back.Reason));
+    }
+
+    [Fact]
+    public void An_older_peer_that_sends_no_reason_key_reads_as_no_reason()
+    {
+        // The pre-flag wire: ok=0 and an error, no reason key. It must decode to None, not throw.
+        var back = LinkVerbCodec.DecodeReply(new Dictionary<string, string>
+        {
+            [LinkVerbCodec.KeyOk] = "0",
+            [LinkVerbCodec.KeyError] = "busy",
+        });
+        Assert.False(back.Ok);
+        Assert.Null(back.Reason);
+        Assert.Equal(EgressDenial.None, EgressDenialCode.Parse(back.Reason));
+    }
+
     // ---- verb codec: the memory / skills / discovery channel ----
 
     [Fact]
