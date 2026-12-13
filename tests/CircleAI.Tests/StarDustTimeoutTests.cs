@@ -741,6 +741,47 @@ public sealed class StarDustTimeoutTests : IDisposable
     }
 
     [Fact]
+    public async Task An_asks_outcome_reaches_the_services_own_log_file_and_never_its_words()
+    {
+        // StarDust, 2026-12-13: an answer ended on its finished sentence at 15:07, and by 15:13 logcat held nothing of the
+        // ask. The process's own file had every engine line and none of the coordinator's, which went to logcat alone.
+        var file = Path.Combine(_dir, "logs", "circleai-service.log");
+        var sink = new CircleAI.Core.Logging.RollingFileSink(file);
+        string Logged()
+        {
+            if (!File.Exists(file)) return string.Empty;
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream);
+            return reader.ReadToEnd();
+        }
+
+        using (CircleAI.Core.Logging.CircleLog.AddSink(sink))
+        {
+            var brain = new ReadingWorker(steps: 1);
+            await using var front = new RequestCoordinator(Store("log.db"), brain, ServiceLimits.Default with { TextWriteInterval = TimeSpan.Zero },
+                log: RequestCoordinator.LogTo("Asks"));
+            front.Start();
+            var id = Submit(front, "log");
+            await brain.Parked(0).WaitAsync(Patience);
+            brain.Step(0);
+            Assert.Equal(AskState.Succeeded, (await Final(front, id)).State);
+
+            // The outcome is written just after the record is final: give it the moment it takes.
+            for (var waited = 0; waited < 100 && !Logged().Contains($"CIRCLEAI-TURN id={id}", StringComparison.Ordinal); waited++)
+                await Task.Delay(50);
+
+            var asks = Logged().Split('\n').Where(l => l.Contains(" Asks: ", StringComparison.Ordinal)).ToList();
+            Assert.Contains(asks, l => l.Contains($"ask {id} accepted", StringComparison.Ordinal));
+            Assert.Contains(asks, l => l.Contains($"CIRCLEAI-TURN id={id}", StringComparison.Ordinal) && l.Contains("finish=eos", StringComparison.Ordinal));
+
+            // Never what was asked ("explain rain") or answered ("Rain is water falling from clouds.").
+            Assert.DoesNotContain(asks, l => l.Contains("explain rain", StringComparison.OrdinalIgnoreCase)
+                                             || l.Contains("water falling", StringComparison.OrdinalIgnoreCase));
+        }
+        sink.Dispose();
+    }
+
+    [Fact]
     public void Background_work_has_no_end_but_its_progress_and_a_watched_answer_has_eight_minutes()
     {
         Assert.Null(ServiceLimits.Default.AnswerLimitFor(AskLane.Background));

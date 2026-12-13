@@ -131,6 +131,19 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
         _worker.StatusChanged += OnWorkerStatus;
     }
 
+    /// <summary>
+    /// Where a service's coordinator says what it does: the process's log hub (<see cref="CircleAI.Core.Logging.CircleLog"/>)
+    /// under <paramref name="area"/>, so logcat and the process's own log file both have it.
+    /// </summary>
+    /// <remarks>
+    /// AN ASK'S OUTCOME OUTLIVES LOGCAT (2026-12-13). The coordinator's lines went to logcat alone, and a phone's logcat drops
+    /// the busiest app's lines first: on StarDust an answer ended on its finished sentence at 15:07, and by 15:13 logcat held
+    /// nothing of the ask - not its id, not how it ended - while the engine's lines, written to the process's file as well,
+    /// were all there. Every line the coordinator writes is text-free: an id, a lane, a time, a reason, never what was asked
+    /// or answered.
+    /// </remarks>
+    public static Action<string> LogTo(string area) => line => CircleAI.Core.Logging.CircleLog.Info(area, line);
+
     /// <summary>How long after an answer the same question asked again counts as "that was not enough".</summary>
     /// <remarks>
     /// A FEW MINUTES: long enough to read or hear an answer and try again, short enough that the
