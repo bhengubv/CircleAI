@@ -590,9 +590,16 @@ public sealed class CircleNeuronLinkService : Service
         // still being worked on rather than that it failed.
         if (CircleNeuronService.Asks is { } asks && CallerKeyOf(uid) is { } caller)
         {
+            //
+            // THE QUESTION, WITHOUT THE FACTS THE APP PUT IN FRONT OF IT (2026-12-16; Recalling.Question). This verb
+            // carries one string, so everything that looks at what was asked was given what the app remembers about the
+            // person along with it - a web search included.
+            var alone = CircleAI.Assistant.Recalling.Question(turn.Message);
             var admission = asks.Submit(new CircleAI.Assistant.Requests.AskSubmission(
                 caller, ClientRequestId: null, turn.SessionId ?? string.Empty,
-                CircleAI.Assistant.Requests.AskLane.Foreground, turn.Message, Agentic: turn.Agentic));
+                CircleAI.Assistant.Requests.AskLane.Foreground, turn.Message,
+                Question: string.Equals(alone, turn.Message, StringComparison.Ordinal) ? null : alone,
+                Agentic: turn.Agentic));
             if (!admission.Accepted || admission.Record is null)
                 return LinkTurnReply.Failure(admission.Refusal ?? CircleAI.Assistant.Requests.AskSentences.Busy);
 

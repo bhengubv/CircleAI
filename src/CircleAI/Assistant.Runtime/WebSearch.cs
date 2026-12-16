@@ -23,6 +23,14 @@
 // The parsing is therefore HTML scraping and will break when they change their
 // markup; the failure is reported plainly rather than silently returning nothing,
 // so a broken scrape looks like a broken scrape and not like a quiet model.
+//
+// A BOT CHECK IS NOT "NO RESULTS" (2026-12-14). Now and then DuckDuckGo answers the
+// HTML endpoint with its bot check instead of results: status 202, an anomaly-modal
+// and a challenge-form. Any 2xx was read as a results page, so the check parsed to
+// nothing and went out as 'No results found for "lions purr".' - on StarDust both
+// searches that day, and 2 of 8 from a PC, at random. The person was told the web
+// knew nothing. Now a check is tried once more after a moment, and a second check
+// is said for what it is.
 
 using System.Net;
 using System.Text;
@@ -45,6 +53,19 @@ public static class WebSearch
 
     /// <summary>Results worth reading aloud. More than this is a monologue.</summary>
     const int MaxResults = 3;
+
+    /// <summary>The longest a result's title or snippet is read, in characters.</summary>
+    const int LongestSnippet = 220;
+
+    /// <summary>How long to wait before asking again after a bot check.</summary>
+    /// <remarks>
+    /// The check comes and goes from one request to the next, so a moment is enough;
+    /// longer is time the person spends waiting on a watch that is already slow.
+    /// </remarks>
+    static readonly TimeSpan BotCheckPause = TimeSpan.FromSeconds(1);
+
+    /// <summary>What the tool says when the search service shows its bot check twice.</summary>
+    internal const string BotCheckTwice = "The search service took this search for a robot and showed a check instead of results. Try again in a moment.";
 
     static readonly HttpClient Http = CreateClient();
 
@@ -74,7 +95,16 @@ public static class WebSearch
     /// result goes straight to a language model. "Could not reach the internet" is
     /// something the model can relay to the person; an exception is not.
     /// </remarks>
-    public static async Task<string> SearchAsync(string query, CancellationToken ct = default)
+    public static Task<string> SearchAsync(string query, CancellationToken ct = default)
+        => SearchAsync(query, FetchAsync, BotCheckPause, ct);
+
+    /// <summary>
+    /// <see cref="SearchAsync(string, CancellationToken)"/> with the page fetched by
+    /// <paramref name="fetch"/>: the status and the page for a URL. Tests hand it pages.
+    /// </summary>
+    internal static async Task<string> SearchAsync(string query,
+        Func<string, CancellationToken, Task<(HttpStatusCode Status, string Html)>> fetch,
+        TimeSpan pauseAfterBotCheck, CancellationToken ct)
     {
         query = (query ?? string.Empty).Trim();
         if (query.Length == 0) return "No search query was given.";
@@ -82,22 +112,29 @@ public static class WebSearch
         try
         {
             var url = "https://html.duckduckgo.com/html/?q=" + Uri.EscapeDataString(query);
-            using var res = await Http.GetAsync(url, ct).ConfigureAwait(false);
+            for (var attempt = 1; ; attempt++)
+            {
+                var (status, html) = await fetch(url, ct).ConfigureAwait(false);
 
-            if (!res.IsSuccessStatusCode)
-                return $"The search service answered {(int)res.StatusCode}. Try again shortly.";
+                if ((int)status is < 200 or > 299)
+                    return $"The search service answered {(int)status}. Try again shortly.";
 
-            var html = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            var hits = Parse(html);
+                var hits = Parse(html);
+                if (hits.Count > 0)
+                {
+                    var sb = new StringBuilder();
+                    sb.Append("Web results for \"").Append(query).Append("\":\n");
+                    for (var i = 0; i < hits.Count && i < MaxResults; i++)
+                        sb.Append(i + 1).Append(". ").Append(hits[i]).Append('\n');
+                    return sb.ToString().TrimEnd();
+                }
 
-            if (hits.Count == 0)
-                return $"No results found for \"{query}\".";
+                if (!IsBotCheck(status, html))
+                    return $"No results found for \"{query}\".";
 
-            var sb = new StringBuilder();
-            sb.Append("Web results for \"").Append(query).Append("\":\n");
-            for (var i = 0; i < hits.Count && i < MaxResults; i++)
-                sb.Append(i + 1).Append(". ").Append(hits[i]).Append('\n');
-            return sb.ToString().TrimEnd();
+                if (attempt >= 2) return BotCheckTwice;
+                await Task.Delay(pauseAfterBotCheck, ct).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -114,6 +151,27 @@ public static class WebSearch
             return "The search failed — " + Innermost(ex);
         }
     }
+
+    static async Task<(HttpStatusCode Status, string Html)> FetchAsync(string url, CancellationToken ct)
+    {
+        using var res = await Http.GetAsync(url, ct).ConfigureAwait(false);
+        var html = res.IsSuccessStatusCode ? await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false) : string.Empty;
+        return (res.StatusCode, html);
+    }
+
+    /// <summary>
+    /// Whether a page with no results on it is the search service's bot check rather
+    /// than an empty results page.
+    /// </summary>
+    /// <remarks>
+    /// The status says it (202), and so does the page (its anomaly-modal and its
+    /// challenge-form), each in case the other changes. A page with results on it is
+    /// never asked: results are results, whatever came with them.
+    /// </remarks>
+    internal static bool IsBotCheck(HttpStatusCode status, string html)
+        => status == HttpStatusCode.Accepted
+           || html.Contains("anomaly-modal", StringComparison.OrdinalIgnoreCase)
+           || html.Contains("challenge-form", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Pulls titles and snippets out of the results page.
@@ -163,7 +221,12 @@ public static class WebSearch
         text = Regex.Replace(text, @"\s+", " ").Trim();
         // Long enough to be useful, short enough that three of them are not a
         // speech. This is read out loud, not skimmed.
-        return text.Length <= 220 ? text : text[..220].TrimEnd() + "…";
+        if (text.Length <= LongestSnippet) return text;
+
+        // ENDED BETWEEN TWO WORDS (2026-12-16). Cut at the character, a snippet on the P30 ended
+        // "questions about wildlife tha…" - which is what somebody listening would have heard.
+        var space = text.LastIndexOf(' ', LongestSnippet);
+        return text[..(space > LongestSnippet / 2 ? space : LongestSnippet)].TrimEnd(' ', ',', ';', ':', '(', '-', '—') + "…";
     }
 
     static string Innermost(Exception ex)

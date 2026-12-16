@@ -220,6 +220,17 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     private readonly int[] _turnEnd;
     private readonly int _thinkStart;
     private readonly int _thinkEnd;
+    private readonly int[] _handOver;   // what ends a thought its budget has closed, token by token (HandOver)
+
+    /// <summary>What a thought is told when its budget is spent, before it is closed.</summary>
+    /// <remarks>
+    /// A THOUGHT CUT OFF IS FINISHED IN THE ANSWER (the P30, 2026-12-16). The budget wrote a bare end of thought wherever it fell,
+    /// and the 2B went on with the sentence it had been thinking: "Correction: Actually, sentence 5 needs to be clearer... I will
+    /// output this.", and then the answer. This is the sentence the model's makers end a thought with when its budget is spent,
+    /// with the line breaks its own thoughts end on. It is written for the model alone: neither the thought nor the answer a
+    /// person is given has it.
+    /// </remarks>
+    internal const string HandOver = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
     private readonly float[] _logits;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly List<int> _history = []; // the tokens the state holds, in order
@@ -229,7 +240,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     private readonly string _modelIdentity;
     private ModelState _state;
     private int _disposed;
-    private long _readCost; // what one prompt token last took, in ticks; 0 until one was measured
+    private TokenCost? _readCost; // what one prompt token last took; null until one was measured
     private int _wanted;    // calls waiting for the engine, which a read in the gaps stands aside for
 
     // THE CONVERSATION THE BRAIN IS KEEPING: whose it is, and the tokens of its finished turns as they
@@ -248,6 +259,10 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     // A sibling file whose MTP head this trunk borrowed (AttachMtp): its bytes stay mapped while the head drafts, so it
     // lives as long as the generator. Null when the trunk's own file carries the head, or none was attached.
     private GgufFile? _mtpFile;
+
+    // The layers asked of the flash ahead of their turn, for a model that reads them where they lie in its file (one that
+    // does not pair); null where the layers are the model's own copy or a stream's, and off Linux.
+    private LayerReadAhead? _readAhead;
 
     // THE HEAD'S STORE BY SCRIPT, ON FLASH: null until it is written and checked, and where it is off; the
     // readers the device's flash takes at once; and the job that makes them, in the background at load.
@@ -365,6 +380,8 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         _turnEnd = tokenizer.TryGetSpecial("<|im_end|>", out var ended) ? [ended, .. tokenizer.Encode("\n", parseSpecial: false)] : [];
         _thinkStart = tokenizer.TryGetSpecial("<think>", out var start) ? start : -1;
         _thinkEnd = tokenizer.TryGetSpecial("</think>", out var end) ? end : -1;
+        _handOver = _thinkEnd < 0 ? [] :
+            [.. tokenizer.Encode(HandOver, parseSpecial: false), _thinkEnd, .. tokenizer.Encode("\n\n", parseSpecial: false)];
 
         // Inside a tool call a token counts by the text it writes: a control token writes none, and
         // a thinking token would turn the call into reasoning, so neither can carry a call on.
@@ -387,13 +404,19 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     public string? VisionTowerPath => _towerPath;
 
     /// <inheritdoc/>
-    public TimeSpan? ReadCost => Volatile.Read(ref _readCost) is > 0 and var ticks ? TimeSpan.FromTicks(ticks) : null;
+    public TimeSpan? ReadCost => Volatile.Read(ref _readCost)?.At(SpeedAllowed);
 
     /// <inheritdoc/>
-    public TimeSpan? WriteCost => Volatile.Read(ref _writeCost) is > 0 and var ticks ? TimeSpan.FromTicks(ticks) : null;
+    public TimeSpan? WriteCost => Volatile.Read(ref _writeCost)?.At(SpeedAllowed);
 
     // How long a token of an answer took to write, last measured over a reply long enough to measure (2026-12-12).
-    private long _writeCost;
+    private TokenCost? _writeCost;
+
+    /// <inheritdoc/>
+    public double? SpeedAllowed => SpeedAllowedForTest is { } test ? test() : CircleAI.Core.DeviceContext.SpeedAllowed(_pool.Threads);
+
+    /// <summary>What a test says the processor is allowed, in place of this machine's own.</summary>
+    internal Func<double?>? SpeedAllowedForTest { get; set; }
 
     /// <inheritdoc/>
     /// <remarks>Counted as a call would run it and changing nothing: what the state holds now, the primed start on disk included.</remarks>
@@ -696,6 +719,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             var threads = options.Threads > 0 ? options.Threads : OperatingSystem.IsAndroid() ? 3 : Math.Max(1, Environment.ProcessorCount - 1);
             var pool = new WorkerPool(threads);
             GgufFile? mtpFile = null;
+            LayerReadAhead? readAhead = null;
             try
             {
                 // A HEAD STORE THAT FITS THIS MODEL, KEPT FROM AN EARLIER LOAD: then the head is read from flash
@@ -712,6 +736,12 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                 var mix = ffn is null ? null : ExistingMixStore(ggufPath, file, options);
                 var model = LanguageModel.Load(file, pool, headFromStore: store is not null && LanguageModel.WouldPair(file), ffnFromStore: ffn is not null,
                     mixFromStore: mix is not null);
+                // THE LAYERS READ WHERE THEY LIE ARE ASKED OF THE FLASH AHEAD OF THEIR TURN (LayerReadAhead, 2026-12-15). A
+                // model that does not pair - the 32-bit kernels on StarDust, a PQ2_0 file - reads its layers through the
+                // mapping, and once they have left RAM they come back a 4 KB page fault at a time.
+                readAhead = model.Paired ? null : LayerReadAhead.For(file, model.Config.Layers);
+                model.ReadAhead = readAhead;
+                if (readAhead is not null) CircleLog.Info(Area, "the layers are read where they lie in the model's file: " + readAhead.Describe());
                 // A STREAMED TRUNK DRAFTS FOR ITSELF WITH ITS OWN MTP HEAD (line 662): the product's PTQ1_0 file carries no
                 // head, but its sibling PQ2_0-MTP file holds one over the SAME trunk (proven bit for bit) - so when a
                 // measurement asks for drafts and this file has no head, the head is read from beside it and attached. One
@@ -744,7 +774,11 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                 var template = JinjaTemplate.Parse(file["tokenizer.chat_template"].AsString());
                 var tower = FindTower(ggufPath, options.VisionTowerPath, file, model.Config);
                 var towerPath = tower?.Path;
-                var generator = new ManagedChatGenerator(ggufPath, file, pool, model, tokenizer, template, options, towerPath, tower?.Config) { _mtpFile = mtpFile };
+                var generator = new ManagedChatGenerator(ggufPath, file, pool, model, tokenizer, template, options, towerPath, tower?.Config)
+                {
+                    _mtpFile = mtpFile,
+                    _readAhead = readAhead,
+                };
                 var thinking = options.Thinking ? "on" : "off";
                 var memory = options.KvMode == CircleAI.Core.KvCompressionMode.Off ? "fp16" : $"{options.KvMode}, keys {options.KeyForm}";
                 var drafting = generator._speculator is { } s ? $", the MTP head drafting {s.Drafts} ahead" : model.HasMtp ? ", its MTP head unused" : "";
@@ -755,6 +789,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             }
             catch
             {
+                readAhead?.Dispose();
                 mtpFile?.Dispose();
                 pool.Dispose();
                 throw;
@@ -1073,6 +1108,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             LetFfnGo("the generator is going");
             Volatile.Read(ref _indexing)?.Dispose();
             _pool.Dispose();
+            _readAhead?.Dispose();
             _file.Dispose();
             _mtpFile?.Dispose();
             _towerFile?.Dispose();
@@ -1138,6 +1174,13 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         var sleptBefore = _pool.Sleeps;
         var (runsBefore, waitedBefore) = (_pool.Runs, _pool.Waited);
         var timing = options.Timing;
+
+        // WHY THIS PASS ENDED IS THIS PASS'S (2026-12-14). A tool turn's passes share one timing - the call, then the answer -
+        // and every pass kept the first one's end. On StarDust in the 3.9.3 check the answer ran to its length 47 tokens in,
+        // half a sentence, and went out as "eos" - the call's - so nothing cut it back to the sentence it had finished. Every
+        // other measure here is already the last pass's; now its end is too. A read ahead ends nothing and leaves it be.
+        if (timing is not null && !options.JustRead) timing.Finish = null;
+        LookAgainAtTheRoom();
         var thinking = ThinkingFor(options);
         var tools = options.Tools is { Count: > 0 } offered ? offered : null;
         var built = BuildPrompt(messages, tools, thinking, options.Effort);
@@ -1152,7 +1195,8 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         // is Wolverine's knob (S6), which caps the call's once it has tightened it - a reply that
         // thought its whole length away - and is the budget when a call names none.
         var thinkingBudget = thinking && _thinkEnd >= 0 ? Tighter(options.ThinkingBudget, _options.ThinkingBudget) : 0;
-        var maxTokens = Math.Min(PowerBudgetPolicy.Resolve(options.Budget, requested).MaxTokens + thinkingBudget, _state.Capacity - prompt.Count);
+        var maxTokens = Math.Min(PowerBudgetPolicy.Resolve(options.Budget, requested).MaxTokens + thinkingBudget,
+            _state.Capacity - prompt.Count - (thinkingBudget > 0 ? _handOver.Length : 0));
         var grammar = GrammarFor(tools);
         var lastTurn = _turnStart < 0 ? -1 : prompt.LastIndexOf(_turnStart);
         var primed = PrimedLength(messages, prompt);
@@ -1207,6 +1251,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
 
         Speculator? speculating = null; // the turn's drafting, for what it did when the turn is stopped
         var inPass = false;             // a pass of the prompt is under way: a stop now leaves the state part-read
+        ForwardTimes? readTimes = null; // where the prompt's reading went, once it is read: a stopped turn says it too
         try
         {
             // A STREAMED TRUNK KEEPS NO MARK, NO CONVERSATION COPY AND NO PRIMED START IN RAM. Each is a copy of every recurrent
@@ -1221,6 +1266,8 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             if (timing is not null) timing.KvPath = path;
             var reused = _history.Count;
             _model.TakeTimes(); // whatever an abandoned call left counted
+            _readAhead?.TakeCounts(); // and whatever was read ahead for it, or for the reading in the gaps
+            var allowedFirst = SpeedAllowed; // how fast the processor may run as this turn begins, for what it measures
 
             // HOW MUCH THERE IS TO READ, SAID BEFORE IT IS READ, AND HOW FAR IT HAS GOT AFTER EVERY PASS (2026-12-12): the
             // deadline counts reading as progress, and the ask says where it is. On StarDust a pass is twenty seconds.
@@ -1319,6 +1366,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             timing?.Reading(Math.Max(0, readTo - reused), Math.Max(0, readTo - reused));
             var prefilled = Stopwatch.GetTimestamp();
             var prefillTimes = _model.TakeTimes();
+            readTimes = prefillTimes;
             if (options.JustRead)
             {
                 var read = Stopwatch.GetElapsedTime(started, prefilled);
@@ -1326,7 +1374,9 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                 return new Outcome(string.Empty, null, prompt.Count, 0, FinishReason.Stop, read);
             }
 
-            if (prefillTimes.Tokens >= ReadMeasuredFrom) Volatile.Write(ref _readCost, (prefillTimes.Total / prefillTimes.Tokens).Ticks);
+            var allowedRead = SpeedAllowed;
+            if (prefillTimes.Tokens >= ReadMeasuredFrom)
+                Volatile.Write(ref _readCost, new TokenCost(prefillTimes.Total / prefillTimes.Tokens, TokenCost.Between(allowedFirst, allowedRead)));
 
             // A STREAMED TRUNK'S WORDS ARE DRAFTED BY THE SMALLER MODEL, which first catches up on what the trunk read - from
             // its primed start when the system turn is the same, so a new question costs it the question.
@@ -1345,6 +1395,8 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             var reasoning = OpensInThought(prompt, lastTurn);
             var thoughtTokens = 0;
             var closedByBudget = false;
+            var handingOver = new Queue<int>(); // the rest of what closes a thought whose budget is spent
+            var handedOver = 0;                 // how much of it has gone in: run like any token, and not of the reply
             var content = new StringBuilder();
             var thought = new StringBuilder();
             var stops = options.StopSequences?.Where(s => !string.IsNullOrEmpty(s)).Distinct(StringComparer.Ordinal).ToArray() ?? [];
@@ -1402,8 +1454,8 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
 
             // AN ANSWER WITH AN END ENDS ON A SENTENCE IT HAS FINISHED, BEFORE THAT END (2026-12-13; SentenceStop) - not mid-word
             // where the end found it. Until the answer has measured its own writing, what this brain last measured of it tells
-            // the time, else what the service remembers.
-            var ending = SentenceStop.For(options.AnswerBy, WriteCost ?? options.WriteCost);
+            // the time, else what the service remembers, at the speed the processor is allowed now.
+            var ending = SentenceStop.For(options.AnswerBy, WriteCost ?? TokenCost.Remembered(options.WriteCost, allowedRead));
 
             // ONE TOKEN OF THE REPLY from one position's logits: the tool call's form, the sampler, an
             // end of generation (not added), the text, a stop sequence, the length. True when the reply
@@ -1412,30 +1464,40 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             (int Token, bool End) Step(float[] logits)
             {
                 ct.ThrowIfCancellationRequested();
-                int token;
-                if (reasoning && thinkingBudget > 0 && thoughtTokens >= thinkingBudget)
+                int? closing = null;
+                if (reasoning && thinkingBudget > 0 && thoughtTokens >= thinkingBudget && handingOver.Count == 0)
                 {
-                    // THE BUDGET IS SPENT: the thought is closed for the model, with its own token,
-                    // and it answers from what it has thought so far.
-                    token = _thinkEnd;
+                    // THE BUDGET IS SPENT: the thought is handed over and closed for the model (HandOver), and it answers from what
+                    // it has thought so far. Once: a thought it opens after that has nothing left to spend, and is closed at once.
+                    if (closedByBudget) closing = _thinkEnd;
+                    else foreach (var last in _handOver) handingOver.Enqueue(last);
                     closedByBudget = true;
                 }
-                else
+                if (handingOver.TryDequeue(out var handed))
                 {
-                    // THIS POSITION'S LOGITS, the parameter: under speculative decoding they are the
-                    // verify pass's for this position, not the generator's own buffer.
-                    if (call is { } held)
+                    if (firstAt == 0) firstAt = Stopwatch.GetTimestamp();
+                    handedOver++;
+                    if (handed == _thinkEnd)
                     {
-                        var masked = grammar.Mask(logits, held, _callPiece, _endOfGeneration);
-                        if (masked == ToolCallGrammar.Masked.Overruled) overruled++;
-                        if (masked == ToolCallGrammar.Masked.Nothing)
-                        {
-                            CircleLog.Warn(Area, "no token can carry the tool call on; it is no longer held to its form");
-                            call = null;
-                        }
+                        Text(Decode(decoder, default, flush: true));
+                        reasoning = false;
                     }
-                    token = sampler.Sample(logits, generated);
+                    return (handed, false);
                 }
+
+                // THIS POSITION'S LOGITS, the parameter: under speculative decoding they are the
+                // verify pass's for this position, not the generator's own buffer.
+                if (call is { } held)
+                {
+                    var masked = grammar.Mask(logits, held, _callPiece, _endOfGeneration);
+                    if (masked == ToolCallGrammar.Masked.Overruled) overruled++;
+                    if (masked == ToolCallGrammar.Masked.Nothing)
+                    {
+                        CircleLog.Warn(Area, "no token can carry the tool call on; it is no longer held to its form");
+                        call = null;
+                    }
+                }
+                var token = closing ?? sampler.Sample(logits, generated);
                 if (firstAt == 0) firstAt = Stopwatch.GetTimestamp();
                 if (_endOfGeneration.Contains(token))
                 {
@@ -1470,7 +1532,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                     if (call is null && !reasoning && EndsWith(content, ToolCallGrammar.Opening))
                     {
                         call = grammar.Start;
-                        if (callAt == 0) (callAt, callTokens) = (Stopwatch.GetTimestamp(), generated.Count);
+                        if (callAt == 0) (callAt, callTokens) = (Stopwatch.GetTimestamp(), generated.Count + handedOver);
                     }
                     if (!reasoning && Release(final: false))
                     {
@@ -1509,29 +1571,33 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
 
             var done = Stopwatch.GetTimestamp();
             if (firstAt == 0) firstAt = done;
+            var allowedWriting = TokenCost.Between(allowedRead, SpeedAllowed); // what the processor was allowed while this was written
             if (timing is not null)
             {
                 timing.PrefillMs = (long)Stopwatch.GetElapsedTime(started, firstAt).TotalMilliseconds;
                 timing.DecodeMs = (long)Stopwatch.GetElapsedTime(firstAt, done).TotalMilliseconds;
                 timing.OutputTokens = generated.Count;
+                timing.SpeedAllowed = allowedWriting;
                 timing.Finish ??= finish == FinishReason.Length ? "length" : "eos";
             }
             var prefillMs = Stopwatch.GetElapsedTime(started, prefilled).TotalMilliseconds;
             var decodeSeconds = Stopwatch.GetElapsedTime(prefilled, done).TotalSeconds;
-            var rate = decodeSeconds > 0 ? generated.Count / decodeSeconds : 0;
+            var ran = generated.Count + handedOver; // the reply's tokens, and those that closed its thought: each a pass
+            var rate = decodeSeconds > 0 ? ran / decodeSeconds : 0;
 
             // HOW LONG A WORD OF AN ANSWER TAKES TO WRITE, FROM AN ANSWER'S WORDS AND NOT A TOOL CALL'S (2026-12-13). A call is
             // the same few markup tokens again and again, held to its form, and cheaper to write than words: on StarDust a call
             // went at 2.7 s a token and the answer after it at 4.0, which the call's measure had sized as if it were 2.7. What
             // came before a call measures; the call does not.
             var (wordTokens, wordSeconds) = callAt == 0
-                ? (generated.Count, decodeSeconds)
+                ? (ran, decodeSeconds)
                 : (callTokens, Stopwatch.GetElapsedTime(prefilled, callAt).TotalSeconds);
             if (wordTokens >= ReadMeasuredFrom * 2 && wordSeconds > 0)
-                Volatile.Write(ref _writeCost, TimeSpan.FromSeconds(wordSeconds / wordTokens).Ticks);
+                Volatile.Write(ref _writeCost, new TokenCost(TimeSpan.FromSeconds(wordSeconds / wordTokens), allowedWriting));
             var pictures = built.Images.Length == 0 ? "" : Invariant($" ({built.Images.Length} pictures, {built.Images.Sum(p => p.Count)} of them picture tokens)");
             CircleLog.Info(Area, Invariant($"{prompt.Count} prompt tokens{pictures}, {prompt.Count - reused} run ({path}) in {prefillMs:F0} ms; {generated.Count} tokens in {decodeSeconds * 1000:F0} ms ({rate:F2} tok/s); {finish}"));
             CircleLog.Info(Area, Invariant($"where the time went: prompt {prefillTimes}; reply {_model.TakeTimes()}; the {_pool.Threads - 1} workers slept {_pool.Sleeps - sleptBefore} times; {_pool.Runs - runsBefore} pieces of work, {(_pool.Waited - waitedBefore).TotalMilliseconds:F0} ms of them waiting for the slowest"));
+            if (ReadAheadSaid() is { } readAhead) CircleLog.Info(Area, "read ahead: " + readAhead);
             var (drafted, accepted) = speculator?.TakeCounts() ?? (0L, 0L);
             if (drafted > 0 && speculator == _speculator)
                 CircleLog.Info(Area, Invariant($"speculative: the trunk kept {accepted} of {drafted} tokens the MTP head drafted ({100.0 * accepted / drafted:F0}%); the head took {_model.TakeMtpTime().TotalMilliseconds:F0} ms"));
@@ -1561,6 +1627,14 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                 KeepPriming(prompt, primed);
             if (timing is not null) timing.Finish ??= "cancel";
             CircleLog.Info(Area, Invariant($"stopped after {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms with {_history.Count} tokens in the state, the prompt being {prompt.Count}"));
+
+            // AND WHERE ITS TIME WENT, AS A TURN THAT ENDED SAYS IT (2026-12-15). On StarDust the read-ahead's cold run hit its
+            // deadline while the answer read, and the line above was all there was: not whether the five minutes went to the
+            // products or to the flash. The pass the stop cut short is in the times; it is not counted as tokens.
+            var stoppedTimes = _model.TakeTimes();
+            var times = readTimes is { } read ? Invariant($"prompt {read}; reply {stoppedTimes}") : Invariant($"prompt {stoppedTimes}");
+            CircleLog.Info(Area, Invariant($"where the time went until it stopped: {times}; the {_pool.Threads - 1} workers slept {_pool.Sleeps - sleptBefore} times; {_pool.Runs - runsBefore} pieces of work, {(_pool.Waited - waitedBefore).TotalMilliseconds:F0} ms of them waiting for the slowest"));
+            if (ReadAheadSaid() is { } readAhead) CircleLog.Info(Area, "read ahead until it stopped: " + readAhead);
             if (speculating is not null && speculating == _drafting)
             {
                 // A STREAMED TRUNK'S TURN IS MOSTLY STOPPED BY ITS DEADLINE: what the drafts did is said here too.
@@ -1587,6 +1661,14 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             UsedFfn();
             KeepFired();
         }
+    }
+
+    // What the layers' read-ahead asked of the flash since it was last asked, for the turn's log; null when it asked nothing.
+    private string? ReadAheadSaid()
+    {
+        if (_readAhead is null) return null;
+        var (layers, bytes, asks, asking, passedOver) = _readAhead.TakeCounts();
+        return layers == 0 ? null : Invariant($"{layers} layers asked of the flash before their turn, {bytes / 1048576.0:F0} MB in {asks} asks that took {asking.TotalMilliseconds:F0} ms; {passedOver} passed over, the pass already past them");
     }
 
     /// <summary>
@@ -2990,6 +3072,26 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     {
         if (_stream is null) OpenLayers();
     }
+
+    // A STREAM OPENED WHILE THE PHONE WAS SHORT DOES NOT OUTLIVE THE SHORTAGE (2026-12-16). Whether the layers are held or
+    // read again for every token was decided when the stream opened, and stood for as long as turns kept coming. On the P30
+    // a question found 418 MB available, 78 MB too few for the 2B's layers, and the next one - with 868 MB there - was still
+    // answered out of the flash: 102 s for 41 tokens, where it writes 7 to 9 a second. Each turn looks again before it
+    // begins; a brain that never fits, the 27B, reads one line of /proc/meminfo and goes on streaming. Under the gate.
+    private void LookAgainAtTheRoom()
+    {
+        if (_stream is { Slots: > 0 } streaming
+            && AllFit(MemoryNow.AvailableBytes(), streaming.WarmBytes + streaming.StreamedBytes, streaming.Bytes))
+            LetFfnGo("every one of them fits in RAM now");
+    }
+
+    /// <summary>
+    /// Whether every layer (<paramref name="layers"/> bytes) fits in what the phone has <paramref name="available"/> and what
+    /// the open stream would give back (<paramref name="held"/>), with what is kept for the phone to spare; false where the
+    /// phone does not say what it has.
+    /// </summary>
+    internal static bool AllFit(long? available, long layers, long held) =>
+        available is { } room && layers + AllWarmReserve <= room + held;
 
     private void OpenLayers()
     {

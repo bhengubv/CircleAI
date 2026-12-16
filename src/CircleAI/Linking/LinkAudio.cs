@@ -24,7 +24,6 @@
 // and building streaming before anything needs it would be guessing at the shape.
 
 using System;
-using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -196,33 +195,13 @@ public static class LinkAudioLock
     /// <param name="wait">How long to wait for the person; <see cref="Wait"/> when null.</param>
     /// <param name="every">How often to ask again; <see cref="Every"/> when null.</param>
     /// <returns>The last reply: let through, refused for another reason, or still held when the wait ran out.</returns>
-    public static async Task<LinkAudioReply> OnceUnlockedAsync(
+    public static Task<LinkAudioReply> OnceUnlockedAsync(
         Func<CancellationToken, Task<LinkAudioReply>> attempt,
         Action<EgressDenial>? withheld,
         CancellationToken ct = default,
         TimeSpan? wait = null,
-        TimeSpan? every = null)
-    {
-        ArgumentNullException.ThrowIfNull(attempt);
-
-        var reply = await attempt(ct).ConfigureAwait(false);
-        if (reply.Ok) return reply;
-
-        var denial = EgressDenialCode.Parse(reply.Reason);
-        if (denial != EgressDenial.None) withheld?.Invoke(denial);
-        if (denial != EgressDenial.NeedsUnlock) return reply;
-
-        var waited = Stopwatch.StartNew();
-        var limit = wait ?? Wait;
-        var step = every ?? Every;
-        while (waited.Elapsed < limit)
-        {
-            await Task.Delay(step, ct).ConfigureAwait(false);
-            reply = await attempt(ct).ConfigureAwait(false);
-            if (reply.Ok || EgressDenialCode.Parse(reply.Reason) != EgressDenial.NeedsUnlock) break;
-        }
-        return reply;
-    }
+        TimeSpan? every = null) =>
+        LinkLock.OnceUnlockedAsync(attempt, static reply => (reply.Ok, reply.Reason), withheld, ct, wait, every);
 }
 
 /// <summary>Limits and checks for audio on the link.</summary>

@@ -101,6 +101,26 @@ public class ChatScreenTests : TestContext
     }
 
     [Fact]
+    public void An_open_chat_notices_the_brain_becoming_ready()
+    {
+        // IT ASKED ONCE, ON THE WAY IN. Somebody who opened this while the model was loading read
+        // "Getting ready" until they left and came back. Nothing here touches the screen after the
+        // first look - the brain becomes ready underneath it, as it does on a phone.
+        this.WireEverything();
+        Services.AddSingleton<IBrain>(new FakeBrain { ColdForAsks = 1 });
+
+        var chat = RenderComponent<Chat>();
+        chat.WaitForAssertion(() =>
+            Assert.Contains("Getting ready", chat.Find(".empty").TextContent));
+
+        // Longer than the three-second look, with room for a slow box.
+        chat.WaitForAssertion(
+            () => Assert.NotEmpty(chat.FindAll(".empty button.suggestion")),
+            TimeSpan.FromSeconds(12));
+        Assert.DoesNotContain("Getting ready", chat.Markup);
+    }
+
+    [Fact]
     public void A_ready_phone_is_given_something_to_press()
     {
         // THIS USED TO ASSERT "Ask it something", AND THE SCREEN WAS RIGHT TO

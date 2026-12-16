@@ -894,13 +894,14 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
     private const int SmallestLeanAnswer = 64;
 
     /// <summary>
-    /// How long a token of an answer takes <paramref name="modelId"/> to write on this device, as the answers it gave here
-    /// measured it (<see cref="BrainSpeed"/>); null when none has, or the memory will not say.
+    /// How long a token of an answer takes <paramref name="modelId"/> to write on this device at its processor's full speed, as
+    /// its last answer here measured it (<see cref="BrainSpeed.AtFullSpeedOf"/>); null when none has, or the memory will not
+    /// say. The brain puts the heat of the moment on it itself, so any heat it was measured in is taken off here.
     /// </summary>
     private static TimeSpan? WriteCostOf(string? modelId)
     {
         if (string.IsNullOrWhiteSpace(modelId)) return null;
-        try { return BrainSpeed.MeasuredOf(modelId!) is > 0 and var perSecond ? TimeSpan.FromSeconds(1 / perSecond) : null; }
+        try { return BrainSpeed.AtFullSpeedOf(modelId!) is > 0 and var perSecond ? TimeSpan.FromSeconds(1 / perSecond) : null; }
         catch { return null; }   // a memory that will not answer leaves the brain to its own measure
     }
 

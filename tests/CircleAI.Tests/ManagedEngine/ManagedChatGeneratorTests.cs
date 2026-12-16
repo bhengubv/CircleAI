@@ -217,6 +217,60 @@ public sealed class ManagedChatGeneratorTests(ManagedGeneratorFixture fixture, I
     }
 
     [Fact]
+    public async Task A_turn_stopped_before_its_end_says_where_its_time_went()
+    {
+        // STARDUST, THE READ-AHEAD'S COLD RUN (2026-12-15): the deadline stopped the answer while it read, and the log said
+        // how far it had got but not where its five minutes went - only a turn that ended said that. A stopped one says it too.
+        var g = Generator();
+        if (g is null) return;
+
+        var said = new List<string>();
+        using var sink = CircleAI.Core.Logging.CircleLog.AddSink(new EngineLines(said));
+        using var cancel = new CancellationTokenSource();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+        {
+            await foreach (var fragment in g.StreamFragmentsAsync(Greet, Greedy(32), cancel.Token)) cancel.Cancel();
+        });
+
+        string[] lines;
+        lock (said) lines = [.. said];
+        Assert.Contains(lines, l => l.StartsWith("where the time went until it stopped: prompt ", StringComparison.Ordinal)
+            && l.Contains("; reply ", StringComparison.Ordinal) && l.Contains("waiting for the slowest", StringComparison.Ordinal));
+    }
+
+    private sealed class EngineLines(List<string> said) : CircleAI.Core.Logging.ICircleLogSink
+    {
+        public void Write(in CircleAI.Core.Logging.CircleLogLine line)
+        {
+            if (line.Area == "Engine") lock (said) said.Add(line.Message);
+        }
+    }
+
+    [Fact]
+    public async Task Each_pass_on_one_timing_says_why_it_ended_not_why_the_pass_before_it_did()
+    {
+        // STARDUST, THE 3.9.3 CHECK (2026-12-13): a tool turn's passes share one timing - the call, then the answer - and the
+        // answer, cut at its length 47 tokens in, went out with the call's "eos", so nothing brought it back to the sentence
+        // it had finished. Four passes on one timing here, each ended its own way.
+        var g = Generator();
+        if (g is null) return;
+
+        var turn = new TurnTimingRecorder();
+        await g.GenerateAsync(Greet, Greedy(32, turn, stops: ["Qwen"]));
+        Assert.Equal("eos", turn.Finish);
+
+        var cut = await g.GenerateAsync(Greet, Greedy(2, turn));
+        output.WriteLine($"cut at its length: \"{cut}\", {turn.Finish}");
+        Assert.Equal("length", turn.Finish);
+
+        await foreach (var fragment in g.StreamFragmentsAsync(Greet, Greedy(32, turn))) break;
+        Assert.Equal("cancel", turn.Finish);
+
+        await g.GenerateAsync(Greet, Greedy(32, turn, stops: ["Qwen"]));
+        Assert.Equal("eos", turn.Finish);
+    }
+
+    [Fact]
     public async Task The_next_turn_reuses_the_first_and_a_saved_session_and_a_cold_start_answer_it_the_same()
     {
         var g = Generator();

@@ -189,13 +189,23 @@ public sealed class SelfModel
     }
 
     /// <summary>Records how fast a model answered here.</summary>
-    public void LearnSpeed(string modelId, double tokensPerSecond)
+    /// <param name="modelId">The model.</param>
+    /// <param name="tokensPerSecond">How fast it wrote.</param>
+    /// <param name="allowed">The share of its top speed the processor was allowed meanwhile; null when nothing said.</param>
+    /// <remarks>
+    /// WITH THE HEAT IT WAS MEASURED IN (2026-12-16). A hot device holds its processor back, and only the last answer's speed is
+    /// kept: StarDust's was written at 80% of its speed, kept as if it had been written at all of it, and the plan for the next
+    /// answer on the hot watch put the heat on it a second time (<see cref="CircleAI.Inference.BrainSpeed.AtFullSpeedOf"/>).
+    /// </remarks>
+    public void LearnSpeed(string modelId, double tokensPerSecond, double? allowed = null)
     {
         if (string.IsNullOrWhiteSpace(modelId) || tokensPerSecond <= 0) return;
+        var share = allowed is > 0 and <= 1 ? allowed : null;
 
         Update(modelId, was => was with
         {
             TokensPerSecond = tokensPerSecond,
+            SpeedAllowed = share,
             LastSeenUtc = DateTimeOffset.UtcNow,
         });
 
@@ -203,7 +213,8 @@ public sealed class SelfModel
         {
             Kind = AtomKind.Fact,
             Subject = SelfSubjects.ModelSpeed(modelId),
-            Text = Invariant($"{modelId}{SpeedSaid}{tokensPerSecond:F2}{SpeedUnit} on this device"),
+            Text = Invariant($"{modelId}{SpeedSaid}{tokensPerSecond:F2}{SpeedUnit} on this device")
+                   + (share < 0.995 ? Invariant($"{HeldSaid}{share * 100:F0}{HeldUnit}") : string.Empty),
         });
     }
 
@@ -217,20 +228,32 @@ public sealed class SelfModel
     private const string SpeedSaid = " answered at ";
     private const string SpeedUnit = " tokens a second";
 
+    // AND WHAT THE PROCESSOR WAS HELD TO, said after it only when it was held: the speed is planned by across launches, and one
+    // measured on a hot device is not a cool one's.
+    private const string HeldSaid = ", its processor held to ";
+    private const string HeldUnit = "% of its speed";
+
     /// <summary>The speed in a speed atom's words, or null when they hold none.</summary>
-    internal static double? SpeedIn(string? text)
+    internal static double? SpeedIn(string? text) => NumberIn(text, SpeedSaid, SpeedUnit);
+
+    // The number between two of a speed atom's phrases, or null when they are not there or hold none above nought.
+    private static double? NumberIn(string? text, string before, string after)
     {
         if (string.IsNullOrEmpty(text)) return null;
-        var from = text.LastIndexOf(SpeedSaid, StringComparison.Ordinal);
+        var from = text.LastIndexOf(before, StringComparison.Ordinal);
         if (from < 0) return null;
-        from += SpeedSaid.Length;
-        var to = text.IndexOf(SpeedUnit, from, StringComparison.Ordinal);
+        from += before.Length;
+        var to = text.IndexOf(after, from, StringComparison.Ordinal);
         if (to <= from) return null;
         return double.TryParse(text.AsSpan(from, to - from), System.Globalization.NumberStyles.Float,
-                   System.Globalization.CultureInfo.InvariantCulture, out var speed) && speed > 0
-            ? speed
+                   System.Globalization.CultureInfo.InvariantCulture, out var number) && number > 0
+            ? number
             : null;
     }
+
+    /// <summary>The share of its speed a speed atom's words say the processor was held to, or null when they say none.</summary>
+    internal static double? AllowedIn(string? text) =>
+        NumberIn(text, HeldSaid, HeldUnit) is { } percent && percent <= 100 ? percent / 100 : null;
 
     /// <summary>Records that a model loaded and worked, or did not.</summary>
     /// <remarks>
@@ -444,7 +467,7 @@ public sealed class SelfModel
                 if (atom.Subject!.Contains(":speed:", StringComparison.Ordinal))
                 {
                     if (SpeedIn(atom.Text) is not { } speed) continue;
-                    Update(id!, was => was with { TokensPerSecond = speed, LastSeenUtc = atom.RecordedAtUtc });
+                    Update(id!, was => was with { TokensPerSecond = speed, SpeedAllowed = AllowedIn(atom.Text), LastSeenUtc = atom.RecordedAtUtc });
                     counted++;
                 }
                 else if (atom.Subject!.Contains(":outcome:", StringComparison.Ordinal))

@@ -61,6 +61,8 @@ builder.Services.AddSingleton<IResidentAssistant, BrowserResidentAssistant>();
 // idle. Scoped rather than singleton: on the server head that is one per circuit,
 // and a singleton would show every visitor whoever spoke last.
 builder.Services.AddScoped<VoiceMark>();
+builder.Services.AddScoped<ChatThread>();   // the typed conversation, for as long as this tab is open
+builder.Services.AddScoped<TranscribedSoFar>();   // and what Transcribe has taken down
 
 // WHAT IS ACTUALLY WIRED, as opposed to what is offered. The setup census
 // counts downloads; this asks the runtime hooks and the real speech path

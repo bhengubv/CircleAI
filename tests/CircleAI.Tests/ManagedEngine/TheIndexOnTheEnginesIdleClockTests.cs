@@ -204,6 +204,52 @@ public sealed class TheIndexOnTheEnginesIdleClockTests : IDisposable
         return built!.Value;
     }
 
+    // ---- the layers are held wherever there is room for them, and the engine goes on looking ----
+
+    // THE P30, 2026-12-16: a question at 15:30 found the phone 78 MB short and its layers were read from flash for every
+    // token; the one at 15:32 found 868 MB, and nobody looked - 102 seconds for 41 tokens.
+    [Fact]
+    public async Task Layers_read_from_flash_while_the_phone_was_short_are_held_as_soon_as_it_is_not()
+    {
+        using var engine = Load();
+        Assert.True(engine.StoreWork is null || engine.StoreWork.Wait(TimeSpan.FromSeconds(60)), "the stores' start-up work did not finish in a minute");
+
+        var short1 = await engine.GenerateAsync(Hello, AFewWords);
+        var opened = Said("layers: 0 of", "was available").Length;
+        Assert.True(opened >= 1, "the layers were not read from flash to begin with");
+
+        // Still short: the stream that is open serves the next turn too.
+        var short2 = await engine.GenerateAsync(Hello, AFewWords);
+        Assert.Equal(opened, Said("layers: 0 of", "was available").Length);
+        Assert.Empty(Said("every one of them fits in RAM now"));
+
+        _memory = new PhoneMemory(900 * Mb, null, null);
+        var roomy = await engine.GenerateAsync(Hello, AFewWords);
+        Assert.Single(Said("layers let go (every one of them fits in RAM now)"));
+        Assert.Single(Said("layers: every one of", "900 MB was available"));
+
+        // Held now, they stay held: there is nothing to look again for.
+        await engine.GenerateAsync(Hello, AFewWords);
+        Assert.Single(Said("layers let go (every one of them fits in RAM now)"));
+
+        // And where the layers came from changes no word.
+        Assert.Equal(short1, short2);
+        Assert.Equal(short1, roomy);
+    }
+
+    [Theory]
+    [InlineData(418, 368, 32, false)]    // the P30 at 15:30 on 2026-12-16: 368 MB of layers, and 128 MB kept for the phone
+    [InlineData(868, 368, 32, true)]     // and two minutes later
+    [InlineData(464, 368, 32, true)]     // what the open stream gives back is room as well
+    [InlineData(463, 368, 32, false)]
+    [InlineData(1005, 6525, 206, false)] // the 27B never fits there, and goes on being streamed
+    public void The_layers_fit_where_the_phone_keeps_its_share(long available, long layers, long held, bool fit) =>
+        Assert.Equal(fit, ManagedChatGenerator.AllFit(available * Mb, layers * Mb, held * Mb));
+
+    [Fact]
+    public void A_phone_that_does_not_say_what_it_has_is_not_assumed_to_have_room() =>
+        Assert.False(ManagedChatGenerator.AllFit(null, 1, 1));
+
     // ---- "We queue the indexing for whenever the phone is idle - best at bedtime" ----
 
     // A model whose layers are read from flash has its index begun at load and built by the engine's own idle clock: at

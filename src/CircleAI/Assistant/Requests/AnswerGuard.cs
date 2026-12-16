@@ -12,6 +12,7 @@
 using System;
 using System.Linq;
 using System.Text.RegularExpressions;
+using CircleAI.Inference;
 
 namespace CircleAI.Assistant.Requests;
 
@@ -138,18 +139,31 @@ public static partial class AnswerGuard
     /// sentence sounds broken. So a CUT answer ends on its last whole sentence - a full
     /// stop, "!" or "?" followed by a space, never the point in "3.5" or the "2." of a
     /// list. With no whole sentence to end on, it is left as it is.
+    /// <para>
+    /// AND NOT INSIDE A QUOTE STILL OPEN (StarDust, the 3.9.3 check, 2026-12-13): in "...a
+    /// blog post titled "Do Lions Actually Purr? The..." the "?" is the title's, and an
+    /// answer ended there is given with its quote never closed. A whole sentence ends
+    /// outside every quote and bracket. With none, an answer whose quotes were all shut by
+    /// the cut is left as it is - "...titled "Do Lions Actually Purr? And Other
+    /// Questions," which suggests..." says more than the title cut short - and one cut
+    /// inside a quote ends on the last stop inside it, with what is open there closed.
+    /// </para>
     /// </remarks>
     public static string WholeSentences(string answer)
     {
         var text = answer.TrimEnd();
-        if (text.Length == 0 || ".!?\"')".Contains(text[^1])) return text;
-        for (var i = text.Length - 2; i > 0; i--)
+        if (text.Length == 0) return text;
+        var open = SentenceStop.StillOpen(text);
+        if (".!?\"')".Contains(text[^1]) && open.Length == 0) return text;
+        var inside = -1;   // the last stop inside a quote or a bracket
+        for (var i = text.Length - 1; i > 0; i--)
         {
-            if (text[i] is not ('.' or '!' or '?') || !char.IsWhiteSpace(text[i + 1])) continue;
+            if (text[i] is not ('.' or '!' or '?') || (i < text.Length - 1 && !char.IsWhiteSpace(text[i + 1]))) continue;
             if (text[i] == '.' && char.IsDigit(text[i - 1])) continue;   // "2." of a list, not a sentence end
-            return text[..(i + 1)];
+            if (SentenceStop.StillOpen(text.AsSpan(0, i + 1)).Length == 0) return text[..(i + 1)];
+            if (inside < 0) inside = i;
         }
-        return text;
+        return inside < 0 || open.Length == 0 ? text : text[..(inside + 1)] + SentenceStop.StillOpen(text.AsSpan(0, inside + 1));
     }
 
     // What a model says when it has not understood a word but answers anyway.

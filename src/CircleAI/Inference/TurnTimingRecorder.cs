@@ -25,6 +25,7 @@ public sealed class TurnTimingRecorder
     private int _outputTokens = -1;
     private string? _kvPath;
     private string? _finish;
+    private double _speedAllowed = double.NaN;
 
     /// <summary>Milliseconds spent composing the prompt (skills, memory, history).</summary>
     public long EnrichMs { get => Interlocked.Read(ref _enrichMs); set => Interlocked.Exchange(ref _enrichMs, value); }
@@ -46,9 +47,23 @@ public sealed class TurnTimingRecorder
 
     /// <summary>
     /// Why generation stopped: eos, length, time (on a finished sentence, the next not finishable by the answer's end), cancel,
-    /// error.
+    /// error. Each pass says its own: where passes share one timing (a tool turn's call and its answer), the last pass's.
     /// </summary>
     public string? Finish { get => Volatile.Read(ref _finish); set => Volatile.Write(ref _finish, value); }
+
+    /// <summary>
+    /// The share of its top speed the processor was allowed while the answer was written; null when nothing said. A hot device is
+    /// held back, and how fast it wrote then is not how fast it writes once it has cooled (TokenCost).
+    /// </summary>
+    public double? SpeedAllowed
+    {
+        get
+        {
+            var share = Volatile.Read(ref _speedAllowed);
+            return double.IsNaN(share) ? null : share;
+        }
+        set => Volatile.Write(ref _speedAllowed, value ?? double.NaN);
+    }
 
     // ── how far the turn has got ─────────────────────────────────────────────
     //

@@ -139,13 +139,19 @@ public sealed class HousekeepingBeforePullTests
         var render = speech.IndexOf("_voice.RenderAsync(", speak, StringComparison.Ordinal);
         Assert.True(speak >= 0 && wait1 > speak && render > wait1, "a voice can be pulled before housekeeping");
 
-        var listen = speech.IndexOf("private async Task<CircleAIListener?> ListenerAsync(", StringComparison.Ordinal);
-        var wait2  = speech.IndexOf("WaitForHousekeepingAsync(", listen, StringComparison.Ordinal);
-        var create = speech.IndexOf(".TryCreateAsync(", listen, StringComparison.Ordinal);
-        Assert.True(listen >= 0 && wait2 > listen && create > wait2, "the ears can be pulled before housekeeping");
+        // A voice made ready before anybody hears it (2026-12-13) fetches a missing one too.
+        var prepare = speech.IndexOf("public async Task<string?> PrepareVoiceAsync(", StringComparison.Ordinal);
+        var wait2   = speech.IndexOf("WaitForHousekeepingAsync(", prepare, StringComparison.Ordinal);
+        var fetch   = speech.IndexOf("CircleAITtsProbe.RunCataloguedAsync(", prepare, StringComparison.Ordinal);
+        Assert.True(prepare >= 0 && wait2 > prepare && fetch > wait2, "a voice can be made ready before housekeeping");
 
-        // And a person waiting on it is never held for ever.
-        Assert.Equal(2, System.Text.RegularExpressions.Regex.Matches(speech, @"atMost: TimeSpan\.FromSeconds\(30\)").Count);
+        var listen = speech.IndexOf("private async Task<CircleAIListener?> ListenerAsync(", StringComparison.Ordinal);
+        var wait3  = speech.IndexOf("WaitForHousekeepingAsync(", listen, StringComparison.Ordinal);
+        var create = speech.IndexOf(".TryCreateAsync(", listen, StringComparison.Ordinal);
+        Assert.True(listen >= 0 && wait3 > listen && create > wait3, "the ears can be pulled before housekeeping");
+
+        // And a person waiting on any of the three is never held for ever.
+        Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(speech, @"atMost: TimeSpan\.FromSeconds\(30\)").Count);
     }
 
     [Fact]

@@ -7,6 +7,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using CircleAI.Linking;
@@ -260,5 +262,121 @@ public class PersonGateTests
             null, stop.Token, every: TimeSpan.FromMilliseconds(5)));
 
         Assert.Equal(2, calls);   // not asked again after the stop
+    }
+
+    // ── the same way with the lock for every ask (LinkLock, 2026-12-15) ─────────
+    //
+    // THREE HELD REPLIES ASKED NOBODY FOR THE LOCK. A picture and a draft printed "Open Circle AI and
+    // confirm it's you to continue." inside Circle AI, with nothing to press; and an answer the service
+    // restarted under polled its held status for six minutes and said nothing.
+
+    private static readonly LinkTurnReply HeldAnswer =
+        LinkTurnReply.Failure(PersonGate.NotUnlocked, EgressDenialCode.Of(EgressDenial.NeedsUnlock));
+
+    [Fact]
+    public async Task An_answer_held_at_the_lock_asks_for_it_once_and_comes_through_once_it_is_passed()
+    {
+        var calls = 0;
+        var told = new List<EgressDenial>();
+
+        var reply = await LinkLock.OnceUnlockedAsync(
+            _ => Task.FromResult(++calls < 3 ? HeldAnswer : LinkTurnReply.Success("A cat on a wall.")),
+            static r => (r.Ok, r.Reason),
+            told.Add,
+            every: TimeSpan.FromMilliseconds(5));
+
+        Assert.Equal("A cat on a wall.", reply.Reply);
+        Assert.Equal(3, calls);
+        Assert.Equal(new[] { EgressDenial.NeedsUnlock }, told);
+    }
+
+    [Fact]
+    public async Task An_answer_refused_for_another_reason_comes_back_at_once()
+    {
+        var calls = 0;
+        var told = new List<EgressDenial>();
+        var off = LinkTurnReply.Failure("Seeing is switched off. Turn it on to ask about pictures.");
+
+        var reply = await LinkLock.OnceUnlockedAsync(
+            _ => { calls++; return Task.FromResult(off); }, static r => (r.Ok, r.Reason), told.Add);
+
+        Assert.Equal(1, calls);
+        Assert.Empty(told);
+        Assert.Same(off, reply);
+    }
+
+    // SOURCE-LEVEL FROM HERE, because LinkedBrain and CircleAiLinkClient need an Android binder and
+    // cannot be built off a phone - and what went wrong is the shape: a call that skipped the lock.
+
+    [Theory]
+    [InlineData("ask", "SubmitAsync")]
+    [InlineData("draft", "() => client.AskDurablyAsync(")]
+    [InlineData("picture", "() => client.AskAboutPictureAsync(")]
+    [InlineData("tools", "() => client.AskDurablyAsync(")]   // a question about the weather, the news or the battery
+    public void Every_ask_the_app_sends_goes_through_the_lock(string what, string call)
+    {
+        var brain = ClientCode("LinkedBrain.cs");
+
+        Assert.Contains($"await OnceUnlockedAsync(\"{what}\", {call}", brain);
+        Assert.DoesNotContain("await client.AskDurablyAsync(", brain);
+        Assert.DoesNotContain("await client.AskAboutPictureAsync(", brain);
+        Assert.DoesNotContain("client.AskAsync(", brain);        // the old blocking ask, which says neither what was asked nor waits
+    }
+
+    [Fact]
+    public void An_older_service_is_given_the_question_alone_when_it_may_search_the_web()
+    {
+        // It takes one string and searches for all of it, so what this app put in front of the question stays here.
+        var client = ClientCode("CircleAiLinkClient.cs");
+        Assert.Contains("var oneString = agentic && !string.IsNullOrWhiteSpace(question) ? question! : message;", client);
+        Assert.DoesNotContain("AskAsync(sessionId, message, agentic", client);
+    }
+
+    [Fact]
+    public void Turning_the_lock_down_is_not_answered_by_raising_it_again()
+    {
+        // On Android 10 the lock is a screen of its own, so closing it resumes the app, and the app raised it on every
+        // resume: on the P30 it could not be backed out of. The resume that is the lock closing is told apart first.
+        var dir = AppContext.BaseDirectory;
+        while (dir is not null && !File.Exists(Path.Combine(dir, "CircleAI.sln"))) dir = Path.GetDirectoryName(dir);
+        Assert.NotNull(dir);
+        var app = File.ReadAllText(Path.Combine(dir!, "samples", "CircleAI.Samples.Hybrid", "CircleAI.Samples.App", "Platforms", "Android", "MainActivity.cs"));
+
+        var resume = app.IndexOf("protected override void OnResume()", StringComparison.Ordinal);
+        var told = app.IndexOf("if (TurnedDownJustNow())", resume, StringComparison.Ordinal);
+        var raised = app.IndexOf("        EnsureUnlocked();", resume, StringComparison.Ordinal);
+        Assert.True(resume >= 0 && told > resume && raised > told, "the lock is raised before asking whether it was just turned down");
+
+        // AND NOBODY GETS IN BY TURNING IT DOWN: the app is left, unless they had already been let in.
+        Assert.Contains("if (System.Threading.Volatile.Read(ref _letIn) == 0) MoveTaskToBack(true);", app[told..raised]);
+    }
+
+    [Fact]
+    public void A_picture_refused_at_the_lock_says_it_was_the_lock()
+        => Assert.Contains("\"Circle AI could not take that picture.\", reply.Reason)", ClientCode("CircleAiLinkClient.cs"));
+
+    [Fact]
+    public void An_answer_held_while_it_is_being_followed_asks_for_the_lock()
+    {
+        var client = ClientCode("CircleAiLinkClient.cs");
+        var start = client.IndexOf("private async Task<LinkTurnReply> FollowAsync(", StringComparison.Ordinal);
+        var end = client.IndexOf("private async Task<T> TransactAsync<T>(", start, StringComparison.Ordinal);
+        Assert.True(start >= 0 && end > start, "FollowAsync has moved - this guard is pointing at nothing");
+
+        Assert.Contains("Withheld?.Invoke(denial);", client[start..end]);
+        Assert.Contains("_client.Withheld = denial => AnswerWithheld?.Invoke(denial);", ClientCode("LinkedBrain.cs"));
+    }
+
+    /// <summary>A client source file with its comment lines removed, so a guard cannot pass on a comment.</summary>
+    private static string ClientCode(string file)
+    {
+        var dir = AppContext.BaseDirectory;
+        while (dir is not null && !File.Exists(Path.Combine(dir, "CircleAI.sln"))) dir = Path.GetDirectoryName(dir);
+        Assert.NotNull(dir);
+
+        var path = Path.Combine(dir!, "src", "CircleAI", "Client", file);
+        Assert.True(File.Exists(path), path + " has moved - this guard is pointing at nothing");
+        return string.Join('\n', File.ReadAllLines(path)
+            .Where(line => !line.TrimStart().StartsWith("//", StringComparison.Ordinal)));
     }
 }

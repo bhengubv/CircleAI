@@ -88,6 +88,20 @@ public class MainActivity : MauiAppCompatActivity
         base.OnResume();
         CircleAI.Assistant.AppLifecycle.RaiseResumed();
         SubscribeToWithheld();
+
+        // THE LOCK CLOSING COMES BACK THROUGH HERE TOO, AND THAT IS NOT SOMEBODY OPENING THE APP (2026-12-16).
+        // On Android 10 the phone's own lock is a screen in front of this one, so turning it down resumed this
+        // activity a tenth of a second later - and this raised it again. On the P30 Back did nothing, however
+        // often it was pressed: the only way out was the Home button. Turned down, the app stays shut and is
+        // left, as any locked app is, and it asks again when it is next opened. Somebody who has already been
+        // let in is not put out: they stay where they were, and their answers stay held until they pass it.
+        // From Android 11 the lock is drawn over this screen, and closing it does not come through here.
+        if (TurnedDownJustNow())
+        {
+            if (System.Threading.Volatile.Read(ref _letIn) == 0) MoveTaskToBack(true);
+            return;
+        }
+
         EnsureUnlocked();
     }
 
@@ -105,7 +119,20 @@ public class MainActivity : MauiAppCompatActivity
     // service's own "set a screen lock" answer — there is nothing to prompt for, and
     // setup, the index build and every status poll are not egress and never wait on it.
     private static int _unlocked;     // 1 once the person has passed the lock this process
+    private static int _letIn;        // the same, and it stays 1 when the service wants them again
     private volatile bool _asking;    // a sheet is up on this Activity right now
+    private long _turnedDownAt = -1;  // when the last sheet was turned down, in SystemClock.ElapsedRealtime
+
+    /// <summary>Whether this resume is the lock closing after it was turned down, rather than somebody opening the app.</summary>
+    /// <remarks>
+    /// Asked once for each time it was turned down, and only for two seconds after: the P30 resumes
+    /// within a tenth of one, and a person who comes back later is asked again.
+    /// </remarks>
+    private bool TurnedDownJustNow()
+    {
+        var at = System.Threading.Interlocked.Exchange(ref _turnedDownAt, -1);
+        return at >= 0 && SystemClock.ElapsedRealtime() - at < 2000;
+    }
 
     private void EnsureUnlocked()
     {
@@ -136,6 +163,7 @@ public class MainActivity : MauiAppCompatActivity
 
             if (!outcome.Succeeded)
             {
+                System.Threading.Interlocked.Exchange(ref _turnedDownAt, SystemClock.ElapsedRealtime());
                 Android.Util.Log.Info("CircleAI.Lock",
                     "device-lock challenge not passed: " + (outcome.FailureReason ?? "declined"));
                 return;
@@ -145,6 +173,7 @@ public class MainActivity : MauiAppCompatActivity
             if (reply.Ok)
             {
                 System.Threading.Volatile.Write(ref _unlocked, 1);
+                System.Threading.Volatile.Write(ref _letIn, 1);
                 Android.Util.Log.Info("CircleAI.Lock",
                     "the person passed the device lock; the brain's answers are open this session");
             }

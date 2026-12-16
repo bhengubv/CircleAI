@@ -61,10 +61,24 @@ public class WolverineTests : TestContext
         var cut = RenderComponent<Wolverine>();
 
         // Without opening either tab, both counts are visible on the tab row.
-        var waiting = cut.FindAll("button.tab").First(b => b.TextContent.Contains("Waiting", StringComparison.Ordinal));
-        var healed = cut.FindAll("button.tab").First(b => b.TextContent.Contains("Healed", StringComparison.Ordinal));
-        Assert.Contains("1", waiting.TextContent);
-        Assert.Contains("1", healed.TextContent);
+        //
+        // THE WHOLE LABEL, NOT A PIECE OF IT (2026-12-16). This asked whether each tab held its name and a "1", and
+        // "Waiting@if (_needsYou.Count > 0) { 1 }" holds both: that is what the tab said on the P30, with every
+        // test here green.
+        var labels = cut.FindAll("button.tab")
+            .Select(b => string.Join(' ', b.TextContent.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
+        Assert.Equal(["Health", "Waiting 1", "Healed 1", "Autonomy"], labels);
+        Assert.Equal(2, cut.FindAll("button.tab .pill").Count);
+    }
+
+    [Fact]
+    public void A_tab_with_nothing_on_it_carries_no_count()
+    {
+        Wire(new FakeHealingView());
+
+        var labels = RenderComponent<Wolverine>().FindAll("button.tab").Select(b => b.TextContent.Trim());
+
+        Assert.Equal(["Health", "Waiting", "Healed", "Autonomy"], labels);
     }
 
     [Fact]
@@ -153,5 +167,47 @@ public class WolverineTests : TestContext
         cut.Find("button.check").Click();
 
         Assert.Equal(1, view.SelfChecks);
+    }
+
+    // ON THE P30 ON 2026-12-16 THE BRAIN TOOK 42 SECONDS OVER IT, and until then nothing on the screen had moved.
+    [Theory]
+    [InlineData(1, 0, "Checked. It fixed this one itself.")]
+    [InlineData(0, 1, "Checked. It left this one for you, under Waiting.")]
+    [InlineData(0, 0, "Checked.")]
+    public void The_self_check_says_it_is_running_and_then_what_came_of_it(int healed, int needsYou, string said)
+    {
+        var brain = new TaskCompletionSource();
+        var view = Wire(new FakeHealingView
+        {
+            Health = new HealthSummary(4, 3, 8, DateTimeOffset.UtcNow, AutonomyLevel.AutoFixSafe),
+            SelfCheckTakes = () => brain.Task,
+        });
+        var cut = RenderComponent<Wolverine>();
+        Assert.Equal("Run a self-heal check", cut.Find("button.check").TextContent.Trim());
+
+        cut.Find("button.check").Click();
+
+        Assert.Equal("Checking…", cut.Find("button.check").TextContent.Trim());
+        Assert.True(cut.Find("button.check").HasAttribute("disabled"));   // a second press is not a second check
+        Assert.Empty(cut.FindAll(".check-said"));
+
+        view.Health = view.Health with { Healed = 3 + healed, NeedsYou = 8 + needsYou };
+        brain.SetResult();
+
+        cut.WaitForAssertion(() => Assert.Equal(said, cut.Find(".check-said").TextContent.Trim()));
+        Assert.Equal("Run a self-heal check", cut.Find("button.check").TextContent.Trim());
+        Assert.False(cut.Find("button.check").HasAttribute("disabled"));
+    }
+
+    [Fact]
+    public void A_self_check_the_service_refused_says_so_and_can_be_tried_again()
+    {
+        Wire(new FakeHealingView { SelfCheckTakes = () => throw new InvalidOperationException("Circle AI is not reachable.") });
+        var cut = RenderComponent<Wolverine>();
+
+        cut.Find("button.check").Click();
+
+        Assert.Equal("The check did not finish. Try it again.", cut.Find(".check-said").TextContent.Trim());
+        Assert.False(cut.Find("button.check").HasAttribute("disabled"));
     }
 }

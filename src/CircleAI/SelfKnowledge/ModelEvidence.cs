@@ -55,6 +55,12 @@ public sealed record ModelEvidence(
     int Failures = 0,
     DateTimeOffset? LastSeenUtc = null)
 {
+    /// <summary>
+    /// The share of its top speed the processor was allowed while <see cref="TokensPerSecond"/> was measured; null when
+    /// nothing said, as of a speed remembered from before this was noted.
+    /// </summary>
+    public double? SpeedAllowed { get; init; }
+
     /// <summary>Whether anything here was actually observed, as opposed to defaulted.</summary>
     public bool IsEmpty => ResidentGb is null && TokensPerSecond is null && Loads == 0 && Failures == 0;
 

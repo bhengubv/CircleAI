@@ -209,10 +209,7 @@ public sealed record DeviceContext(
             {
                 var name = Path.GetFileName(dir);
                 if (name.Length <= 3 || !name[3..].All(char.IsDigit)) continue;
-                var file = Path.Combine(dir, "cpufreq", "cpuinfo_max_freq");
-                if (!File.Exists(file)) continue;
-                if (long.TryParse(File.ReadAllText(file).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var khz) && khz > 0)
-                    tops.Add(khz);
+                if (Khz(dir, "cpuinfo_max_freq") is { } khz) tops.Add(khz);
             }
 
             if (tops.Count == 0) return (logical, 0);
@@ -224,6 +221,50 @@ public sealed record DeviceContext(
         {
             return (logical, 0);
         }
+    }
+
+    /// <summary>
+    /// How fast the processor may run now, as a share of its top speed, for work on its <paramref name="threads"/> fastest
+    /// cores (0: all of them): 1 when nothing holds it back, less when heat does, null where the kernel does not say.
+    /// </summary>
+    /// <remarks>
+    /// THE CEILING, NOT THE CLOCK. What a core runs at this instant falls whenever it waits; its ceiling is what a heat step
+    /// lowers. On StarDust on 2026-12-16 it stood at 1709 MHz until the watch called itself "Serious", at 42.3 C, then at 1363,
+    /// and a token of an answer took 3.25 s to write where it had taken 2.61: the same share.
+    /// </remarks>
+    public static double? SpeedAllowed(int threads) => SpeedAllowed(CpuRoot, threads);
+
+    internal static double? SpeedAllowed(string root, int threads)
+    {
+        try
+        {
+            if (!Directory.Exists(root)) return null;
+
+            var cores = new List<(long Top, long Now)>();
+            foreach (var dir in Directory.EnumerateDirectories(root, "cpu*"))
+            {
+                var name = Path.GetFileName(dir);
+                if (name.Length <= 3 || !name[3..].All(char.IsDigit)) continue;
+                if (Khz(dir, "cpuinfo_max_freq") is { } top && Khz(dir, "scaling_max_freq") is { } now)
+                    cores.Add((top, Math.Min(now, top)));
+            }
+            if (cores.Count == 0) return null;
+
+            var used = cores.OrderByDescending(c => c.Top).Take(threads > 0 ? threads : cores.Count).ToList();
+            return (double)used.Sum(c => c.Now) / used.Sum(c => c.Top);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // One of a core's frequencies, in kHz; null where the kernel does not say.
+    private static long? Khz(string core, string name)
+    {
+        var file = Path.Combine(core, "cpufreq", name);
+        if (!File.Exists(file)) return null;
+        return long.TryParse(File.ReadAllText(file).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var khz) && khz > 0 ? khz : null;
     }
 
     private static FormFactor FromTier(DeviceTier tier) => tier switch

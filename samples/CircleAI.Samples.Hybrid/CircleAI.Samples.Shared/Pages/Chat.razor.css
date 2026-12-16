@@ -24,15 +24,34 @@
     padding: 8px 18px;
 }
 
+/*
+    THE NEWEST TURN STAYS IN VIEW, WITH NO SCRIPT TO DO IT (2026-12-16).
+
+    This said it kept the newest turn in view and only set scroll-behavior, which moves
+    nothing. On the P30, once the turns were taller than the space for them, a question
+    and its answer arrived below the bottom edge: somebody pressed Send and the screen
+    did not change at all.
+
+    A scrolling box whose column runs backwards is measured from its BOTTOM end, so that
+    is where it opens and where it stays while the text under it grows - and it leaves
+    somebody alone who has scrolled up to read. It holds one child, the conversation in
+    its own order, which fills the space when it is short so the empty screen still
+    centres.
+*/
 .turns {
     display: flex;
-    flex-direction: column;
+    flex-direction: column-reverse;
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
     padding: 8px 12px 12px;
-    /* Keeps the newest turn in view as the reply streams in. */
-    scroll-behavior: smooth;
+}
+
+.turns-in {
+    display: flex;
+    flex-direction: column;
+    flex: 1 0 auto;
+    min-width: 0;
 }
 
 /*
@@ -70,6 +89,37 @@
     color: var(--ink-soft);
     max-width: 20rem;
 }
+
+/*
+    THE THREE EXAMPLES, DRESSED (2026-12-16). They had no rules here at all, so the first
+    thing this screen offers anybody was three of the browser's own grey buttons, touching.
+    Outlined and round like the other quiet buttons on this screen; Send stays the one
+    solid blue.
+*/
+.suggestions {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+    max-width: 21rem;
+}
+
+.suggestion {
+    font: inherit;
+    font-size: 15px;
+    font-weight: 600;
+    /* 44px: the smallest target most people can hit reliably. */
+    min-height: 2.75rem;
+    padding: 8px 18px;
+    color: var(--brand-blue);
+    background: transparent;
+    border: 1px solid var(--brand-blue);
+    border-radius: 999px;
+    cursor: pointer;
+}
+
+.suggestion:active { background: var(--press); }
+.suggestion:disabled { opacity: 0.45; cursor: default; }
 
 /*
     What the tile was carrying, kept visible while it cannot be sent. Quiet, and
@@ -362,8 +412,13 @@
     are the floor answering now; this card is the deep writing something to keep. Dashed to
     match its button, and scrollable because a document is longer than a reply. It sits
     above the composer so the box, and the floor, stay reachable while it fills in.
+
+    IT KEEPS ITS HEIGHT (2026-12-16). A box that scrolls may be squeezed to nothing by its neighbours, and
+    a long conversation is a tall one: on the P30 the letter somebody had asked for was there, behind a
+    card one line high. The conversation gives way instead - it scrolls as well, and has the room.
 */
 .draft-card {
+    flex: none;
     margin: 0 12px 8px;
     padding: 11px 13px;
     background: var(--surface);

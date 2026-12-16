@@ -76,6 +76,12 @@ public class EveryPageRendersTests : TestContext
         });
 
         Assert.NotNull(cut.Markup);
+
+        // AND IT SHOWS NOBODY THE CODE IT IS MADE OF. Straight after a letter Razor takes "@if" for the middle of an
+        // e-mail address and prints it, which compiles, renders and passed here: two of Wolverine's tabs read
+        // "Waiting@if (_needsYou.Count > 0) { 7 }" on the P30 (2026-12-16).
+        foreach (var code in new[] { "@if", "@else", "@foreach", "@for ", "@switch", "@code", "@onclick" })
+            Assert.DoesNotContain(code, cut.Markup, StringComparison.Ordinal);
     }
 
     [Fact]

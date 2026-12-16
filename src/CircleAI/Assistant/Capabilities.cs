@@ -148,7 +148,7 @@ public static class Capabilities
             // src/CircleAI.Languages
             new("Languages", "🌐", "Help me with a language", "languages"),
             // src/CircleAI.Languages.Translation
-            new("Interpret", "🔤", "Interpret between two languages", "interpret"),
+            new("Interpret", "🔤", "Interpret between two languages", "translate"),
             // src/CircleAI.Research
             new("Research", "🔎", "Help me research something"),
             // src/CircleAI.CodeAgent
@@ -166,7 +166,7 @@ public static class Capabilities
             // src/CircleAI.Visualization
             new("Show me", "🖼", "Draw me a picture of this"),
             // src/CircleAI.Vision
-            new("Read a picture", "📷", "Look at a picture and tell me what it says", "chat"),
+            new("Read a picture", "📷", "Look at a picture and tell me what it says", "seeing"),
             // src/CircleAI.Search
             new("Look it up", "🔍", "Look something up for me"),
             // src/CircleAI.Creative

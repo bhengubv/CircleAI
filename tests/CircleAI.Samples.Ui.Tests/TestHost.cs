@@ -18,7 +18,7 @@ namespace CircleAI.Samples.Ui.Tests;
 /// <summary>A healing view that answers with whatever the test put in it.</summary>
 internal sealed class FakeHealingView : IHealingView
 {
-    public HealthSummary Health { get; init; } = new(0, 0, 0, null, AutonomyLevel.AutoFixSafe);
+    public HealthSummary Health { get; set; } = new(0, 0, 0, null, AutonomyLevel.AutoFixSafe);
     public IReadOnlyList<HealingItem> Healed { get; init; } = [];
     public IReadOnlyList<HealingItem> NeedsYou { get; init; } = [];
 
@@ -40,8 +40,16 @@ internal sealed class FakeHealingView : IHealingView
 
     /// <summary>How many times a self-check was run, so a test can assert it.</summary>
     public int SelfChecks { get; private set; }
-    public Task RunSelfCheckAsync(CancellationToken ct = default)
-    { SelfChecks++; Changed?.Invoke(); return Task.CompletedTask; }
+
+    /// <summary>What a check waits for, the way a real one waits for the brain; done at once unless a test says.</summary>
+    public Func<Task>? SelfCheckTakes { get; set; }
+
+    public async Task RunSelfCheckAsync(CancellationToken ct = default)
+    {
+        SelfChecks++;
+        if (SelfCheckTakes is { } takes) await takes();
+        Changed?.Invoke();
+    }
 }
 
 internal sealed class FakeCareer : ICareerInterview

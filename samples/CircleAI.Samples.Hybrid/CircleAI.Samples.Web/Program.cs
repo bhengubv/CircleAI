@@ -72,6 +72,13 @@ builder.Services.AddSingleton<IResidentAssistant, BrowserResidentAssistant>();
 // and a singleton would show every visitor whoever spoke last.
 builder.Services.AddScoped<VoiceMark>();
 
+// The typed conversation (ChatThread). SCOPED HERE AND NEVER SHARED: this process draws pages for many
+// people, and one thread between them would show each of them the others' questions.
+builder.Services.AddScoped<ChatThread>();
+
+// And what Transcribe has taken down, scoped for the same reason.
+builder.Services.AddScoped<TranscribedSoFar>();
+
 // WHAT IS ACTUALLY WIRED, as opposed to what is offered. The setup census
 // counts downloads; this asks the runtime hooks and the real speech path
 // whether they work. Scoped, because it holds no state worth sharing.

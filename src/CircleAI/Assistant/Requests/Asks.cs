@@ -139,6 +139,13 @@ public sealed record TurnTiming(
     /// <summary>Nothing measured.</summary>
     public static TurnTiming None { get; } = new();
 
+    /// <summary>
+    /// The share of its top speed the processor was allowed while the answer was written; null when nothing said. A hot device
+    /// is held back, so how fast it wrote is remembered with this (SelfModel.LearnSpeed). It goes between the service's own two
+    /// processes only: it is not stored with the ask, and the caller is not told it.
+    /// </summary>
+    public double? SpeedAllowed { get; init; }
+
     /// <summary>Prompt processing speed, tokens per second, when both parts were measured.</summary>
     public double? PrefillTokensPerSecond => PrefillMs > 0 && PromptTokens > 0 ? PromptTokens * 1000.0 / PrefillMs : null;
 

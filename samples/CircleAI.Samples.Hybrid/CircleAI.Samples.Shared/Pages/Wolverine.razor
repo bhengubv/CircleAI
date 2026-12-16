@@ -24,11 +24,16 @@
                 @onclick="() => _tab = Tab.Health">Health</button>
         <button class="tab @(_tab == Tab.Waiting ? "tab-on" : null)" role="tab"
                 @onclick="() => _tab = Tab.Waiting">
-            Waiting@if (_needsYou.Count > 0) { <span class="pill">@_needsYou.Count</span> }
+            @* ON ITS OWN LINE. Straight after a letter, Razor reads "@if" as the middle of an e-mail
+               address and prints it: on the P30 this tab said "Waiting@if (_needsYou.Count > 0) { 7 }",
+               which also pushed the Autonomy tab off the side of the screen (2026-12-16). *@
+            Waiting
+            @if (_needsYou.Count > 0) { <span class="pill">@_needsYou.Count</span> }
         </button>
         <button class="tab @(_tab == Tab.Healed ? "tab-on" : null)" role="tab"
                 @onclick="() => _tab = Tab.Healed">
-            Healed@if (_healed.Count > 0) { <span class="pill">@_healed.Count</span> }
+            Healed
+            @if (_healed.Count > 0) { <span class="pill">@_healed.Count</span> }
         </button>
         <button class="tab @(_tab == Tab.Autonomy ? "tab-on" : null)" role="tab"
                 @onclick="() => _tab = Tab.Autonomy">Autonomy</button>
@@ -57,7 +62,13 @@
 
         @* See it work without waiting for a real failure: runs one sample failure
            through the real loop, end to end. *@
-        <button class="check" @onclick="SelfCheck">Run a self-heal check</button>
+        <button class="check" @onclick="SelfCheck" disabled="@_checking">
+            @(_checking ? "Checking…" : "Run a self-heal check")
+        </button>
+        @if (_checked is { } said)
+        {
+            <p class="muted check-said" role="status">@said</p>
+        }
     }
 
     @* WAITING — the "reaches a human" list. *@
@@ -174,7 +185,32 @@
 
     async Task Handled(string id) => await View.MarkHandledAsync(id);
 
-    async Task SelfCheck() => await View.RunSelfCheckAsync();
+    bool _checking;
+    string? _checked;
+
+    // IT SAYS IT IS CHECKING, AND WHAT CAME OF IT (2026-12-16). The check asks the brain, and on the P30 that took 42
+    // seconds in which nothing on this screen moved: somebody pressed the button and it looked broken.
+    async Task SelfCheck()
+    {
+        var before = _health;
+        (_checking, _checked) = (true, null);
+        try
+        {
+            await View.RunSelfCheckAsync();
+            await Load();
+            _checked = _health.Healed > before.Healed ? "Checked. It fixed this one itself."
+                : _health.NeedsYou > before.NeedsYou ? "Checked. It left this one for you, under Waiting."
+                : "Checked.";
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _checked = "The check did not finish. Try it again.";
+        }
+        finally
+        {
+            _checking = false;
+        }
+    }
 
     string LastHealedLine =>
         _health.LastHealed is { } t ? $"Last healed {Ago(t)}." : "Nothing healed yet.";

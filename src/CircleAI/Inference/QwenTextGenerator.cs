@@ -973,6 +973,11 @@ public sealed class QwenTextGenerator : IChatGenerator
             : DefaultStopSequences);
         var includeReasoning = options.IncludeReasoning;
         var timing = options.Timing;
+
+        // WHY THIS PASS ENDED IS THIS PASS'S (2026-12-14), as in the C# engine (ManagedChatGenerator.Run): a tool turn's passes
+        // share one timing, and the end the call's pass recorded was kept for the answer's, so an answer cut at its length went
+        // out as finished and was never brought back to its last whole sentence.
+        if (timing is not null) timing.Finish = null;
         long nativeStart = 0;
 
         var work = Task.Run(async () =>

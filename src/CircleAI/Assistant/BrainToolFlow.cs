@@ -134,7 +134,9 @@ public static class BrainToolFlow
         var watch = new StringBuilder();
         var calling = false;
 
-        await brain.AskAsync(asked, fragment =>
+        // THE QUESTION GOES WITH THE PROMPT, as it does on the tool path above: what is put in front of
+        // it is for the model to read, not for anything that looks at what was asked.
+        await brain.AskAsync(asked, question, fragment =>
         {
             // NOTHING AFTER THE CALL BEGINS IS SHOWN OR SPOKEN. What is already
             // out has been seen or heard and cannot be taken back, which is why
@@ -158,7 +160,7 @@ public static class BrainToolFlow
 
         // THE SECOND PASS. The streamed answer was a tool call and is void; the
         // executor runs the call, feeds the result back, and answers from it.
-        var tooled = await brain.AskWithToolsAsync(asked, ct).ConfigureAwait(false);
+        var tooled = await brain.AskWithToolsAsync(asked, question, ct).ConfigureAwait(false);
 
         // EMPTY MEANS THIS HEAD HAS NO TOOLS WIRED (the interface documents that a
         // head may return the empty string). Replacing a real streamed answer with

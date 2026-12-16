@@ -238,4 +238,38 @@ public sealed class ManagedToolCallTests(ManagedGeneratorFixture fixture, ITestO
         Assert.DoesNotContain("</think>", thought.Text);
         Assert.True(thought.TokensOut <= answerTokens + budget + 1);
     }
+
+    // THE P30, 2026-12-16: "Explain in five sentences how a rainbow forms" was answered with the end of its own working-out -
+    // "Correction: Actually, sentence 5 needs to be clearer... I will output this." - and then the answer. Its thought had been
+    // closed mid-sentence, wherever the budget fell, and the 2B finished the sentence in the answer. Cut off here, at 120 tokens,
+    // the answer was nothing else: "Sentence 3: ... *Critique:* Sentence 2 is a bit repetitive of Sentence 1."
+    [Fact]
+    public async Task A_thought_its_budget_cuts_off_is_not_finished_in_the_answer()
+    {
+        var g = Generator();
+        if (g is null) return;
+        ChatMessage[] asked =
+        [
+            new("system", "You are Circle AI, an assistant on this phone - not a person. If you are not sure of a fact, say so instead of guessing. "
+                + "If a message is garbled, ask briefly what they meant. Otherwise answer the question directly, in one or two short, plain sentences."),
+            new("user", "Explain in five sentences how a rainbow forms"),
+        ];
+
+        var said = await g.GenerateResponseAsync(asked, new GenerationOptions
+        {
+            Temperature = 0, MaxTokens = 120, Budget = PowerBudget.None, IncludeReasoning = true,
+            Effort = ReasoningEffort.Medium, ThinkingBudget = 120,
+        });
+        output.WriteLine($"thought: {said.ReasoningContent}");
+        output.WriteLine($"answer: {said.Text}");
+
+        Assert.Contains("rainbow", said.Text, StringComparison.OrdinalIgnoreCase);
+        foreach (var working in new[] { "**", "Sentence 2", "Sentence 3", "Critique", "Draft", "Reviewing" })
+            Assert.DoesNotContain(working, said.Text, StringComparison.Ordinal);
+
+        // What the thought was told as it was closed is the model's alone, and no part of the reply's length.
+        Assert.DoesNotContain("limited time", said.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("limited time", said.ReasoningContent ?? string.Empty, StringComparison.Ordinal);
+        Assert.True(said.TokensOut <= 120 + 120);
+    }
 }

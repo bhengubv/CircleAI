@@ -133,6 +133,14 @@
     bool _listening;
     bool _draining;
 
+    /// <summary>The half a translation is on its way to; null when none is.</summary>
+    /// <remarks>
+    /// The dots were drawn only on a half with nothing on it yet, so from the second sentence on
+    /// the half being translated for showed the last one, and nothing said another was coming -
+    /// about five seconds of it on the P30 (2026-12-16).
+    /// </remarks>
+    Side? _waitingFor;
+
     /// <summary>True while the phone is talking, so it does not record itself.</summary>
     bool _speaking;
 
@@ -211,7 +219,7 @@
             var outcome = await Voice.SpeakAsync(tag, progress);
             _fetch = outcome.Spoke ? null : $"No {name} voice: {outcome.Detail}";
         }
-        catch (Exception ex) { _fetch = Plain(ex); }
+        catch (Exception ex) { _fetch = Trouble.Say(ex); }
         finally { await InvokeAsync(StateHasChanged); }
     }
 
@@ -285,7 +293,7 @@
                 catch (OperationCanceledException) { break; }
                 catch (Exception ex)
                 {
-                    _note = Plain(ex);
+                    _note = Trouble.Say(ex);
                     await InvokeAsync(StateHasChanged);
                     break;
                 }
@@ -323,10 +331,17 @@
             {
                 var (side, text) = _pending.Dequeue();
                 _queued = _pending.Count;
+                _waitingFor = Other(side);
+                await InvokeAsync(StateHasChanged);
                 await RenderAsync(side, text);
             }
         }
-        finally { _draining = false; }
+        finally
+        {
+            _draining = false;
+            _waitingFor = null;
+            await InvokeAsync(StateHasChanged);
+        }
     }
 
     /// <summary>One piece: translate it, put it on the other half, say it.</summary>
@@ -339,6 +354,7 @@
         if (!brain.Ready)
         {
             _note = brain.Detail;
+            _waitingFor = null;
             await InvokeAsync(StateHasChanged);
             return;
         }
@@ -366,6 +382,7 @@
             var translateMs = clock.ElapsedMilliseconds;
 
             _lines.Add(new Line(Other(speaker), rendered, Mine: false));
+            _waitingFor = null;
             await InvokeAsync(StateHasChanged);
 
             // SPOKEN, NOT JUST SHOWN. The other person may not read, which is the
@@ -388,9 +405,17 @@
             }
             _timing = string.Join(" - ", legs);
             _cold = false;
+            _note = null;      // an earlier piece's failure is over once a later one worked
         }
-        catch (Exception ex) { _note = Plain(ex); }
-        finally { await InvokeAsync(StateHasChanged); }
+        // THE SERVICE'S OWN REASON, IN THE WORDS THE OTHER SCREENS USE (2026-12-15). This screen had
+        // a summariser of its own: every refusal read "That did not work. Try it again.", the reason
+        // the link had carried was dropped, and the log got nothing.
+        catch (Exception ex) { _note = Trouble.Say(ex); }
+        finally
+        {
+            _waitingFor = null;
+            await InvokeAsync(StateHasChanged);
+        }
     }
 
     /// <summary>Put a typed line into the same queue the microphone feeds.</summary>
@@ -405,6 +430,7 @@
 
         _draft = "";
         _typing = null;
+        _note = null;          // as the microphone does: a new piece is not the last one's failure
         _lines.Add(new Line(speaker, said, Mine: true));
         _pending.Enqueue((speaker, said));
         _queued = _pending.Count;
@@ -434,9 +460,9 @@
             {
                 <div class="line @(line.Mine ? "line-mine" : "line-theirs")" dir="auto">@line.Text</div>
             }
-            @if (_draining && !LinesFor(s).Any())
+            @if (_waitingFor == s)
             {
-                <div class="line line-waiting">...</div>
+                <div class="line line-waiting" role="status" aria-label="Translating">...</div>
             }
         </div>
 
@@ -529,14 +555,6 @@
             <span dir="auto">@SampleLanguages.NameIn(LangOf(Other(s)), LangOf(s))</span>
         </div>
     </div>;
-
-    /// <summary>A failure said in words, not in the name of a .NET type.</summary>
-    static string Plain(Exception ex) => ex switch
-    {
-        HttpRequestException => "Could not reach the internet.",
-        IOException => "Not enough space on the phone.",
-        _ => "That did not work. Try it again.",
-    };
 
     /// <summary>Leaving the screen stops the microphone.</summary>
     /// <remarks>

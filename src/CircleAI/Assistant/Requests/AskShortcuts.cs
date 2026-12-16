@@ -125,6 +125,10 @@ public sealed partial class QuestionOpenerShortcut(Func<string?>? wakePhrase = n
                     RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex HelpWith();
 
+    // "something at home", "something in your community".
+    [GeneratedRegex(@"^something(?:\s+(?<where>(?:at|in|on|around|for)\s+.+))?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SomethingSomewhere();
+
     /// <inheritdoc />
     public ValueTask<string?> TryAnswerAsync(AskRecord ask, CancellationToken ct)
     {
@@ -143,9 +147,15 @@ public sealed partial class QuestionOpenerShortcut(Func<string?>? wakePhrase = n
         var help = HelpWith().Match(said);
         if (help.Success)
         {
-            // "a government office" is said back as "the government office".
             var what = Said.Lead(Said.ToSecondPerson(help.Groups["what"].Value.Trim()));
-            what = Regex.Replace(what, @"^(?:a|an)\s+", "the ", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+            // "Help me with something at home" NAMES WHERE AND NOT WHAT, so the where is what is said back: "What do
+            // you need to sort out with something at home?" is nobody's question.
+            if (SomethingSomewhere().Match(what) is { Success: true } somewhere)
+                return ValueTask.FromResult<string?>(AssistantPersona.AskWhatTheyNeedHelpWith(somewhere.Groups["where"].Value.Trim()));
+
+            // "a government office" is said back as "the government office", and "some code" as "the code".
+            what = Regex.Replace(what, @"^(?:a|an|some)\s+", "the ", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
             return ValueTask.FromResult<string?>(AssistantPersona.AskWhatTheyNeed(what));
         }
 
@@ -271,7 +281,8 @@ public sealed partial class NotYetShortcut : IAskShortcut
     [GeneratedRegex(@"\bremind\s+me\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Reminders();
 
-    [GeneratedRegex(@"^(?:please\s+|can\s+you\s+|could\s+you\s+)*play\s+\S+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    // NOT A GAME (2026-12-16). The Games tile opens with "Play a game with me", and was told "I can't play music yet."
+    [GeneratedRegex(@"^(?:please\s+|can\s+you\s+|could\s+you\s+)*play\s+(?!(?:[\w-]+\s+){0,3}(?:games?|quiz(?:zes)?|trivia|riddles?|chess|draughts|checkers|hangman|questions|tic[\s-]tac[\s-]toe|i[\s-]spy)\b)\S+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Music();
 
     [GeneratedRegex(@"^(?:please\s+|can\s+you\s+|could\s+you\s+)*(?:call|phone|ring|text|message|send\s+(?:a\s+)?(?:message|text|email))\s+\S+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]

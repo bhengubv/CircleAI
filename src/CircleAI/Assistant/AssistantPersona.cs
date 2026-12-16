@@ -172,6 +172,11 @@ public static class AssistantPersona
     /// <param name="what">The thing they need help with, already said back ("the government office").</param>
     public static string AskWhatTheyNeed(string what) => $"Sure. What do you need to sort out with {what}?";
 
+    /// <summary>What it says to "Help me with something at home": ask what the something is.</summary>
+    /// <param name="where">Where it is, already said back ("at home"); empty when they did not say.</param>
+    public static string AskWhatTheyNeedHelpWith(string where) =>
+        string.IsNullOrWhiteSpace(where) ? "Sure. What do you need help with?" : $"Sure. What do you need help with {where}?";
+
     /// <summary>What it says once what it was asked to remember is written down.</summary>
     /// <param name="fact">The fact, already said back in the second person.</param>
     public static string WillRemember(string fact) => $"OK, I'll remember that {fact}.";

@@ -218,6 +218,24 @@ public sealed class AnswerFixesTests : IDisposable
     [InlineData("It is 3.5 km away and you", "It is 3.5 km away and you")]
     [InlineData("Here are three colours: 1. Red 2. Blue 3. Gre", "Here are three colours: 1. Red 2. Blue 3. Gre")]
     [InlineData("Paris is the capital. It is on the Seine.", "Paris is the capital. It is on the Seine.")]
+    // Not inside a quote or a bracket still open (StarDust, the 3.9.3 check, 2026-12-13); with no sentence outside one, the
+    // last stop inside it, shut.
+    [InlineData("Lions roar. A blog is titled \"Do Lions Purr? The Truth", "Lions roar.")]
+    [InlineData("The search results indicate there is a blog post titled \"Do Lions Actually Purr? The Answer",
+                "The search results indicate there is a blog post titled \"Do Lions Actually Purr?\"")]
+    [InlineData("The search results indicate there is a blog post titled \"Do Lions Actually Purr?",
+                "The search results indicate there is a blog post titled \"Do Lions Actually Purr?\"")]
+    [InlineData("He said \"Stop.\" Then he left. And then", "He said \"Stop.\" Then he left.")]
+    [InlineData("Lions purr (see the study. It shows", "Lions purr (see the study.)")]
+    [InlineData("He said \"Go.\"", "He said \"Go.\"")]
+    [InlineData("Size: 6\"\nLions purr. They roar", "Size: 6\"\nLions purr.")]   // a stray quote holds only its own paragraph
+    // Its quote shut before the cut: left as it is, the title whole (StarDust, the fixed 3.9.3, 2026-12-13).
+    [InlineData("The search results indicate that there is a blog post titled \"Do Lions Actually Purr? And Other Questions,\" which suggests the topic of whether lions purr exists",
+                "The search results indicate that there is a blog post titled \"Do Lions Actually Purr? And Other Questions,\" which suggests the topic of whether lions purr exists")]
+    // Cut at its length in a tool turn, as the answer's own pass now says it was (StarDust, the fixed 3.9.3, 2026-12-13): its
+    // last whole sentence, where it went out half a sentence long.
+    [InlineData("The search results indicate there is a blog article titled \"Do Lions Actually Purr? And Other Questions,\" which suggests the topic of whether lions purr exists. However, without direct confirmation from current sources, it's not clear if this",
+                "The search results indicate there is a blog article titled \"Do Lions Actually Purr? And Other Questions,\" which suggests the topic of whether lions purr exists.")]
     public void A_cut_answer_ends_on_its_last_whole_sentence(string cut, string spoken)
     {
         Assert.Equal(spoken, AnswerGuard.Check("question", cut, cutShort: true));

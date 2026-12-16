@@ -140,6 +140,18 @@ public class VoiceDestinationTests
     }
 
     [Fact]
+    public void Every_tile_that_opens_a_screen_opens_one_that_exists()
+    {
+        // THE SAME PROMISE MADE BY A TILE, AND NOTHING CHECKED IT. "Interpret" went on opening
+        // `interpret` after that screen became `translate`, so the one tile for the thing on the
+        // front of the app landed on Not Found. The bar, the strip and the words read AppRoutes;
+        // a tile's route is typed in its generator, so it is held to AppRoutes here.
+        foreach (var tile in Capabilities.All.SelectMany(g => g.Items).Where(c => c.Route is not null))
+            Assert.True(AppRoutes.For(tile.Route) is not null,
+                $"the \"{tile.Title}\" tile opens \"{tile.Route}\", and the app has no such screen");
+    }
+
+    [Fact]
     public void Every_route_the_app_declares_is_reachable_somehow()
     {
         // THE QUESTION THE OLD VERSION COULD NOT ASK. Pinning voice to a list of

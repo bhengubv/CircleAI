@@ -46,20 +46,32 @@ public static class BrainSpeed
     public static Func<Managed.Kernels.KernelThreads.Choice?>? Kernels { get; set; }
 
     /// <summary>The decode speed this device has measured for a model, or null.</summary>
-    public static double? MeasuredOf(string modelId)
+    public static double? MeasuredOf(string modelId) => Seen(modelId)?.Speed;
+
+    // The speed measured for a model, and the share of its top speed the processor was allowed meanwhile, where that is known.
+    private static (double Speed, double? Allowed)? Seen(string modelId)
     {
         if (string.IsNullOrWhiteSpace(modelId)) return null;
         try
         {
-            var hooked = Measured?.Invoke(modelId);
-            if (hooked is > 0) return hooked;
-            return CircleAI.SelfKnowledge.SelfModel.Current?.About(modelId).TokensPerSecond is > 0 and var known ? known : null;
+            if (Measured?.Invoke(modelId) is > 0 and var hooked) return (hooked, null);
+            var seen = CircleAI.SelfKnowledge.SelfModel.Current?.About(modelId);
+            return seen?.TokensPerSecond is > 0 and var known ? (known, seen.SpeedAllowed) : null;
         }
         catch
         {
             return null;
         }
     }
+
+    /// <summary>What this device measured for a model, told at its processor's full speed; null when nothing was.</summary>
+    /// <remarks>
+    /// FOR WHOEVER PUTS THE HEAT OF THE MOMENT ON IT (TokenCost.Remembered; 2026-12-16). Only the last answer's speed is kept, and
+    /// one written on a hot device has that heat in it already: on StarDust it was put on again, and the next answer was given
+    /// 42 tokens where 52 had room. Told at full speed, what the hot watch wrote in 3219 ms is 2568 - the cool one took 2565.
+    /// </remarks>
+    internal static double? AtFullSpeedOf(string modelId) =>
+        Seen(modelId) is { } seen ? seen.Speed / (seen.Allowed is > 0 and <= 1 and var share ? share : 1) : null;
 
     /// <summary>
     /// The model's speed here: measured if it has run, otherwise estimated from the nearest-sized

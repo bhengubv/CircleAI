@@ -71,7 +71,8 @@ public sealed class InferenceSupervisor : IBrainWorker
     private DateTimeOffset _lastUse = DateTimeOffset.UtcNow;
     private DateTimeOffset _lastTurn = DateTimeOffset.MinValue;      // the last time it was asked anything
     private DateTimeOffset _loadedAgainFor = DateTimeOffset.MinValue; // the turn the last LoadAgainIfInUse was for
-    private BalanceShape _shape = BalanceShape.Full;
+    private BalanceShape _shape = BalanceShape.Full;   // what the balance asks for: the next load takes it
+    private BalanceShape _built = BalanceShape.Full;   // what the brain loaded now was built in
 
     /// <summary>A supervisor over a worker connection.</summary>
     public InferenceSupervisor(
@@ -282,12 +283,16 @@ public sealed class InferenceSupervisor : IBrainWorker
     /// <remarks>
     /// SelfModel.LearnSpeed WAS WRITTEN AND NEVER CALLED, so no speed was ever known and the
     /// selector could rank only by the shipped quality figure. Every answer is a measurement.
+    /// <para>
+    /// WITH WHAT THE PROCESSOR WAS ALLOWED WHILE IT WROTE, as the engine says (2026-12-16): a hot watch writes a quarter slower,
+    /// and the next plan must not take that for the watch.
+    /// </para>
     /// </remarks>
     private void LearnSpeed(string? model, TurnTiming? timing)
     {
         if (string.IsNullOrWhiteSpace(model) || timing is not { OutputTokens: >= TokensForASpeed, DecodeMs: > 0 }) return;
         var speed = timing.OutputTokens * 1000.0 / timing.DecodeMs;
-        try { CircleAI.SelfKnowledge.SelfModel.Current?.LearnSpeed(model, speed); }
+        try { CircleAI.SelfKnowledge.SelfModel.Current?.LearnSpeed(model, speed, timing.SpeedAllowed); }
         catch (Exception ex) { _log($"could not record {model}'s speed: {ex.GetType().Name}"); }
     }
 
@@ -424,9 +429,12 @@ public sealed class InferenceSupervisor : IBrainWorker
 
     private DateTimeOffset _lastCriticalTrim = DateTimeOffset.MinValue;
 
+    /// <summary>Whether Android said in the last ten minutes that memory was critically short.</summary>
+    public bool MemoryShort => DateTimeOffset.UtcNow - LastCriticalTrim < TimeSpan.FromMinutes(10);
+
     /// <summary>
-    /// Gives the brain a new shape, between turns: the next load takes it; a loaded brain whose
-    /// working memory, context or size must change is let go now, and the balance loop primes it
+    /// Gives the brain a new shape, between turns: the next load takes it. A loaded brain is let go for it
+    /// now only where that helps (<see cref="BalanceShape.LetsGoNow"/>), and the balance loop primes it
     /// again; on the released rung it is let go and stays so until a question loads it.
     /// </summary>
     /// <remarks>
@@ -436,8 +444,8 @@ public sealed class InferenceSupervisor : IBrainWorker
     public async Task ReshapeAsync(BalanceShape shape, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(shape);
-        BalanceShape before;
-        lock (_gate) { before = _shape; _shape = shape; }
+        BalanceShape before, built;
+        lock (_gate) { before = _shape; _shape = shape; built = _built; }
         if (before == shape) return;
 
         _log($"balance: the brain's shape is now {shape.Describe()} (was {before.Rung})");
@@ -454,8 +462,13 @@ public sealed class InferenceSupervisor : IBrainWorker
         bool managed;
         using (var registry = new ModelRegistryService())
             managed = Status.ModelId is { } running && registry.GetLatestModel(running)?.Engine == ModelEngine.Managed;
-        if (shape.Released || shape.Rebuilds(before, workingMemoryCounts: managed))
+
+        // AGAINST WHAT IT WAS BUILT IN, NOT WHAT WAS LAST ASKED OF IT (2026-12-16): a step the loaded brain never took - asked for
+        // mid-answer, or not worth a load - leaves a calm device nothing to load again for.
+        if (shape.LetsGoNow(built, workingMemoryCounts: managed, memoryShort: MemoryShort))
             await ReleaseAsync(ct).ConfigureAwait(false);
+        else if (shape.Rebuilds(built, workingMemoryCounts: managed))
+            _log("balance: the brain in memory stays as it was built, and its next load takes this shape: only a device short of memory gains by a smaller working memory");
     }
 
     /// <summary>
@@ -604,6 +617,7 @@ public sealed class InferenceSupervisor : IBrainWorker
             var freeAtStart = DeviceProbe.Snapshot().UsableRamGb;
             var clock = System.Diagnostics.Stopwatch.StartNew();
             var workerDied = false;
+            var shape = Shape; // the balance's working memory and context (Step 4)
             try
             {
                 // THE LIMIT IS EACH STEP'S, NOT THE WHOLE LOAD'S. A load that goes on from checking its files to building
@@ -611,7 +625,6 @@ public sealed class InferenceSupervisor : IBrainWorker
                 // file (44 s), built with no copies (4 s) and was warming - its first prefill, every layer streamed from
                 // flash - when three minutes from the start ended it.
                 using var limit = new CancellationTokenSource(forItsIndex ? IndexLoadLimit : LoadLimit);
-                var shape = Shape; // the balance's working memory and context (Step 4)
                 var lastStep = -1;
                 // A BRAIN LOADED FOR ITS INDEX IS BUILT SMALL, WITH THE ENGINE'S OWN MEMORY (BrainInWaiting.LoadShape),
                 // whatever the balance asks of a brain that answers.
@@ -650,7 +663,7 @@ public sealed class InferenceSupervisor : IBrainWorker
             }
 
             CrashVerdict.Loaded(_catalogue(), model);
-            lock (_gate) _loadedForIndex = forItsIndex;
+            lock (_gate) { _loadedForIndex = forItsIndex; _built = shape; }
             ClearSetback(model);
             MarkVerified(model);
             lock (_gate) { _failures = 0; _retryAt = DateTimeOffset.MinValue; _lastUse = DateTimeOffset.UtcNow; }
@@ -1369,6 +1382,7 @@ public sealed class InferenceSupervisor : IBrainWorker
             var right = 0;
             var tokens = 0;
             var decodeMs = 0L;
+            double? allowed = null;
             foreach (var (q, a) in golden)
             {
                 var text = new System.Text.StringBuilder();
@@ -1383,7 +1397,7 @@ public sealed class InferenceSupervisor : IBrainWorker
                 await foreach (var chunk in GenerateAsync(job, ct).ConfigureAwait(false))
                 {
                     text.Append(chunk.Text);
-                    if (chunk is { Final: true, Timing: { OutputTokens: > 0, DecodeMs: > 0 } t }) { tokens += t.OutputTokens; decodeMs += t.DecodeMs; }
+                    if (chunk is { Final: true, Timing: { OutputTokens: > 0, DecodeMs: > 0 } t }) { tokens += t.OutputTokens; decodeMs += t.DecodeMs; allowed = t.SpeedAllowed ?? allowed; }
                 }
                 if (text.ToString().Contains(a, StringComparison.OrdinalIgnoreCase)) right++;
             }
@@ -1394,7 +1408,7 @@ public sealed class InferenceSupervisor : IBrainWorker
             // is recorded, so the plan can say how fast this brain answers here. Right is what passes it:
             // speed is no gate (the owner, 2026-11-04), and a brain this phone runs slowly is the engine's
             // to make faster, not a reason to keep another.
-            LearnSpeed(candidate, new TurnTiming(DecodeMs: decodeMs, OutputTokens: tokens));
+            LearnSpeed(candidate, new TurnTiming(DecodeMs: decodeMs, OutputTokens: tokens) { SpeedAllowed = allowed });
         }
         catch (Exception ex)
         {

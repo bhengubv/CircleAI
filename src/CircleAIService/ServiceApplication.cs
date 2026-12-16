@@ -602,6 +602,13 @@ public sealed partial class ServiceApplication : Application
                 effort: new CircleAI.Inference.EffortRouter());
             deepSupervisor.SchedulerIdle = () => deepCoordinator.IsIdle;
 
+            // THE PICTURE A QUESTION IS ABOUT, FOR WHICHEVER QUEUE TAKES IT, AND SET HERE, WHERE BOTH ARE IN HAND. StepFour set it
+            // by casting CircleNeuronService.Asks to a RequestCoordinator; since the second slot (2026-12-07) Asks is the door
+            // over both queues (SlottedAskFront, below), so the cast found nothing and said nothing: an app's picture was kept
+            // on disk and its question went to the brain alone. Asked when the turn is built, once the brain is ready, and
+            // StepFour has opened the store by then.
+            coordinator.Images = deepCoordinator.Images = ask => CircleNeuronLinkService.Images?.For(ask.CallerKey, ask.ClientRequestId);
+
             // ONE DOOR over both slots, routed by ConcurrentMinds: the live conversation (Assistant,
             // Foreground) goes to the floor and is answered at once; work nobody is waiting on in the
             // moment (Background - a deliverable, an index prompt, the analyst's aside) goes to the deep
@@ -615,9 +622,38 @@ public sealed partial class ServiceApplication : Application
             // AND ONLY WHERE THERE IS A SECOND MIND TO TAKE IT (2026-12-12): on a watch that runs one, the deep slot loads
             // nothing, and background work routed there waited on a brain that would never come, told it was "still being
             // set up". There it goes to the floor's background lane, and gives way to anybody who speaks.
+            //
+            // NOR TO A SECOND MIND THAT WOULD NOT COME UP (2026-12-16; ConcurrentMinds.DeepTakesWorkNow). On the P30 the 27B
+            // failed every load, and a draft routed to it came back "ask me again in a moment" for good. The floor writes
+            // it, and the big brain gets its next try once the floor is done - never beside it, which is what took the
+            // phone's memory, and never sooner than its hold-off allows (the supervisor refuses that itself).
+            var deepTrying = 0;
+            void TryTheDeepBrainAgain()
+            {
+                if (Interlocked.Exchange(ref deepTrying, 1) != 0) return;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var giveUp = DateTimeOffset.UtcNow.AddMinutes(30);
+                        do { await Task.Delay(TimeSpan.FromSeconds(10)).ConfigureAwait(false); }
+                        while (!coordinator.IsIdle && DateTimeOffset.UtcNow < giveUp);
+                        if (coordinator.IsIdle) await deepBrain.EnsureReadyAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) { global::Android.Util.Log.Warn("CircleAI.Asks.Deep", "the deep brain did not come up: " + ex.GetType().Name); }
+                    finally { Interlocked.Exchange(ref deepTrying, 0); }
+                });
+            }
             var slotted = new CircleAI.Assistant.Requests.SlottedAskFront(
                 floor: coordinator, deep: deepCoordinator,
-                toDeep: s => CircleAI.Assistant.ConcurrentMinds.RoutesToDeep(s.Lane) && deepSupervisor.RunsASecondMind());
+                toDeep: s =>
+                {
+                    if (!CircleAI.Assistant.ConcurrentMinds.RoutesToDeep(s.Lane) || !deepSupervisor.RunsASecondMind()) return false;
+                    if (CircleAI.Assistant.ConcurrentMinds.DeepTakesWorkNow(deepSupervisor.Status.Phase)) return true;
+                    global::Android.Util.Log.Info("CircleAI.Asks.Deep", "the deep brain did not come up here, so the floor takes this background work");
+                    TryTheDeepBrainAgain();
+                    return false;
+                });
 
             CircleNeuronService.Brain = brain;
             CircleNeuronService.Asks = slotted;

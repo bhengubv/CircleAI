@@ -14,6 +14,7 @@
 // succeed and quietly read through the cache, so a direct file drops what it read as well. Off
 // Linux - the desktop test legs - the same calls read through RandomAccess and drop nothing.
 
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -193,6 +194,22 @@ public sealed unsafe class FlashFile : IDisposable
         LinuxCalls.Advise(_fd, offset, length, LinuxCalls.DontNeed);
     }
 
+    /// <summary>Whether the OS can be asked about this file's pages (<see cref="Drop"/>, <see cref="WillNeed"/>): Linux calls on a file descriptor.</summary>
+    public bool Advises => _fd >= 0;
+
+    /// <summary>
+    /// Asks the OS to bring [<paramref name="offset"/>, +<paramref name="length"/>) into its cache in the background
+    /// (POSIX_FADV_WILLNEED): what of it is not in RAM is read, what is stays, and nothing is copied - a mapping of the file
+    /// then finds the pages there. 0 when asked; the error number when the OS refused; -1 where it cannot be asked
+    /// (<see cref="Advises"/>). The kernel reads at most its read-ahead window for one ask (<see cref="LayerReadAhead"/>).
+    /// </summary>
+    public int WillNeed(long offset, long length)
+    {
+        if (_fd < 0) return -1;
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        return length <= 0 ? 0 : LinuxCalls.Advise(_fd, offset, length, LinuxCalls.WillNeed);
+    }
+
     /// <summary>
     /// Lets the OS take back the pages of a range this process maps: <paramref name="mapped"/> points at
     /// byte <paramref name="fileOffset"/> of <paramref name="path"/>, <paramref name="length"/> long.
@@ -238,21 +255,63 @@ public sealed unsafe class FlashFile : IDisposable
             {
                 try { LinuxCalls.AdviseMemory(big, size, LinuxCalls.HugePageAdvice); }
                 catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
-                return (byte*)big;
+                return Remembered((byte*)big, size);
             }
         }
-        return (byte*)NativeMemory.AlignedAlloc(size, Page);
+        return Remembered((byte*)NativeMemory.AlignedAlloc(size, Page), size);
     }
 
-    /// <summary>Frees what <see cref="Allocate"/> gave; both huge-page and plain buffers come from AlignedAlloc.</summary>
+    /// <summary>
+    /// Frees what <see cref="Allocate"/> gave - both huge-page and plain buffers come from AlignedAlloc - and gives a big
+    /// one's pages back to the phone there and then.
+    /// </summary>
+    /// <remarks>
+    /// FREED IS NOT GIVEN BACK (2026-12-16). Android's allocator keeps a freed buffer's pages and lets go of them as the
+    /// process goes on allocating - and a brain that has just let its layers go, because nobody is asking it anything, does
+    /// not. On the P30 the engine said "RAM holds none of their 368 MB" while its process still held every one of them, half
+    /// a minute later the phone was swapping those dead pages out - 587 MB of free swap to none - and the next question
+    /// found too little RAM to hold the layers, so it read them all from flash for every word: 0.5 tokens a second, where
+    /// it writes 7 to 9. The pages go first, which the kernel does at once, and then the buffer.
+    /// </remarks>
     public static void Free(byte* memory)
     {
-        if (memory != null) NativeMemory.AlignedFree(memory);
+        if (memory == null) return;
+        if (BigBuffers.TryRemove((nint)memory, out var size)) GiveBack(memory, size);   // before the address can be anybody else's
+        NativeMemory.AlignedFree(memory);
+    }
+
+    // What each big buffer holds, so that freeing it can give its pages back; a small one's are soon used again.
+    private const int GivenBackFrom = 1 << 20;
+    private static readonly ConcurrentDictionary<nint, nuint> BigBuffers = new();
+
+    private static byte* Remembered(byte* memory, nuint size)
+    {
+        if (memory == null) return memory;
+        if (size >= GivenBackFrom) BigBuffers[(nint)memory] = size;
+        else BigBuffers.TryRemove((nint)memory, out _);   // whatever lay here before, this buffer is not that size
+        return memory;
+    }
+
+    /// <summary>What the kernel is told to take back, in place of telling it: for a test on a machine without its calls.</summary>
+    internal static Action<nint, nuint>? GivingBackForTest { get; set; }
+
+    // WHOLE PAGES OF THE BUFFER AND NOTHING AFTER IT: what is left of its last page may be the allocator's.
+    private static void GiveBack(byte* memory, nuint size)
+    {
+        var whole = size / Page * Page;
+        if (GivingBackForTest is { } told)
+        {
+            told((nint)memory, whole);
+            return;
+        }
+        if (!Linux) return;
+        try { LinuxCalls.AdviseMemory(memory, whole, LinuxCalls.MemoryDontNeed); }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { }
     }
 
     // One Android system property, null when there is none or no libc to ask. A byte* name dodges the string
     // marshalling that threw on the CoreCLR worker (MarshalDirectiveException, 2026-11-19).
-    private static string? Property(string name)
+    internal static string? Property(string name)
     {
         if (!Linux) return null;
         try
@@ -289,6 +348,7 @@ internal static unsafe class LinuxCalls
 {
     public const int ReadOnly = 0;
     public const int CloseOnExec = 0x80000;
+    public const int WillNeed = 3;       // POSIX_FADV_WILLNEED
     public const int DontNeed = 4;       // POSIX_FADV_DONTNEED
     public const int MemoryDontNeed = 4; // MADV_DONTNEED
     public const int HugePageAdvice = 14; // MADV_HUGEPAGE

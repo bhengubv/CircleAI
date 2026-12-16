@@ -77,6 +77,12 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
     private CircleAiLinkClient(Context context) => _context = context;
 
     /// <summary>
+    /// Told, once, when an answer under way is held at the device lock, so the app can ask the person
+    /// for it where they are. Set by the brain that owns this link (<see cref="LinkedBrain.AnswerWithheld"/>).
+    /// </summary>
+    internal Action<EgressDenial>? Withheld { get; set; }
+
+    /// <summary>
     /// The binder to use right now, waiting out a restart if the service has died.
     /// </summary>
     private async Task<IBinder?> LiveBinderAsync(TimeSpan timeout, CancellationToken ct)
@@ -318,6 +324,7 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
     /// routes to the deep slot (SlottedAskFront), so a deliverable drafts beside the live floor conversation.</param>
     /// <param name="partial">Called with the whole answer so far, each time it grows.</param>
     /// <param name="clientRequestId">Pass the id of an ask this app already submitted to pick it up again.</param>
+    /// <param name="agentic">Tools may be run for this one: a web search, the battery.</param>
     /// <param name="ct">Stops following; the ask is withdrawn.</param>
     /// <remarks>
     /// A RETRY IS THE SAME ASK. Re-submitting after the service died sends the same
@@ -328,22 +335,27 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
         string message, string? question, string sessionId, bool spoken = false,
         Action<string>? partial = null, string? clientRequestId = null,
         CircleAI.Assistant.Requests.AskLane lane = CircleAI.Assistant.Requests.AskLane.Foreground,
+        bool agentic = false,
         CancellationToken ct = default)
     {
+        // AN OLDER SERVICE TAKES ONE STRING, AND SEARCHES THE WEB FOR ALL OF IT. A tool turn gives it the question on its
+        // own, so nothing this app put in front of it can leave the phone (2026-12-16); any other turn is what it was.
+        var oneString = agentic && !string.IsNullOrWhiteSpace(question) ? question! : message;
+
         if (await ProtocolAsync(ct).ConfigureAwait(false) < 2)
-            return await AskAsync(sessionId, message, agentic: false, ct).ConfigureAwait(false);
+            return await AskAsync(sessionId, oneString, agentic, ct).ConfigureAwait(false);
 
         var rid = clientRequestId ?? Guid.NewGuid().ToString("N");
         var give = DateTimeOffset.UtcNow.AddMinutes(6);
         LinkAskView? view = null;
         while (view is null)
         {
-            var submitted = await SubmitAskAsync(rid, sessionId, message, question, lane: lane, spoken: spoken, ct: ct).ConfigureAwait(false);
+            var submitted = await SubmitAskAsync(rid, sessionId, message, question, lane: lane, spoken: spoken, agentic: agentic, ct: ct).ConfigureAwait(false);
             if (submitted.Ok && submitted.Rows.Count > 0) { view = LinkAskRows.ReadAsk(submitted.Rows[0]); break; }
             if (submitted.Error == "unknown verb")
             {
                 _protocol = 0;
-                return await AskAsync(sessionId, message, agentic: false, ct).ConfigureAwait(false);
+                return await AskAsync(sessionId, oneString, agentic, ct).ConfigureAwait(false);
             }
             // REFUSED AT THE DOOR (busy, too long) IS AN ANSWER, not a reason to retry.
             if (submitted.Error is { } refusal && !refusal.StartsWith("Circle AI", StringComparison.Ordinal))
@@ -366,6 +378,7 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
         var text = view.TextOffset == 0 ? view.Text : string.Empty;
         if (text.Length > 0) partial?.Invoke(text);
         var seq = view.Seq;
+        var told = false;
 
         try
         {
@@ -375,9 +388,23 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
                 var polled = await AskStatusAsync(view.Id, text.Length, seq, waitMs: 1200, ct).ConfigureAwait(false);
                 if (!polled.Ok || polled.Rows.Count == 0 || LinkAskRows.ReadAsk(polled.Rows[0]) is not { } next)
                 {
+                    // HELD AT THE DEVICE LOCK IS NOT GONE AWAY (2026-12-15). A service that restarted
+                    // under an answer starts with its lock closed, so every poll came back held - and
+                    // this waited out its six minutes without a word to the person. Say so, once, and
+                    // go on asking: the poll after they pass the lock reads where the answer got to.
+                    var denial = EgressDenialCode.Parse(polled.Reason);
+                    if (denial != EgressDenial.None && !told)
+                    {
+                        told = true;
+                        Withheld?.Invoke(denial);
+                    }
+
                     // THE SERVICE WENT AWAY. The ask did not: it is on disk with its id,
                     // and the next poll after the rebind reads where it got to.
-                    if (DateTimeOffset.UtcNow > give) return LinkTurnReply.Failure("Circle AI is still working on that.");
+                    if (DateTimeOffset.UtcNow > give)
+                        return LinkTurnReply.Failure(denial == EgressDenial.None
+                            ? "Circle AI is still working on that."
+                            : polled.Error ?? PersonGate.NotUnlocked);
                     await Task.Delay(750, ct).ConfigureAwait(false);
                     continue;
                 }
@@ -797,7 +824,7 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
 
             if (writeRefusal is not null) return LinkTurnReply.Failure(writeRefusal);
             if (!reply.Ok || reply.Rows.Count == 0 || LinkAskRows.ReadAsk(reply.Rows[0]) is not { } view)
-                return LinkTurnReply.Failure(reply.Error ?? "Circle AI could not take that picture.");
+                return LinkTurnReply.Failure(reply.Error ?? "Circle AI could not take that picture.", reply.Reason);
 
             return await FollowAsync(view, partial, DateTimeOffset.UtcNow.AddMinutes(6), ct).ConfigureAwait(false);
         }

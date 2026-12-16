@@ -25,6 +25,7 @@ using CircleAI.Core;
 using CircleAI.Hosting;
 using CircleAI.Inference;
 using CircleAI.Linking;
+using CircleAI.SelfKnowledge;
 using CircleAI.Skills;
 using CircleAI.Tools;
 using Xunit;
@@ -179,6 +180,7 @@ public sealed class StarDustTimeoutTests : IDisposable
         public List<(List<ChatMessage> Messages, GenerationOptions? Options, bool Streamed)> Calls { get; } = [];
         public TimeSpan? ReadCost { get; init; } = TimeSpan.FromMilliseconds(2500);
         public TimeSpan? WriteCost { get; init; }   // none measured since it was loaded, unless a test says
+        public double? SpeedAllowed { get; init; }  // what its processor is allowed of its top speed; null: it does not say
         public int ToolBlock { get; init; } = 609;
         public int ToolsRead { get; init; }
         public IReadOnlyList<ChatMessage> Held { get; init; } = [];
@@ -417,15 +419,134 @@ public sealed class StarDustTimeoutTests : IDisposable
         Assert.Single(watch.Passes);   // no pass to read what cannot be read
         Assert.Equal("No, lions do not purr; they roar. ", string.Concat(shown));
 
-        // With nothing written before the call, the least worth reading of it is read, and the answer's end decides.
+        // With nothing written before the call, the answer is given without it (2026-12-16): until then the least worth reading
+        // was read whatever the time, and on StarDust the answer's end came before a word of it, two days running.
         var silent = new SearchingWatch();
         await using var again = Service(silent, new Search(Pages()));
-        await again.AgenticChatAsync("Do lions purr too?", new GenerationOptions { AnswerWithin = TimeSpan.FromSeconds(90) });
+        Assert.Equal("Lions roar; only small cats purr.",
+            await again.AgenticChatAsync("Do lions purr too?", new GenerationOptions { AnswerWithin = TimeSpan.FromSeconds(90) }));
         Assert.Equal(2, silent.Passes.Count);
-        var cut = Assert.Single(silent.Passes[1], m => m.Role == "tool").Content;
-        Assert.Contains("\"cut\": true", cut, StringComparison.Ordinal);
-        Assert.Contains("Result 1 says", cut, StringComparison.Ordinal);
-        Assert.DoesNotContain("Result 3 says", cut, StringComparison.Ordinal);
+        var without = Assert.Single(silent.Passes[1], m => m.Role == "tool").Content;
+        Assert.DoesNotContain("Result 1 says", without, StringComparison.Ordinal);
+        Assert.Contains(NotRead, without, StringComparison.Ordinal);
+    }
+
+    // What the model is told of a result there was no time to read (AIService.ToolMessage).
+    private const string NotRead = "\"result\": \"\", \"cut\": true";
+
+    /// <summary>
+    /// StarDust as its own log has it: a turn after a web search that reads 34 tokens with none of the result and a third of a
+    /// token more for each character of it, at the speeds the watch had measured when the answer was planned.
+    /// </summary>
+    private sealed class MeasuredWatch(double readMs, double? allowed) : IToolCallingGenerator, IReadingGenerator
+    {
+        public List<List<ChatMessage>> Passes { get; } = [];
+        public List<GenerationOptions?> Asked { get; } = [];
+        public TimeSpan? ReadCost => TimeSpan.FromMilliseconds(readMs / (allowed ?? 1));
+        public double? SpeedAllowed => allowed;
+
+        public int Unread(IReadOnlyList<ChatMessage> messages, IReadOnlyList<ToolDefinition>? tools) =>
+            messages.LastOrDefault(m => m.Role == "tool") is { } result
+                ? 34 + (int)Math.Ceiling(0.37 * Math.Max(0, Result(result.Content).Length))
+                : 20;
+
+        private static string Result(string? message)
+        {
+            using var json = System.Text.Json.JsonDocument.Parse(message!);
+            return json.RootElement.TryGetProperty("result", out var text) ? text.GetString() ?? string.Empty : string.Empty;
+        }
+
+        public Task<bool> PrimeAsync(IReadOnlyList<ChatMessage> messages, IReadOnlyList<ToolDefinition>? tools, CancellationToken ct = default) =>
+            Task.FromResult(true);
+
+        public Task<string> GenerateAsync(IReadOnlyList<ChatMessage> messages, GenerationOptions? options = null, CancellationToken ct = default)
+        {
+            lock (Passes) { Passes.Add(messages.ToList()); Asked.Add(options); }
+            return Task.FromResult(messages.Any(m => m.Role == "tool") ? "No, lions do not purr."
+                : "<tool_call>\n<function=web_search>\n<parameter=query>\ndo lions purr\n</parameter>\n</function>\n</tool_call>");
+        }
+
+        public async IAsyncEnumerable<string> StreamAsync(IReadOnlyList<ChatMessage> messages, GenerationOptions? options = null,
+                                                         [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            yield return await GenerateAsync(messages, options, ct);
+        }
+
+        public void Dispose() { }
+    }
+
+    // A search's results as long as StarDust's were: about 850 characters.
+    private static string Found() => string.Join(" ", Enumerable.Range(1, 20).Select(i => $"Result {i:00} says lions roar and never purr."))[..819];
+
+    [Theory]
+    // 14 December, hot: 235 s left, read at 3.3 s a token when it was cooler. 66 tokens were begun; the end came 56 in.
+    [InlineData(235, 3305, 2632, 0.8, false)]
+    // 15 December, hot: 300 s left, 3.0 s a token when it was cooler. 66 were begun at 6.25 s each; the end came 48 in.
+    [InlineData(300, 3038, 2857, 0.8, false)]
+    // The same two where the kernel says nothing of the processor: the room kept for a watch to warm is enough.
+    [InlineData(235, 3305, 2632, null, false)]
+    [InlineData(300, 3038, 2857, null, false)]
+    // 16 December, cool, four answers that came in time: each reads what it read then.
+    [InlineData(337, 2707, 2381, 1.0, true)]
+    [InlineData(343, 2356, 2857, 1.0, true)]
+    [InlineData(356, 2363, 2226, 1.0, true)]
+    [InlineData(360, 2121, 2905, 1.0, true)]
+    public async Task On_a_hot_watch_a_search_that_cannot_be_read_in_time_is_not_begun(int seconds, double readMs, double writeMs, double? allowed, bool reads)
+    {
+        BrainSpeed.Measured = _ => null;
+        var watch = new MeasuredWatch(readMs, allowed);
+        await using var service = Service(watch, new Search(Found()));
+
+        var answer = await service.AgenticChatAsync("Use web_search to find out whether lions purr.",
+            new GenerationOptions { AnswerWithin = TimeSpan.FromSeconds(seconds), WriteCost = TimeSpan.FromMilliseconds(writeMs) });
+
+        Assert.Equal("No, lions do not purr.", answer);
+        Assert.Equal(2, watch.Passes.Count);
+        var result = Assert.Single(watch.Passes[1], m => m.Role == "tool").Content;
+        Assert.Equal(reads, result.Contains("Result 01 says", StringComparison.Ordinal));
+        Assert.Equal(!reads, result.Contains(NotRead, StringComparison.Ordinal));
+
+        // And what is read leaves time for an answer, the processor slowed as it was on 15 December: twice what was planned.
+        if (!reads) Assert.True(watch.Unread(watch.Passes[1], null) * 6.25 < 300, "reading alone would take the answer's time");
+    }
+
+    [Fact]
+    public async Task What_comes_back_short_is_read_whole_however_hot_the_watch()
+    {
+        // A sum comes back as two characters: leaving it out saves nothing, and the brain would do the arithmetic itself.
+        BrainSpeed.Measured = _ => null;
+        var watch = new MeasuredWatch(3305, 0.8);
+        await using var service = Service(watch, new Search("96"));
+
+        await service.AgenticChatAsync("What is 12 times 8?",
+            new GenerationOptions { AnswerWithin = TimeSpan.FromSeconds(120), WriteCost = TimeSpan.FromMilliseconds(2632) });
+
+        var result = Assert.Single(watch.Passes[1], m => m.Role == "tool").Content;
+        Assert.Contains("\"96\"", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"cut\"", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task On_a_hot_watch_an_answer_is_sized_by_the_writing_the_processor_is_allowed_now()
+    {
+        // StarDust, 2026-12-16: the watch let its processor run at 1363 MHz of 1709, and a token took 3.25 s to write where it had
+        // taken 2.61. What the service remembers was written on a cooler watch.
+        BrainSpeed.Measured = _ => null;
+        async Task<int?> Sized(double? allowed)
+        {
+            var watch = new WatchBrain { SpeedAllowed = allowed };
+            await using var service = Service(watch);
+            await foreach (var _ in service.StreamAsync([new ChatMessage("user", "explain rain")], new GenerationOptions
+                           {
+                               ReadWithin = TimeSpan.FromSeconds(3), AnswerWithin = TimeSpan.FromMinutes(8), MaxTokens = 512,
+                               WriteCost = TimeSpan.FromMilliseconds(3200),
+                           })) { }
+            return watch.Calls[^1].Options!.MaxTokens;
+        }
+
+        Assert.Equal(109, await Sized(allowed: 1));      // as A_brain_loaded_a_moment_ago... has it
+        Assert.Equal(109, await Sized(allowed: null));   // nothing known of the processor: as remembered
+        Assert.Equal(87, await Sized(allowed: 0.8));     // four seconds a token
     }
 
     // ── notes and answers sized to the device ───────────────────────────────
@@ -588,6 +709,91 @@ public sealed class StarDustTimeoutTests : IDisposable
         await using var worker = Worker(service);
         await All(worker.GenerateAsync(RainJob(tools: false) with { WriteCost = TimeSpan.FromMilliseconds(3200) }, CancellationToken.None));
         Assert.Equal(TimeSpan.FromMilliseconds(3200), watch.Calls[^1].Options!.WriteCost);
+    }
+
+    // StarDust at "Serious", 2026-12-16: the share of its top speed the watch let its processor run at.
+    private const double Held = 1363.2 / 1708.8;
+
+    [Fact]
+    public async Task An_answer_written_on_a_hot_watch_does_not_have_its_heat_counted_twice()
+    {
+        // Three lions asks, one straight after another. The first answer, on a cool watch, took 2565 ms a token to write; the
+        // second, with the watch hot, 3219. Then the heat rule built the brain again, and the third was sized by what the
+        // service remembered of the second - taken for a cool watch's, so the same heat was put on it again: 4034 ms a token, 42
+        // tokens where 52 had room, and its last sentence lost. It wrote one in 3188.
+        BrainSpeed.Measured = null;
+        var was = SelfModel.Current;
+        using var memory = new CircleAI.Memory.MemoryService(Path.Combine(_dir, "self"));
+        try
+        {
+            SelfModel.Current = new SelfModel(memory);
+            SelfModel.Current.LearnSpeed(TheWatch, 35 * 1000.0 / 112_647, allowed: Held);
+
+            var brain = new ReadingWorker(steps: 1);
+            await using var front = new RequestCoordinator(Store("heat.db"), brain, ServiceLimits.Default with { TextWriteInterval = TimeSpan.Zero });
+            front.Start();
+            var id = Submit(front, "heat");
+            await brain.Parked(0).WaitAsync(Patience);
+            brain.Step(0);
+            await Final(front, id);
+
+            // Told at full speed, what the hot watch measured is what the cool one had: 2568 ms, against 2565.
+            var remembered = Assert.Single(brain.Jobs).WriteCost!.Value;
+            Assert.InRange(remembered.TotalMilliseconds, 2560, 2575);
+
+            // And the brain just built again on that watch, still hot, counts the heat once: 34 tokens to read, 321 s left.
+            var watch = new WatchBrain { ReadCost = TimeSpan.FromMilliseconds(2769), SpeedAllowed = Held };
+            await using var service = Service(watch);
+            await foreach (var _ in service.StreamAsync([new ChatMessage("user", string.Join(' ', Enumerable.Repeat("purr", 31)))],
+                               new GenerationOptions { AnswerWithin = TimeSpan.FromSeconds(321), MaxTokens = 512, WriteCost = remembered })) { }
+            Assert.Equal(52, watch.Calls[^1].Options!.MaxTokens);
+        }
+        finally { SelfModel.Current = was; }
+    }
+
+    /// <summary>A brain that notes on its turn's timing what the engine noted of StarDust's second lions answer.</summary>
+    private sealed class TimedBrain(double? allowed) : IChatGenerator
+    {
+        public Task<string> GenerateAsync(IReadOnlyList<ChatMessage> messages, GenerationOptions? options = null, CancellationToken ct = default) =>
+            Task.FromResult("Rain is water falling.");
+
+        public async IAsyncEnumerable<string> StreamAsync(IReadOnlyList<ChatMessage> messages, GenerationOptions? options = null,
+                                                         [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await Task.Yield();
+            yield return "Rain is water falling.";
+            if (options?.Timing is not { } timing) yield break;
+            timing.OutputTokens = 35;
+            timing.DecodeMs = 112_647;
+            timing.SpeedAllowed = allowed;
+        }
+
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task What_the_processor_was_allowed_comes_back_from_the_engine_with_the_speed_of_its_answer()
+    {
+        // The engine notes it on the turn's timing, and the worker's last piece has it...
+        await using var service = Service(new TimedBrain(Held));
+        await using var worker = Worker(service);
+        var timing = (await All(worker.GenerateAsync(RainJob(tools: false), CancellationToken.None)))[^1].Timing!;
+        Assert.Equal(35, timing.OutputTokens);
+        Assert.Equal(112_647, timing.DecodeMs);
+        Assert.Equal(Held, timing.SpeedAllowed);
+
+        // ...and so does the service, across the line between the two processes.
+        var map = new Dictionary<string, string>();
+        WorkerWire.PutTiming(map, timing);
+        Assert.Equal(Held, WorkerWire.GetTiming(map)!.SpeedAllowed);
+
+        // An engine that does not say carries nothing, and a worker from before this said nothing.
+        var silent = new Dictionary<string, string>();
+        WorkerWire.PutTiming(silent, timing with { SpeedAllowed = null });
+        Assert.DoesNotContain("t.allowed", silent.Keys);
+        Assert.Null(WorkerWire.GetTiming(silent)!.SpeedAllowed);
+        silent["t.allowed"] = "0";
+        Assert.Null(WorkerWire.GetTiming(silent)!.SpeedAllowed);
     }
 
     [Fact]

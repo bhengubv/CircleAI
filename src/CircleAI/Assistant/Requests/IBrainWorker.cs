@@ -66,7 +66,8 @@ public sealed record BrainWorkerStatus(
 /// </param>
 /// <param name="WriteCost">
 /// How long a token of an answer took this brain to write here when an answer last measured it, as the service remembers
-/// it; null when none has (<see cref="GenerationOptions.WriteCost"/>). A brain just loaded sizes its first answer by it.
+/// it, told at the processor's full speed; null when none has (<see cref="GenerationOptions.WriteCost"/>). A brain just
+/// loaded sizes its first answer by it.
 /// </param>
 public sealed record BrainJob(
     string AskId,

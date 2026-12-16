@@ -62,6 +62,36 @@ public sealed class BrainBalanceTests : IDisposable
     }
 
     [Fact]
+    public void A_hot_device_is_not_made_to_load_its_brain_again_for_a_smaller_working_memory()
+    {
+        // StarDust, 2026-12-16: the watch grew hot, and between two questions its brain was let go and built again with half the
+        // context and its working memory at 2 bits. That took 41 seconds of the processor at full, the next question waited 38
+        // of them, and a token then took 3.19 s to write where it had taken 3.21.
+        var full = BalanceShape.Full;
+        foreach (var rung in new[] { BalanceRung.LeanMemory, BalanceRung.ShortContext, BalanceRung.NoExtras })
+        {
+            Assert.False(BalanceShape.Of(rung).LetsGoNow(built: full, workingMemoryCounts: true, memoryShort: false), $"{rung} took the brain away");
+
+            // A device out of memory is what a smaller working memory is for.
+            Assert.True(BalanceShape.Of(rung).LetsGoNow(built: full, workingMemoryCounts: true, memoryShort: true), $"{rung} freed nothing");
+        }
+
+        // Calm again, a brain that was never built smaller has nothing to grow back to...
+        Assert.False(full.LetsGoNow(built: full, workingMemoryCounts: true, memoryShort: false));
+
+        // ...and one that was loaded while the watch was hot, and so built small, gets its whole context back.
+        Assert.True(full.LetsGoNow(built: BalanceShape.Of(BalanceRung.NoExtras), workingMemoryCounts: true, memoryShort: false));
+
+        // A smaller brain is less work for a hot device, and no brain is none: neither waits for the next load.
+        Assert.True(BalanceShape.Of(BalanceRung.SmallerBrain).LetsGoNow(built: full, workingMemoryCounts: true, memoryShort: false));
+        Assert.True(BalanceShape.Of(BalanceRung.Released).LetsGoNow(built: full, workingMemoryCounts: true, memoryShort: false));
+        Assert.True(BalanceShape.Of(BalanceRung.Released).LetsGoNow(built: BalanceShape.Of(BalanceRung.SmallerBrain), workingMemoryCounts: true, memoryShort: false));
+
+        // And bits alone never reload an engine that does not read them, however short the memory.
+        Assert.False(BalanceShape.Of(BalanceRung.LeanMemory).LetsGoNow(built: full, workingMemoryCounts: false, memoryShort: true));
+    }
+
+    [Fact]
     public void A_low_battery_steps_down_one_rung_at_a_time_never_closer_than_the_gap()
     {
         var balance = new BrainBalance(file: _file);
@@ -419,5 +449,181 @@ public sealed class PictureAcrossTheLinkTests : IDisposable
         var plain = front.Submit(new AskSubmission("app:1", "other", "", AskLane.Foreground, "Hello"));
         await front.WaitAsync("app:1", plain.Record!.Id, TimeSpan.FromMinutes(2), CancellationToken.None);
         Assert.Null(brain.Jobs[^1].Messages[^1].ImageBytes);
+    }
+}
+
+// THE SERVICE'S OWN WIRING, WHICH THE TESTS ABOVE DO BY HAND. Since the second slot (2026-12-07) the door the service hands
+// out, CircleNeuronService.Asks, is a SlottedAskFront over two queues, and StepFour still cast it to one queue's class. A cast
+// that finds nothing says nothing: an app's picture was kept on disk while its question went to the brain alone, and the
+// balance, finding no queue, took it for idle and stepped down in the middle of an answer (StarDust, 2026-12-14 and 12-15).
+public sealed class StepFourReachesTheQueuesTests : IDisposable
+{
+    private static readonly TimeSpan Patience = TimeSpan.FromMinutes(2);   // a wall-clock budget: see DurableQuestionsTests
+    private readonly string _dir = Directory.CreateTempSubdirectory("circleai-queues-").FullName;
+
+    public void Dispose()
+    {
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        try { Directory.Delete(_dir, recursive: true); } catch { /* temp */ }
+    }
+
+    private sealed class Brain : IBrainWorker
+    {
+        public BrainWorkerStatus Status { get; private set; } = BrainWorkerStatus.NotStarted(DateTimeOffset.UtcNow);
+        public event EventHandler<BrainWorkerStatus>? StatusChanged;
+        public event EventHandler<AnsweringBrain>? AnsweringChanged { add { } remove { } }
+        public readonly System.Collections.Concurrent.ConcurrentQueue<BrainJob> Jobs = new();
+        public TaskCompletionSource? Hold;
+
+        public Task EnsureReadyAsync(CancellationToken ct)
+        {
+            Status = Status with { Phase = BrainPhase.Ready, ModelId = "brain" };
+            StatusChanged?.Invoke(this, Status);
+            return Task.CompletedTask;
+        }
+
+        public async IAsyncEnumerable<BrainChunk> GenerateAsync(BrainJob job, [EnumeratorCancellation] CancellationToken ct)
+        {
+            Jobs.Enqueue(job);
+            if (Hold is { } hold) await hold.Task.WaitAsync(ct);
+            else await Task.Yield();
+            yield return new BrainChunk("a cat ");
+            yield return new BrainChunk(string.Empty, Final: true, Timing: new TurnTiming(PrefillMs: 1, PromptTokens: 1, DecodeMs: 1, OutputTokens: 2));
+        }
+
+        public Task ReleaseAsync(CancellationToken ct) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private static ServiceLimits Quick => ServiceLimits.Default with { TextWriteInterval = TimeSpan.Zero };
+
+    private static async Task Until(Func<bool> done)
+    {
+        var deadline = DateTimeOffset.UtcNow + Patience;
+        while (!done() && DateTimeOffset.UtcNow < deadline) await Task.Delay(5);
+        Assert.True(done(), "it never happened");
+    }
+
+    [Theory]
+    [InlineData(AskLane.Foreground)]
+    [InlineData(AskLane.Background)]
+    public async Task A_picture_reaches_the_brain_whichever_queue_behind_the_door_takes_its_question(AskLane lane)
+    {
+        using var floorStore = new SqliteAskStore(Path.Combine(_dir, "floor.db"));
+        using var deepStore = new SqliteAskStore(Path.Combine(_dir, "deep.db"));
+        var pictures = new LinkImageStore(Path.Combine(_dir, "pictures"));
+        var floorBrain = new Brain();
+        var deepBrain = new Brain();
+        await using var floor = new RequestCoordinator(floorStore, floorBrain, Quick);
+        await using var deep = new RequestCoordinator(deepStore, deepBrain, Quick);
+        floor.Images = deep.Images = ask => pictures.For(ask.CallerKey, ask.ClientRequestId);
+        var door = new SlottedAskFront(floor, deep);
+        floor.Start();
+        deep.Start();
+
+        var picture = new byte[] { 0x89, 0x50, 0x4E, 0x47, 1, 2 };
+        pictures.Hold(picture, "app:1", "rid");
+        var ask = door.Submit(new AskSubmission("app:1", "rid", "", lane, "What is in this picture?")).Record!;
+        var done = await door.WaitAsync("app:1", ask.Id, Patience, CancellationToken.None);
+
+        Assert.Equal(AskState.Succeeded, done!.State);
+        var (answered, untouched) = lane == AskLane.Background ? (deepBrain, floorBrain) : (floorBrain, deepBrain);
+        Assert.Equal(picture, Assert.Single(answered.Jobs).Messages[^1].ImageBytes);
+        Assert.Empty(untouched.Jobs);
+    }
+
+    [Fact]
+    public async Task The_balance_waits_out_an_answer_asked_through_the_door_and_steps_down_after_it()
+    {
+        using var floorStore = new SqliteAskStore(Path.Combine(_dir, "floor.db"));
+        using var deepStore = new SqliteAskStore(Path.Combine(_dir, "deep.db"));
+        var brain = new Brain { Hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        await using var floor = new RequestCoordinator(floorStore, brain, Quick);
+        await using var deep = new RequestCoordinator(deepStore, new Brain(), Quick);
+        var door = new SlottedAskFront(floor, deep);
+        floor.Start();
+
+        var balance = new BrainBalance(new BalanceOptions { MinimumGap = TimeSpan.Zero });
+        var steps = new List<BalanceRung>();
+        using var loop = new BalanceLoop(balance, () => new BalanceReading(80, true, Heat: 1, MemoryCritical: false), () => floor.IsIdle,
+            apply: (shape, _) => { steps.Add(shape.Rung); return Task.CompletedTask; });
+
+        var ask = door.Submit(new AskSubmission("app:1", "rid", "", AskLane.Foreground, "Do lions purr?")).Record!;
+        await Until(() => !brain.Jobs.IsEmpty);
+        Assert.Null(await loop.TickAsync(CancellationToken.None));   // hot, and mid-answer: the step waits
+        Assert.Empty(steps);
+        Assert.Equal(BalanceRung.Full, balance.Current);
+
+        brain.Hold.SetResult();
+        Assert.Equal(AskState.Succeeded, (await door.WaitAsync("app:1", ask.Id, Patience, CancellationToken.None))!.State);
+        await Until(() => floor.IsIdle);
+        Assert.Equal(BalanceRung.LeanMemory, (await loop.TickAsync(CancellationToken.None))?.To);
+        Assert.Equal([BalanceRung.LeanMemory], steps);
+    }
+
+    // The service's head cannot be referenced by a test project, so its wiring is read.
+    [Fact]
+    public void The_service_gives_step_four_the_queues_themselves_never_a_cast_of_the_door()
+    {
+        var compose = Code("src", "CircleAIService", "ServiceApplication.cs");
+        var stepFour = Code("src", "CircleAIService", "Droid", "StepFour.cs");
+
+        // The door is over both queues, so what only a queue can do is set where both are in hand, by name.
+        Assert.Contains("CircleNeuronService.Asks = slotted;", compose, StringComparison.Ordinal);
+        Assert.Contains("coordinator.Images = deepCoordinator.Images = ask => CircleNeuronLinkService.Images?.For(ask.CallerKey, ask.ClientRequestId);",
+                        compose, StringComparison.Ordinal);
+        Assert.Contains("CircleNeuronLinkService.Images = images;", stepFour, StringComparison.Ordinal);
+
+        // The balance asks what the supervisor asks before it lets a brain go, and no answer is never "idle".
+        Assert.Contains("supervisor.SchedulerIdle = () => coordinator.IsIdle;", compose, StringComparison.Ordinal);
+        Assert.Contains("idle: () => supervisor.SchedulerIdle?.Invoke() == true,", stepFour, StringComparison.Ordinal);
+
+        // AND NOBODY ASKS WHAT CLASS THE DOOR IS: such a cast compiles whatever the door becomes, and finds nothing in silence.
+        var cast = new System.Text.RegularExpressions.Regex(@"\b(?:is|as)\s+(?:not\s+)?(?:[\w.]+\.)?(?:RequestCoordinator|SlottedAskFront)\b");
+        Assert.Matches(cast, "if (CircleNeuronService.Asks is CircleAI.Assistant.Requests.RequestCoordinator coordinator)");   // as StepFour had it
+        Assert.Matches(cast, "var coordinator = CircleNeuronService.Asks as CircleAI.Assistant.Requests.RequestCoordinator;");
+        var heads = new[] { Root("src", "CircleAIService"), Root("src", "CircleAI", "Device"), Root("src", "CircleAI", "Assistant.Device") };
+        var read = heads.SelectMany(Sources).ToList();
+        Assert.Contains(read, f => f.EndsWith("StepFour.cs", StringComparison.Ordinal));
+        Assert.Empty(read.Where(f => cast.IsMatch(WithoutComments(File.ReadAllText(f)))).Select(f => Path.GetFileName(f)));
+    }
+
+    [Fact]
+    public void The_supervisor_asks_what_the_brain_was_built_in_and_remembers_each_speed_with_its_heat()
+    {
+        var supervisor = Code("src", "CircleAIService", "Droid", "Inference", "InferenceSupervisor.cs");
+        var stepFour = Code("src", "CircleAIService", "Droid", "StepFour.cs");
+
+        // WHAT THE BRAIN IN MEMORY WAS BUILT IN, noted as its load ends - not the last shape asked for, which it may never have taken.
+        Assert.Contains("{ _loadedForIndex = forItsIndex; _built = shape; }", supervisor, StringComparison.Ordinal);
+        Assert.Contains("if (shape.LetsGoNow(built, workingMemoryCounts: managed, memoryShort: MemoryShort))", supervisor, StringComparison.Ordinal);
+        Assert.DoesNotContain(".Rebuilds(before", supervisor, StringComparison.Ordinal);
+
+        // ONE OWNER OF "SHORT OF MEMORY": what the balance reads is what decides whether a smaller working memory is worth a load.
+        Assert.Contains("var memory = supervisor.MemoryShort;", stepFour, StringComparison.Ordinal);
+
+        // AND A SPEED GOES TO THE DEVICE'S MEMORY WITH WHAT THE PROCESSOR WAS ALLOWED, an answer's and a validation's alike.
+        Assert.Contains("LearnSpeed(model, speed, timing.SpeedAllowed)", supervisor, StringComparison.Ordinal);
+        Assert.Contains("LearnSpeed(candidate, new TurnTiming(DecodeMs: decodeMs, OutputTokens: tokens) { SpeedAllowed = allowed });", supervisor, StringComparison.Ordinal);
+    }
+
+    private static string Code(params string[] parts) => WithoutComments(File.ReadAllText(Root(parts)));
+
+    private static string WithoutComments(string text) =>
+        System.Text.RegularExpressions.Regex.Replace(text, @"^[ \t]*///?.*$", string.Empty, System.Text.RegularExpressions.RegexOptions.Multiline);
+
+    // A folder's own source files, never what a build left in it.
+    private static IEnumerable<string> Sources(string folder) =>
+        Directory.EnumerateFiles(folder, "*.cs").Concat(
+            Directory.EnumerateDirectories(folder).Where(d => Path.GetFileName(d) is not ("obj" or "bin")).SelectMany(Sources));
+
+    private static string Root(params string[] parts)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "CircleAI.sln"))) dir = dir.Parent;
+        Assert.NotNull(dir);
+        var path = Path.Combine(dir!.FullName, Path.Combine(parts));
+        Assert.True(File.Exists(path) || Directory.Exists(path), path + " has moved - this guard points at nothing");
+        return path;
     }
 }

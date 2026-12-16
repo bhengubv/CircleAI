@@ -414,6 +414,67 @@ public sealed class BrainPlanTests : IDisposable
     }
 
     [Fact]
+    public async Task A_speed_measured_while_the_device_was_hot_is_remembered_with_its_heat_across_a_relaunch()
+    {
+        // StarDust, 2026-12-16: written at 0.31 tokens a second with the processor held to 1363 MHz of 1709, and remembered as if
+        // the watch had been cool, so the next plan on the hot watch counted the heat a second time.
+        var dir = Path.Combine(Path.GetTempPath(), "circleai-self-" + Guid.NewGuid().ToString("N")[..8]);
+        var was = SelfModel.Current;
+        try
+        {
+            using (var memory = new MemoryService(dir))
+            {
+                new SelfModel(memory).LearnSpeed(Bonsai2B.Name, 0.3107, allowed: 1363.2 / 1708.8);
+                var subject = SelfSubjects.ModelSpeed(Bonsai2B.Name);
+                for (var i = 0; i < 200 && !(await memory.AllAsync(limit: 50)).Any(a => a.Subject == subject); i++)
+                    await Task.Delay(50);
+                Assert.Equal(Bonsai2B.Name + " answered at 0.31 tokens a second on this device, its processor held to 80% of its speed",
+                             Assert.Single(await memory.AllAsync(limit: 50), a => a.Subject == subject).Text);
+            }
+
+            using (var memory = new MemoryService(dir))
+            {
+                var relaunched = new SelfModel(memory);
+                await relaunched.LoadAsync();
+                Assert.Equal(0.8, relaunched.About(Bonsai2B.Name).SpeedAllowed!.Value, 6);
+
+                SelfModel.Current = relaunched;
+                BrainSpeed.Measured = null;   // what the device remembers, not this test's table
+                Assert.Equal(0.31, BrainSpeed.MeasuredOf(Bonsai2B.Name)!.Value, 6);            // as it was measured
+                Assert.Equal(0.3875, BrainSpeed.AtFullSpeedOf(Bonsai2B.Name)!.Value, 6);       // and as a cool watch writes
+
+                // The next answer takes its place, heat and all; where nothing says how hot it was, it is as it was measured.
+                relaunched.LearnSpeed(Bonsai2B.Name, 0.39, allowed: 1);
+                Assert.Equal(0.39, BrainSpeed.AtFullSpeedOf(Bonsai2B.Name)!.Value, 6);
+                foreach (var unknown in new double?[] { null, 0, -1, 1.2, double.NaN })
+                {
+                    relaunched.LearnSpeed(Bonsai2B.Name, 0.35, unknown);
+                    Assert.Equal(0.35, BrainSpeed.AtFullSpeedOf(Bonsai2B.Name)!.Value, 6);
+                }
+
+                // A host's own table says nothing of heat, and a model that never ran has no speed at all.
+                BrainSpeed.Measured = id => id == Bonsai2B.Name ? 0.5 : null;
+                Assert.Equal(0.5, BrainSpeed.AtFullSpeedOf(Bonsai2B.Name)!.Value, 6);
+                Assert.Null(BrainSpeed.AtFullSpeedOf(Bonsai4B.Name));
+                Assert.Null(BrainSpeed.AtFullSpeedOf(""));
+            }
+
+            // Only words that say it are read for it: a speed from before this was noted says nothing.
+            const string before = "Ternary-Bonsai-2-2B answered at 0.31 tokens a second on this device";
+            Assert.Null(SelfModel.AllowedIn(before));
+            Assert.Null(SelfModel.AllowedIn(null));
+            Assert.Null(SelfModel.AllowedIn(before + ", its processor held to 0% of its speed"));
+            Assert.Null(SelfModel.AllowedIn(before + ", its processor held to half of its speed"));
+            Assert.Equal(0.31, SelfModel.SpeedIn(before + ", its processor held to 80% of its speed")!.Value, 6);
+        }
+        finally
+        {
+            SelfModel.Current = was;
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void Every_site_that_builds_a_brain_asks_the_one_factory()
     {
         // The three that wrote `new QwenTextGenerator` themselves now go through BrainFactory, and

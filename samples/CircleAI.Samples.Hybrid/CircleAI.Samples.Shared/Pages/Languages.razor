@@ -22,10 +22,14 @@
         the shared name table - two lines beneath a status reading 78, which is
         this device's actual voice catalogue. One screen, one fact, two numbers.
     *@
+    @* BOUND, NOT WRITTEN BACK. value= with a handler of its own puts the last value this page knew
+       into the box on every draw, over whatever has been typed since: on the P30 "Italian" came out
+       as "talian", and typed quickly as "IItalianItalian" (2026-12-16). @bind keeps the two in step,
+       as every other text box in the app does. *@
     <input class="search" type="search"
            placeholder="@($"Search {_all.Count} languages")"
            aria-label="Search languages"
-           value="@_query" @oninput="OnQuery" />
+           @bind="_query" @bind:event="oninput" @bind:after="Filter" />
 </div>
 
 <div class="list">
@@ -132,15 +136,9 @@
         Filter();
     }
 
-    void OnQuery(ChangeEventArgs e)
-    {
-        _query = e.Value?.ToString() ?? "";
-        Filter();
-    }
-
     void Filter()
     {
-        var q = _query.Trim();
+        var q = (_query ?? "").Trim();
         Shown = q.Length == 0
             ? _all.ToList()
             : _all.Where(l =>

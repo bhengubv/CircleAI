@@ -88,6 +88,7 @@ public sealed class TranslationThroughTheBrainTests : IDisposable
         var spy = new Spy();
         await new LlmTranslationEngine(spy).TranslateAsync(new("where is the toilet", "en", "zu"));
         Assert.True(spy.Options!.Plain);
+        Assert.Equal(0f, spy.Options.Temperature);                // it has a right answer: no chance in it
         Assert.Equal(ReasoningEffort.Off, spy.Options.Effort);
         Assert.Equal(128, spy.Options.MaxTokens);
 

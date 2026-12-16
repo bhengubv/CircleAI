@@ -26,7 +26,8 @@ public sealed class WritingSpeedTests(ITestOutputHelper output)
         },
     ];
 
-    private static GenerationOptions Greedy(int maxTokens) => new() { Temperature = 0, MaxTokens = maxTokens, Budget = PowerBudget.None };
+    private static GenerationOptions Greedy(int maxTokens, TurnTimingRecorder? timing = null) =>
+        new() { Temperature = 0, MaxTokens = maxTokens, Budget = PowerBudget.None, Timing = timing };
 
     [Fact]
     public async Task A_tool_call_does_not_measure_how_fast_an_answer_is_written_and_an_answer_does()
@@ -55,5 +56,41 @@ public sealed class WritingSpeedTests(ITestOutputHelper output)
         output.WriteLine(answered);
         Assert.NotNull(brain.WriteCost);
         output.WriteLine($"a word written in {brain.WriteCost!.Value.TotalMilliseconds:F0} ms");
+    }
+
+    // StarDust, 2026-12-16: the watch held its processor to 1363 MHz of 1709, and the speeds measured before it did were what the
+    // next answer was planned on.
+    [Fact]
+    public async Task What_a_token_costs_is_told_at_the_speed_the_processor_is_allowed_now()
+    {
+        var path = Bonsai2Model.TwoB();
+        if (path is null)
+        {
+            output.WriteLine(Bonsai2Model.Missing);
+            return;
+        }
+
+        using var brain = ManagedChatGenerator.Load(path, new ManagedGeneratorOptions { ContextLength = 1024, PrimedStartDirectory = "" });
+        double? allowed = 1;
+        brain.SpeedAllowedForTest = () => allowed;
+        await brain.GenerateAsync([new("user", "Describe a banana in two sentences, and say what it is like to eat one that is ripe.")], Greedy(24));
+        var (read, write) = (brain.ReadCost!.Value, brain.WriteCost!.Value);
+
+        allowed = 0.5;   // a heat step: half the speed, twice the time
+        Assert.Equal(read * 2, brain.ReadCost!.Value);
+        Assert.Equal(write * 2, brain.WriteCost!.Value);
+        Assert.Equal(0.5, brain.SpeedAllowed);
+
+        allowed = null;  // a kernel that stops saying: as it was measured
+        Assert.Equal(read, brain.ReadCost!.Value);
+
+        // And measured while held back, it is quicker once the device has cooled.
+        allowed = 0.5;
+        var timing = new TurnTimingRecorder();
+        await brain.GenerateAsync([new("user", "Describe a mango in two sentences, and say what it is like to eat one that is ripe.")], Greedy(24, timing));
+        Assert.Equal(0.5, timing.SpeedAllowed);   // and the turn says so, for the service to remember its speed with
+        var hot = brain.WriteCost!.Value;
+        allowed = 1;
+        Assert.Equal(hot / 2, brain.WriteCost!.Value);
     }
 }

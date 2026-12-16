@@ -1,0 +1,46 @@
+/*
+    Circle AI without its brain: what is missing, why it matters, and what to press. A card at the
+    top of Home, because until it is dealt with nothing under it can answer. It had no styles at all
+    until 2026-12-16.
+*/
+
+.pairing {
+    display: flex;
+    flex-direction: column;
+    gap: 0.625rem;
+    padding: 1rem;
+    color: var(--on-surface);
+    background: var(--card);
+    border: 1px solid var(--brand-blue);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+}
+
+.pairing-title {
+    font-size: 1.125rem;
+    font-weight: 700;
+    color: var(--on-surface);
+}
+
+.pairing-why,
+.pairing-how,
+.pairing-gate {
+    margin: 0;
+    font-size: 0.9375rem;
+    line-height: 1.45;
+    color: var(--on-surface-soft);
+}
+
+.pairing-go {
+    font: inherit;
+    font-weight: 600;
+    min-height: 2.75rem;
+    padding: 0 1.1rem;
+    color: var(--card-btn-ink);
+    background: var(--card-btn-fill);
+    border: 0;
+    border-radius: var(--radius);
+    cursor: pointer;
+}
+
+.pairing-go:active { background: var(--blue-press); }

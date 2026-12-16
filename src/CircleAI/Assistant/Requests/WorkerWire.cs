@@ -285,6 +285,7 @@ public static class WorkerWire
         if (t.ModelId is not null) map["t.model"] = t.ModelId;
         if (t.KvPath is not null) map["t.kv"] = t.KvPath;
         if (t.Finish is not null) map["t.finish"] = t.Finish;
+        if (t.SpeedAllowed is { } allowed) map["t.allowed"] = allowed.ToString("R", CultureInfo.InvariantCulture);
     }
 
     /// <summary>Read a timing, or null when the map carries none.</summary>
@@ -298,7 +299,11 @@ public static class WorkerWire
             EnrichMs: Long(map, "t.enrich", -1), PrefillMs: Long(map, "t.prefill", -1),
             PromptTokens: Int(map, "t.ptok", -1), DecodeMs: Long(map, "t.decode", -1),
             OutputTokens: Int(map, "t.otok", -1), TtftMs: Long(map, "t.ttft", -1),
-            ModelId: model, KvPath: kv, Finish: finish);
+            ModelId: model, KvPath: kv, Finish: finish)
+        {
+            SpeedAllowed = map.TryGetValue("t.allowed", out var share)
+                && double.TryParse(share, NumberStyles.Float, CultureInfo.InvariantCulture, out var allowed) && allowed is > 0 and <= 1 ? allowed : null,
+        };
     }
 
     // ── status ───────────────────────────────────────────────────────────────

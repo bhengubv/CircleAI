@@ -97,10 +97,8 @@ public sealed partial class ServiceApplication
             var images = new LinkImageStore(System.IO.Path.Combine(FilesDir!.AbsolutePath, "CircleAI", "pictures"));
             var swept = images.Sweep(TimeSpan.FromDays(1));
             if (swept > 0) CircleLog.Info("Setup", $"pictures: {swept} older than a day removed");
-            CircleNeuronLinkService.Images = images;
+            CircleNeuronLinkService.Images = images;   // where both queues look for a question's picture (ComposeRequestPath)
             CircleNeuronLinkService.Shrink = bytes => AndroidImageShrink.Shrink(bytes, ImageBudget.VisionMaxEdge);
-            if (CircleNeuronService.Asks is CircleAI.Assistant.Requests.RequestCoordinator coordinator)
-                coordinator.Images = ask => images.For(ask.CallerKey, ask.ClientRequestId);
             CircleNeuronService.Readiness?.Setting(ReadinessSettings.TurnImages, "1");
         });
 
@@ -112,12 +110,15 @@ public sealed partial class ServiceApplication
             // A HOT PHONE IS NOT FORGOTTEN BY A RESTART: the remembered rung is the first load's shape.
             _ = supervisor.ReshapeAsync(balance.Shape, CancellationToken.None);
 
-            var coordinator = CircleNeuronService.Asks as CircleAI.Assistant.Requests.RequestCoordinator;
             var prefs = preferences;
             _balanceLoop = new BalanceLoop(
                 balance,
                 read: () => BalanceNow(supervisor),
-                idle: () => coordinator?.IsIdle ?? true,
+                // THE SUPERVISOR'S OWN ANSWER, the one it asks before it lets a brain go, so the two cannot disagree. This asked a
+                // cast of CircleNeuronService.Asks, which found no queue once Asks was the door over two (2026-12-07), and took
+                // that for idle: on StarDust the balance stepped down mid-answer (2026-12-14 and 12-15). The supervisor kept
+                // the brain, so the step never took effect, and a calm watch then loaded the brain again for nothing.
+                idle: () => supervisor.SchedulerIdle?.Invoke() == true,
                 apply: supervisor.ReshapeAsync,
                 prime: ct => CircleNeuronService.Brain?.EnsureReadyAsync(ct) ?? Task.CompletedTask,
                 rest: supervisor.RestIfIdleAsync,
@@ -184,7 +185,7 @@ public sealed partial class ServiceApplication
             CircleAI.Hosting.ThermalState.Serious => 1,
             _ => 0,
         });
-        var memory = DateTimeOffset.UtcNow - supervisor.LastCriticalTrim < TimeSpan.FromMinutes(10);
+        var memory = supervisor.MemoryShort;
         return new BalanceReading(power.BatteryPercent, power.Charging, heat, memory);
     }
 

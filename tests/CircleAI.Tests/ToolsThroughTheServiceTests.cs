@@ -68,6 +68,7 @@ public sealed class ToolsThroughTheServiceTests : IDisposable
     {
         public readonly List<string> Agentic = [];
         public readonly List<string> Tools = [];
+        public readonly List<GenerationOptions?> StreamedWith = [];
         public int Streams;
         public string AgenticAnswer = "Twelve times eight is 96.";
 
@@ -82,6 +83,7 @@ public sealed class ToolsThroughTheServiceTests : IDisposable
                                                          [EnumeratorCancellation] CancellationToken ct = default)
         {
             Streams++;
+            StreamedWith.Add(options);
             await Task.Yield();
             yield return "<tool_call>";
         }
@@ -186,6 +188,21 @@ public sealed class ToolsThroughTheServiceTests : IDisposable
         Assert.Equal(1, service.Streams);
         Assert.Single(service.Agentic);
         Assert.Equal("<tool_call>", string.Concat(chunks.Select(c => c.Text)));
+    }
+
+    [Fact]
+    public async Task Text_to_work_on_takes_the_likeliest_word_and_a_turn_is_answered_as_talk()
+    {
+        // THE QUEUE CARRIES A MESSAGE, NOT ITS CALLER'S OPTIONS, so the translation engine asking for no chance was
+        // never heard here: on the P30 the same sentence was translated twice, two different ways (2026-12-16).
+        var service = new ToolBrain();
+        await using var worker = new InProcessBrainWorker(_ => Task.FromResult(new InProcessBrain(service, "brain")));
+        var turn = new BrainJob("a1", [new("user", "Tell me about the sea.")], "Tell me about the sea.", 80, false, DateTimeOffset.UtcNow.AddMinutes(1));
+
+        await foreach (var _ in worker.GenerateAsync(turn with { AskId = "a2", Plain = true }, CancellationToken.None)) { }
+        await foreach (var _ in worker.GenerateAsync(turn, CancellationToken.None)) { }
+
+        Assert.Equal([0f, GenerationOptions.ChatTemperature], service.StreamedWith.Select(o => o!.Temperature));
     }
 
     [Fact]

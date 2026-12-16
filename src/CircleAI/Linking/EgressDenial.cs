@@ -15,6 +15,9 @@
 // never writes and never reads; absent decodes to None, which is the old behaviour.
 
 using System;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace CircleAI.Linking;
 
@@ -54,4 +57,59 @@ public static class EgressDenialCode
     public static EgressDenial Parse(string? code) =>
         !string.IsNullOrEmpty(code) && Enum.TryParse<EgressDenial>(code, ignoreCase: false, out var d)
             ? d : EgressDenial.None;
+}
+
+/// <summary>
+/// What an app does when the service holds a reply until the person passes the device lock: say so,
+/// once, and make the same request again until they have.
+/// </summary>
+/// <remarks>
+/// ONE WAY WITH THE LOCK FOR EVERYTHING IT HOLDS (2026-12-15). A question, the ears and the voice each
+/// asked for the lock in place, each with its own copy of this loop; a picture and a draft had none, and
+/// printed "Open Circle AI and confirm it's you to continue." inside Circle AI, with nothing to press.
+/// Sound (<see cref="LinkAudioLock"/>) and every ask (LinkedBrain) come here now.
+/// </remarks>
+internal static class LinkLock
+{
+    /// <summary>
+    /// Makes the request; when it is held at the device lock, says so once and makes it again until it
+    /// is let through, the reason changes, or the wait is up.
+    /// </summary>
+    /// <param name="attempt">The request - made once, and again only while it is held at the lock.</param>
+    /// <param name="read">Whether a reply was let through and, when it was not, the reason it carries.</param>
+    /// <param name="withheld">Told the reason, once, when the reply is a <see cref="EgressDenial"/>.</param>
+    /// <param name="ct">Stops the waiting; thrown when it does.</param>
+    /// <param name="wait">How long to wait for the person; <see cref="LinkAudioLock.Wait"/> when null.</param>
+    /// <param name="every">How often to ask again; <see cref="LinkAudioLock.Every"/> when null.</param>
+    /// <returns>The last reply: let through, refused for another reason, or still held when the wait ran out.</returns>
+    internal static async Task<T> OnceUnlockedAsync<T>(
+        Func<CancellationToken, Task<T>> attempt,
+        Func<T, (bool Ok, string? Reason)> read,
+        Action<EgressDenial>? withheld,
+        CancellationToken ct = default,
+        TimeSpan? wait = null,
+        TimeSpan? every = null)
+    {
+        ArgumentNullException.ThrowIfNull(attempt);
+
+        var reply = await attempt(ct).ConfigureAwait(false);
+        var (ok, reason) = read(reply);
+        if (ok) return reply;
+
+        var denial = EgressDenialCode.Parse(reason);
+        if (denial != EgressDenial.None) withheld?.Invoke(denial);
+        if (denial != EgressDenial.NeedsUnlock) return reply;
+
+        var waited = Stopwatch.StartNew();
+        var limit = wait ?? LinkAudioLock.Wait;
+        var step = every ?? LinkAudioLock.Every;
+        while (waited.Elapsed < limit)
+        {
+            await Task.Delay(step, ct).ConfigureAwait(false);
+            reply = await attempt(ct).ConfigureAwait(false);
+            (ok, reason) = read(reply);
+            if (ok || EgressDenialCode.Parse(reason) != EgressDenial.NeedsUnlock) break;
+        }
+        return reply;
+    }
 }

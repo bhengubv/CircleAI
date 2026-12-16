@@ -250,6 +250,10 @@ public sealed class InProcessBrainWorker : IBrainWorker
                 Effort = job.Effort,
                 ThinkingBudget = job.ThinkingBudget,
                 Plain = job.Plain,
+                // TEXT TO WORK ON HAS A RIGHT ANSWER, A TURN DOES NOT (2026-12-16): a plain job - a translation, a
+                // known-answer check - takes the likeliest word each time. The queue carries the message and not the
+                // caller's options, so the translation engine asking for that was never heard here.
+                Temperature = job.Plain ? 0f : GenerationOptions.ChatTemperature,
                 JustRead = job.JustRead,
                 Conversation = job.Conversation,
                 Spoken = job.Spoken,
@@ -442,7 +446,7 @@ public sealed class InProcessBrainWorker : IBrainWorker
             TtftMs: ttft,
             ModelId: modelId,
             KvPath: recorder.KvPath,
-            Finish: recorder.Finish ?? "eos"));
+            Finish: recorder.Finish ?? "eos") { SpeedAllowed = recorder.SpeedAllowed });
 
     // The turn a tool turn answers: the last the person said (the coordinator's conversation ends on it).
     private static string LastUserTurn(IReadOnlyList<ChatMessage> messages)

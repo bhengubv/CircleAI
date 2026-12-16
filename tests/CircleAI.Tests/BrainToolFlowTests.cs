@@ -62,6 +62,16 @@ public class BrainToolFlowTests
             return Task.FromResult(_tooled);
         }
 
+        /// <summary>The question a streamed turn was told it was asked, apart from its prompt.</summary>
+        public string? AskedQuestion { get; private set; }
+
+        public Task<string> AskAsync(
+            string prompt, string? question, Action<string>? token = null, CancellationToken ct = default)
+        {
+            AskedQuestion = question;
+            return AskAsync(prompt, token, ct);
+        }
+
         /// <summary>The RAW question the engine routed to the tool path, or null.</summary>
         public string? ToolQuestion { get; private set; }
 
@@ -95,6 +105,23 @@ public class BrainToolFlowTests
         Assert.Equal(new[] { "Ninety", "-six." }, shown); // every fragment shown
         Assert.False(toolStarted);                        // no tool banner
         Assert.Equal(0, brain.ToolCalls);                 // executor never ran
+    }
+
+    [Fact]
+    public async Task A_streamed_turn_says_what_was_asked_apart_from_what_the_model_reads()
+    {
+        // On the P30 a tile's "I have a health question" reached the service inside 449 characters of the
+        // subject's framing, with nothing to say which part was the question: it was thought about for over a
+        // minute, where the service has an answer to it that takes none (2026-12-16).
+        var brain = new FakeBrain(new[] { "Sure." });
+
+        await brain.AskMaybeToolsAsync("You help with health.\n\nI have a health question", _ => { }, question: "I have a health question");
+        Assert.Equal("I have a health question", brain.AskedQuestion);
+
+        // AND THE SECOND PASS SAYS IT TOO, when the model asked for a tool itself.
+        var calling = new FakeBrain(new[] { ACall }, tooled: "96");
+        await calling.AskMaybeToolsAsync("composed", _ => { }, question: "how many eggs are in eight dozen");
+        Assert.Equal("how many eggs are in eight dozen", calling.ToolQuestion);
     }
 
     [Fact]

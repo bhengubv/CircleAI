@@ -25,15 +25,29 @@ namespace CircleAI.Inference;
 /// <summary>A generator that knows how long reading a prompt will take it.</summary>
 public interface IReadingGenerator
 {
-    /// <summary>How long one prompt token took to read when last measured; null until one was.</summary>
+    /// <summary>
+    /// How long one prompt token takes to read, as last measured and at the speed the processor is allowed now
+    /// (<see cref="SpeedAllowed"/>); null until one was measured.
+    /// </summary>
     TimeSpan? ReadCost { get; }
 
     /// <summary>
-    /// How long one token of an answer took to write when last measured; null until one was, or for a brain that does
-    /// not say. Measured where the brain runs (2026-12-12): the inference process keeps no memory of the device's speeds,
-    /// and an answer sized to them there was never sized at all.
+    /// How long one token of an answer takes to write, as last measured and at the speed the processor is allowed now; null
+    /// until one was measured, or for a brain that does not say. Measured where the brain runs (2026-12-12): the inference
+    /// process keeps no memory of the device's speeds, and an answer sized to them there was never sized at all.
     /// </summary>
     TimeSpan? WriteCost => null;
+
+    /// <summary>
+    /// How fast the processor may run this brain now, as a share of its top speed: 1 when nothing holds it back, less when heat
+    /// does; null where nothing says. The two costs above are told at it already; a speed remembered from before is not.
+    /// </summary>
+    /// <remarks>
+    /// AN ANSWER IS PLANNED ON WHAT THE DEVICE CAN DO NOW (2026-12-16). On StarDust, hot, the answer after a web search was
+    /// planned at the speed the pass before it had measured, on a cooler watch; read slower than that, it met its end before a
+    /// word was written, on two days running.
+    /// </remarks>
+    double? SpeedAllowed => null;
 
     /// <summary>The tokens of this conversation it would have to read, leaving out what it already holds.</summary>
     int Unread(IReadOnlyList<ChatMessage> messages, IReadOnlyList<ToolDefinition>? tools);

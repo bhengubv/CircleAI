@@ -24,6 +24,9 @@
 //   a minimum gap no two changes closer than ten minutes, up or down;
 //   between turns the loop applies a change only while the queue is idle, never mid-answer.
 //
+// AND A CHANGE LOADS THE BRAIN AGAIN ONLY WHERE THAT HELPS (2026-12-16; LetsGoNow): a smaller working memory frees memory, and a
+// hot phone or a flat battery is not short of it. A brain in memory keeps the one it has, and its next load takes the rung's.
+//
 // AND IT REMEMBERS PER DEVICE WHAT WORKED: the rung a kind of pressure needed last time is where it
 // starts next time, instead of walking down the ladder again while the phone overheats. The memory
 // and the current rung are kept in a small file, so a restart does not forget a hot phone.
@@ -112,6 +115,26 @@ public sealed record BalanceShape(
         return (workingMemoryCounts && from.KvMode != KvMode)
                || Math.Abs(from.ContextShare - ContextShare) > 0.001
                || from.SmallerBrain != SmallerBrain;
+    }
+
+    /// <summary>
+    /// Whether a brain built in <paramref name="built"/> is let go for this shape now. Where it is not, its next load takes it.
+    /// </summary>
+    /// <param name="built">The shape the brain in memory was built in, whatever has been asked of it since.</param>
+    /// <param name="workingMemoryCounts">Whether its engine reads the working memory's bits (<see cref="Rebuilds"/>).</param>
+    /// <param name="memoryShort">Whether the device is short of memory.</param>
+    /// <remarks>
+    /// A SMALLER WORKING MEMORY IS WORTH A LOAD ONLY TO A DEVICE SHORT OF MEMORY (StarDust, 2026-12-16). The watch grew hot, and
+    /// between two questions its brain was let go and built again with half the context and its working memory at 2 bits:
+    /// forty-one seconds of the processor at full on a watch that had to cool, thirty-eight of them waited out by the next
+    /// question, and a token then took 3.19 s to write where it had taken 3.21. A smaller brain is less work and no brain is
+    /// none, so neither waits; and a brain that was built smaller, loaded while the device was hot, grows back once it is calm.
+    /// </remarks>
+    public bool LetsGoNow(BalanceShape built, bool workingMemoryCounts, bool memoryShort)
+    {
+        ArgumentNullException.ThrowIfNull(built);
+        if (Released || SmallerBrain != built.SmallerBrain) return true;
+        return Rebuilds(built, workingMemoryCounts) && (memoryShort || Rung < built.Rung);
     }
 
     /// <summary>One line for a log.</summary>

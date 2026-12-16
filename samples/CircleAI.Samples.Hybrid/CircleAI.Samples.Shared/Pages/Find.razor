@@ -76,7 +76,7 @@
                     *@
                     @if (hit.Confidence < 0.95)
                     {
-                        <span class="find-hit-sure">about @(hit.Confidence * 100)% sure</span>
+                        <span class="find-hit-sure">about @Math.Round(hit.Confidence * 100)% sure</span>
                     }
                 </li>
             }

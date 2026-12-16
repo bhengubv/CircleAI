@@ -50,6 +50,10 @@ public sealed class OnnxTextEmbedder : ITextEmbedder, IEmbeddingEncoder, IDispos
         _pieces = SentencePieceUnigram.FromModelProto(sentencePieceModelPath);
     }
 
+    /// <summary>Whether the graph is open, and its memory taken; it opens on first use.</summary>
+    /// <remarks>Read without the gate, which a sentence being embedded holds to its end: nobody asking this need wait for it.</remarks>
+    internal bool IsOpen => Volatile.Read(ref _session) is not null;
+
     /// <summary>The vector width, read from the graph (opens it on first use).</summary>
     public int Dimension
     {

@@ -1,0 +1,76 @@
+/*
+    Make music. The feels are the screen - one press makes a piece - so they are big enough for a
+    thumb and wrap to the width there is. It had no styles at all until 2026-12-16.
+*/
+
+.music {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+}
+
+.music-lead,
+.music-none {
+    margin: 0;
+    font-size: 1.0625rem;
+    line-height: 1.5;
+    color: var(--ink);
+}
+
+.music-moods {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+    gap: 0.625rem;
+}
+
+.music-mood {
+    font: inherit;
+    font-weight: 600;
+    min-height: 52px;
+    padding: 0 0.75rem;
+    color: var(--brand-blue);
+    background: transparent;
+    border: 1px solid var(--brand-blue);
+    border-radius: 999px;
+    cursor: pointer;
+}
+
+.music-mood:active { background: var(--press); }
+.music-mood:disabled { opacity: 0.45; cursor: default; }
+
+/* The one that was made: the only solid blue in the grid. */
+.music-mood-on,
+.music-mood-on:disabled {
+    color: var(--on-brand);
+    background: var(--brand-blue);
+    opacity: 1;
+}
+
+.music-status {
+    margin: 0;
+    font-size: 0.9375rem;
+    text-align: center;
+    color: var(--ink-soft);
+}
+
+.music-play {
+    font: inherit;
+    font-weight: 600;
+    min-height: 2.75rem;
+    padding: 0 1.1rem;
+    color: var(--brand-blue);
+    background: transparent;
+    border: 1px solid var(--hairline);
+    border-radius: 999px;
+    cursor: pointer;
+}
+
+.music-play:active { background: var(--press); }
+
+/* A path has no spaces to break at, and one line of it is wider than the phone. */
+.music-where {
+    margin: 0;
+    font-size: 0.8125rem;
+    color: var(--ink-soft);
+    overflow-wrap: anywhere;
+}

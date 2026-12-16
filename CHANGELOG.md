@@ -4,7 +4,9 @@ All notable changes to the CircleAI runtime are documented here. The format
 is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — **A C# engine of our own, and an assistant you can talk to on a cheap phone**
+## [Unreleased]
+
+## [3.9.3] — 2026-12-16 — **A C# engine of our own, and an assistant you can talk to on a cheap phone**
 
 Since 3.9.2 CircleAI has its own language model engine, written in C#, and the spoken assistant on top of
 it runs on a P30 Lite: the first sound after a question went from 71 s to about 2.6 s, and the answer
@@ -18,7 +20,7 @@ holds the thread of the conversation.
   205 tokenizer texts.
 - **The Bonsai 2 fleet** through `IChatGenerator`, with lossless MTP speculative decoding on the files
   that carry a head.
-- **Sight:** the 2B describes a picture through its vision tower.
+- **Sight:** the 2B can describe a picture when its vision tower is beside it. Phones do not fetch the tower yet.
 - **Tool calls** in Qwen3.5's own form, held to each tool's signature while they are written.
 - **An effort router:** how hard to think, per question, learned per device.
 - **Translation** through the device's own brain.
@@ -34,7 +36,8 @@ holds the thread of the conversation.
 
 ### Added — elsewhere
 
-- Search by meaning, and a memory store scored on its compressed codes.
+- Search by meaning, where the phone has about 1,3 GB of memory free, and a memory store scored on its compressed
+  codes.
 - Domain packs, and who said what in a transcribed recording.
 - A Kokoro Italian voice.
 - A selector that chooses transports by the stated cascade.
@@ -58,6 +61,26 @@ holds the thread of the conversation.
 - `SpokenTurnClock` times every turn from the last word to the first sound; `ClipCapture` puts a recording
   in the microphone's place; `tools/spoken-bar` holds the scripts, recordings' maker, driver and scoring.
 
+### Added — Transcribe and Translate
+
+- **Words while they are still being said:** Transcribe put nothing on the screen until a piece of speech had
+  ended, so on the P30 the first words came 21 s after Start and 23 s of commentary only at Stop. The piece
+  being said now shows as it grows - from the service's live ears where it has them for the language, and
+  otherwise by reading the piece again every 3 s, one reading at a time. The first words came about 6 s after
+  Start.
+- **The service's live ears over the link** (`LinkAudioVerb.Hear`, audio wire version 3): an app feeds them as
+  it records and reads the words so far. A service with none for the language says so, an older one refuses the
+  verb, and the app reads its pieces as before.
+- **What the ears heard, written down only on purpose:** with the capture-dump marker present the recogniser
+  writes the words of every piece and read-back to the log (`stt heard (en, p=0.67): "…"`), in numbered parts
+  when long. Off by default, because the listening is not kept.
+- **Translate across the language barrier:** typing, sending and the empty box are pictures rather than English
+  words, every language is named in its own script as well ("Japanese / 日本語"), and each side sees the other
+  side's language in its own words. Home's "Or type instead" is a picture too.
+- **An ask's outcome stays on the device:** the service writes each ask's lines (accepted, how it ended, its
+  timing) to its own log file as well as logcat, which drops the busiest app's lines first. None of them holds
+  what was asked or answered.
+
 ### Changed
 
 - **The 64-bit service APK runs on CoreCLR,** which the speed depends on. The build warns (XA1040) that it
@@ -77,12 +100,108 @@ holds the thread of the conversation.
 - What the assistant cannot do it now says it cannot, instead of answering something else.
 - "What day does Christmas fall on?" got today's date; a correction such as "No, I meant eight times nine"
   reached the brain instead of the sum; "Stop." got a paragraph.
+- **Answers on a watch:** on a Pixel Watch 3 (32-bit, the 2B on scalar C#, about 2,5 s a token) a tool turn was
+  handed 618 tokens of tool schemas and stopped 48 tokens in, and "explain rain" drew a skill on money. Now a turn
+  takes only the tools it can read in time, every step of progress moves the deadline and an answer has an
+  8-minute end, notes and answers are sized to the speeds the device measured with a quarter of the writing time
+  spare, a tool's result is cut to what fits (291 tokens to 75 on the watch), "explain" and "how does X work" no
+  longer pick skills by those words, and a retried ask runs no tool twice.
+- **Heat costs neither the conversation nor the answer:** a hot device keeps the brain it has loaded. Loading it
+  again with a smaller working memory took 41 s on a hot watch and made it no faster. A brain loaded while the
+  device is hot converts its primed start to 2 bits instead of reading it again (609 tokens in 1,2 s). An answer
+  running out of time ends on the sentence it has finished: on the watch that was 78 s before its end, where it
+  used to be cut mid-word and the half sentence dropped.
+- **A quoted title's question ended the answer:** on the watch an answer running out of time ended at
+  `...titled "Do Lions Actually Purr?`. The "?" was the title's, so the quote never closed and the question was
+  never answered. A stop inside a quote or a bracket still open no longer ends the answer's sentence. A cut answer
+  ends on its last whole sentence outside every quote and bracket. With none, an answer cut inside a quote ends on
+  the last stop inside it, with the quote closed; one with nothing left open stays as it is.
+- **An answer after a tool call ended half a sentence long:** the call and the answer shared one record of how the
+  turn ended, and the call's "eos" was kept. So an answer cut at its length went out as finished and was never
+  brought back to its last whole sentence. On the watch it stopped at "it's not clear if this". Each pass now says
+  how it ended.
+- **Web search said nothing was found when the search service had shown a bot check:** now and then DuckDuckGo
+  answers with its bot check (status 202) instead of results. Any 2xx was read as a results page, so the check came
+  back as "No results found" and the answer said the web knew nothing. That happened to both of StarDust's searches
+  on 14 December, and to 2 of 8 tries from a PC. A check is now asked again after a second, and a second check is
+  said for what it is.
+- **Carry on in Transcribe erased everything said before it:** each part's read-back now adds a line. On the P30
+  a 42-character first part was lost behind a 240-character second one.
+- **Pieces of a Transcribe session were refused on their way to the service:** Android holds about 1 MB for
+  everything in flight to one process, and a 25 s piece (800 KB) or a 20,7 s reading (663 KB) did not always
+  fit, so their words never reached the screen. The app now cuts its pieces at 10 s and sends one reading at a
+  time; the closing pass still reads the whole recording, as a file.
+- **The session's log line gave the read-back's length as the live text's:** it is measured before the
+  read-back replaces it.
+- **A spoken answer held at the device lock was silent:** the voice asks for the lock and waits up to 90 s for it.
+- **A refusal at the device lock was taken for what the person had said:** an audio reply carries its typed
+  reason, so the app raises the lock instead of asking the brain "Open Circle AI and confirm it's you to
+  continue."
+- **A Japanese voice spoke English:** the brain is told the language it translates into in that language's own
+  words as well ("Japanese (日本語)").
+- **Transcribe wrote down the phone's own voice:** a translation still being said when a session started went
+  into the meeting. A session now leaves out whatever the phone is saying.
+- **An answer on a hot device ran out of time:** it was planned at the speed the device had while it was cooler. A
+  hot watch holds its processor to 80% of its speed, or to half, and every answer is now planned at the speed
+  allowed at that moment. A search result there is no time to read is left out, and the answer comes from what the
+  model knows. Asked at 43 °C, the watch answered in 435 to 452 s.
+- **A question asked of a watch from cold ran out of time:** the model's layers are now asked of the storage ahead
+  of their turn. A question that needs a web search was answered from cold in 392 to 448 s, four times out of four,
+  where both earlier tries had failed.
+- **An answer could begin with the model's own working-out:** a question that used up its thinking time had its
+  thought finished in the answer. The thought is now closed with the words the model's makers publish for that, and
+  the answer comes from what was thought so far. Of 15 questions cut off in mid-thought, 5 had working-out in their
+  answers before and none has now; on the P30, 5 of 5 were clean.
+- **Answers crawled after a pause:** after three quiet minutes the brain let go of its 368 MB, but its process kept
+  it, so on the P30 the next question found too little memory and read the model from storage for every word (about
+  0,5 tokens a second instead of 7 to 9). The memory goes back to the phone at once now, and every turn looks again
+  whether the model fits.
+- **The newest message in Chat was off the screen** once the conversation was longer than the screen. It stays in
+  view now.
+- **Leaving Chat lost the conversation** and any answer still on its way. Both are there when you come back.
+- **"Draft a document" was always refused where the big brain cannot load,** as on the P30. The small brain writes
+  it now (a short letter in 9 s), and the whole draft can be read beside a long conversation.
+- **A Services tile hid the question from the service:** the tile's own text was put in front of it, so "I have a
+  health question" took 75 s on the P30. It is answered at once now, and "Play a game with me" is no longer told "I
+  can't play music yet".
+- **A web search could carry what the assistant remembers about you:** it was given everything put in front of the
+  question. It looks up only the question now, and a result no longer ends in the middle of a word.
+- **Being locked was a dead end inside the app:** a picture, a draft or a question about the weather, news or
+  battery that was held at the device lock printed "Open Circle AI and confirm it's you" inside Circle AI. They ask
+  for the lock and carry on by themselves now, and an answer held halfway does the same.
+- **The unlock sheet could not be closed on Android 10:** it came straight back. Closing it leaves the app now, and
+  the app asks again the next time it is opened.
+- **Transcribe lost its words:** a meeting taken down live was not kept, and leaving the screen emptied it. It is
+  kept on the phone now, and the words stay on the screen until you press Clear.
+- **Find could bring the whole phone down:** searching by meaning opens a 428 MB model, and nothing looked whether
+  the phone had room for it. On the P30 one search ended about twenty apps, and the assistant itself for three
+  minutes. Where there isn't the room, Find searches by words now.
+- **Transcribe and Translate gave no sign they were working:** Transcribe says "Listening…" until the first words
+  come, and Translate shows its waiting dots for every sentence, not only the first.
+- **The same sentence could be translated differently each time:** translation now takes the likeliest words. Into
+  Japanese, 6 of 8 everyday sentences kept their meaning that way, against 12 of 24 before.
+- **The language search lost letters** when they were typed quickly: "Italian" became "talian".
+- **Wolverine showed program code on two of its tabs** and pushed the fourth off the screen, and its self-heal check
+  gave no sign it was running. The tabs show their counts now, and the check says "Checking…" and then what came of
+  it.
+- **Chat stayed on "Getting ready"** when it was opened while the brain was loading, and a picture that could not be
+  read left its answer waiting for ever.
+- **Failures are said the same way on every screen,** a full phone among them.
+- **Read a picture, Find, Music, sending the app to somebody and Chat's three examples had no styling.** One of
+  those examples, the weather, was something it cannot answer, and it has been replaced.
+- **Two Services tiles opened the wrong screen:** Interpret opens Translate now, and Read a picture opens its own
+  screen.
 
 ### Known limits
 
 - Timers, alarms, reminders, music and calls are not there yet, and it says so.
 - The voice is a small model and sounds it.
 - The live ears are English only, and their model is not in the catalogue yet: it is side-loaded.
+- Pictures do not work on the P30 yet: the model it uses for them, SmolVLM, fails on every one.
+- On a very hot watch there can be room for one sentence only, and it may say no more than that the search result
+  could not be read.
+- On Android 15 and later, Android ends the service after six hours when it runs without the microphone, as it does
+  on a watch. 3.9.2 does the same.
 
 ## [3.9.2] — 2026-10-25 — **A publish says what it cannot do, and Wolverine says green or red**
 

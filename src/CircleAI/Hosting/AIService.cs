@@ -858,7 +858,7 @@ public sealed class AIService : IAIService
             // five left - so the answer ran to its end reading it, 80 tokens in. A result that would take more than half of
             // what is left is cut to that, from its end, on a whole sentence, and the model told so; when not even the
             // smallest part of it and a sentence of answer fit, the words already written are the answer, and with none the
-            // smallest part is read and the answer's end decides.
+            // answer is given without it.
             if (fresh.Count > 0 && left is { } time && turn.ToRead is { } toRead
                 && generator is IReadingGenerator { ReadCost: { Ticks: > 0 } readCost } reader
                 && readCost * toRead > time * NotesShare)
@@ -873,7 +873,7 @@ public sealed class AIService : IAIService
                     break;
                 }
                 turn = cut ?? await CutResultsAsync(history, fresh, turn, reader, readCost, time, prompt, generator, options,
-                    linked.Token, smallest: true).ConfigureAwait(false) ?? turn;
+                    linked.Token, none: true).ConfigureAwait(false) ?? turn;
             }
             fresh.Clear();
             var prepared = turn.Messages;
@@ -1079,6 +1079,11 @@ public sealed class AIService : IAIService
     /// <paramref name="keep"/> characters when that is given (<see cref="CutWithin"/>; none at all at 0), and the model told
     /// that it was cut. With no <paramref name="keep"/> it is the result whole, as the loop always handed it on.
     /// </summary>
+    /// <remarks>
+    /// NOTHING, AND CUT, IS WHAT THE 2B ANSWERS BEST (2026-12-16, four questions on the real model): "I was unable to retrieve
+    /// the search results. However, I know that lions do not purr" - where 80 characters of the same search had it say there was
+    /// no definitive answer, and told of an error it had lions say "mew".
+    /// </remarks>
     private static string ToolMessage(ToolResult result, int? keep = null)
     {
         if (!result.Success)
@@ -1119,21 +1124,31 @@ public sealed class AIService : IAIService
     /// <summary>
     /// The tool turn prepared again with what its last calls gave back cut - each result its share - to what half of
     /// <paramref name="time"/> reads, so the other half writes the answer. Null when not even the smallest part of them and a
-    /// sentence of answer fit in <paramref name="time"/>, unless <paramref name="smallest"/>, which reads that part whatever
-    /// the time. The cut stands in <paramref name="history"/> for the passes after.
+    /// sentence of answer fit in <paramref name="time"/> with room for the device to slow (<see cref="Slowing"/>); with
+    /// <paramref name="none"/>, the turn with none of them in it. The cut stands in <paramref name="history"/> for the passes after.
     /// </summary>
+    /// <remarks>
+    /// NONE OF IT, NOT A PART THAT CANNOT BE READ (2026-12-16). With nothing written before the call the smallest part was read
+    /// whatever the time, and the answer's end decided. On StarDust on 2026-12-14 and 12-15, hot, it decided before a word was
+    /// written: 56 of 66 tokens read, then 48 of 66. Without the result each turn was 34 tokens, and an answer.
+    /// </remarks>
     private async Task<PreparedTurn?> CutResultsAsync(List<ChatMessage> history, List<(int At, ToolResult Result)> fresh,
         PreparedTurn turn, IReadingGenerator reader, TimeSpan readCost, TimeSpan time, string prompt, IChatGenerator generator,
-        GenerationOptions? options, CancellationToken ct, bool smallest = false)
+        GenerationOptions? options, CancellationToken ct, bool none = false)
     {
         var conversation = options?.Conversation;
         var texts = fresh.Select(f => ResultText(f.Result)).ToList();
         var whole = texts.Sum(t => t.Length);
-        if (whole == 0) return turn;   // errors only: there is nothing to cut, and they are short
 
-        // WHAT THE TURN READS WITH NONE OF IT, prepared as the turn was, and with all of it.
+        // WHAT IS NO LONGER THAN THE LEAST WORTH READING IS READ WHOLE, HOWEVER LITTLE TIME IS LEFT: a sum comes back as two
+        // characters, leaving it out saves nothing, and it is what the answer is about. An error has no text to cut.
+        var longer = texts.Count(t => t.Length > SmallestNote);
+        if (longer == 0) return turn;
+
+        // WHAT THE TURN READS WITH NONE OF THE REST, prepared as the turn was, and with all of it.
         var stubbed = new List<ChatMessage>(history);
-        foreach (var (at, result) in fresh) stubbed[at] = new ChatMessage("tool", ToolMessage(result, keep: 0));
+        for (var i = 0; i < fresh.Count; i++)
+            if (texts[i].Length > SmallestNote) stubbed[fresh[i].At] = new ChatMessage("tool", ToolMessage(fresh[i].Result, keep: 0));
         var bareTurn = await PrepareTurnAsync(stubbed, prompt, plain: false, generator, ct, forceTools: true,
                 retrievalQuery: options?.RetrievalQuery, spoken: options?.Spoken == true, conversation: conversation,
                 answerWithin: time, writeCost: options?.WriteCost)
@@ -1141,11 +1156,19 @@ public sealed class AIService : IAIService
         var bare = bareTurn.ToRead ?? reader.Unread(bareTurn.Messages, bareTurn.Tools, conversation);
         var total = turn.ToRead ?? reader.Unread(turn.Messages, turn.Tools, conversation);
         var theirs = Math.Max(1, total - bare);
+        if (none)
+        {
+            foreach (var (at, _) in fresh) history[at] = stubbed[at];
+            CircleAI.Core.Logging.CircleLog.Info("Context", string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"tool turn: what the tools gave back was {whole} characters, {theirs} tokens - about {readCost.TotalSeconds * theirs:F0} s to read with {time.TotalSeconds:F0} s left{HeldTo(reader)} - so none of it is read, and the answer is given without it: the turn reads {bare} tokens"));
+            return bareTurn;
+        }
 
-        // NOT EVEN THE SMALLEST PART AND A SENTENCE OF ANSWER: the caller decides - the words already written, or this part.
+        // NOT EVEN THE SMALLEST PART AND A SENTENCE OF ANSWER, WITH ROOM TO SLOW: the caller decides - the words already written,
+        // or an answer without it.
         var pace = WritePace(reader, readCost, options?.WriteCost).Pace;
-        var least = (int)Math.Ceiling(theirs * Math.Min(1.0, (double)SmallestNote * fresh.Count / whole));
-        if (!smallest && readCost * (bare + least) + pace * SmallestAnswer > time) return null;
+        var least = (int)Math.Ceiling(theirs * Math.Min(1.0, (double)SmallestNote * longer / whole));
+        if ((readCost * (bare + least) + pace * SmallestAnswer) * Slowing > time) return null;
 
         var room = (int)(time * NotesShare / readCost) - bare;
         var keep = (int)Math.Max(0, (long)whole * room / theirs);
@@ -1164,9 +1187,27 @@ public sealed class AIService : IAIService
         }
 
         CircleAI.Core.Logging.CircleLog.Info("Context", string.Create(System.Globalization.CultureInfo.InvariantCulture,
-            $"tool turn: what the tools gave back was {whole} characters, {theirs} tokens - about {readCost.TotalSeconds * theirs:F0} s to read with {time.TotalSeconds:F0} s left - so it is cut to about {Math.Min(whole, Math.Max(SmallestNote, keep))} characters{(smallest ? ", the least worth reading" : string.Empty)}, and the turn reads {cut.ToRead ?? -1} tokens"));
+            $"tool turn: what the tools gave back was {whole} characters, {theirs} tokens - about {readCost.TotalSeconds * theirs:F0} s to read with {time.TotalSeconds:F0} s left{HeldTo(reader)} - so it is cut to about {Math.Min(whole, Math.Max(SmallestNote, keep))} characters, and the turn reads {cut.ToRead ?? -1} tokens"));
         return cut;
     }
+
+    /// <summary>
+    /// How much slower a device may get while it reads and answers than it was when the turn was planned, kept in hand before a
+    /// tool's result is read: a watch at work warms.
+    /// </summary>
+    /// <remarks>
+    /// StarDust's first heat step, 2026-12-16: from 1709 MHz to 1363, and 1.24 times as long for each token written. The share
+    /// an answer's sentences are allowed for the same reason (<see cref="SentenceStop.Allowance"/>).
+    /// </remarks>
+    private const double Slowing = SentenceStop.Allowance;
+
+    /// <summary>What the log says of a processor held back, where the brain says: nothing when it runs at its full speed.</summary>
+    private static string HeldTo(IReadingGenerator reader) => reader.SpeedAllowed switch
+    {
+        null => ", the processor's limit not known",
+        < 0.995 and var share => string.Create(System.Globalization.CultureInfo.InvariantCulture, $", the processor held to {share * 100:F0}% of its speed"),
+        _ => string.Empty,
+    };
 
     /// <inheritdoc />
     /// <remarks>
@@ -2399,7 +2440,7 @@ public sealed class AIService : IAIService
                 : 0;
             var writes = Afford(total);
             CircleAI.Core.Logging.CircleLog.Info("Context", string.Create(System.Globalization.CultureInfo.InvariantCulture,
-                $"the turn reads {total} tokens - tools {Math.Max(0, toolTokens)} ({offered.Count} offered), notes {Math.Max(0, noteTokens)}, the rest the question and what is not yet held - at {cost.TotalMilliseconds:F0} ms each, about {total * cost.TotalSeconds:F0} s{(writes is { } w ? $"; then writes {w} tokens at most in three quarters of the time left, at {pace.Pace.TotalMilliseconds:F0} ms each ({pace.From})" : string.Empty)}"));
+                $"the turn reads {total} tokens - tools {Math.Max(0, toolTokens)} ({offered.Count} offered), notes {Math.Max(0, noteTokens)}, the rest the question and what is not yet held - at {cost.TotalMilliseconds:F0} ms each{HeldTo(reader)}, about {total * cost.TotalSeconds:F0} s{(writes is { } w ? $"; then writes {w} tokens at most in three quarters of the time left, at {pace.Pace.TotalMilliseconds:F0} ms each ({pace.From})" : string.Empty)}"));
             return new PreparedTurn(read, offered, MaxTokens: writes, ToRead: total);
         }
 
@@ -2425,7 +2466,8 @@ public sealed class AIService : IAIService
     /// How long one token of an answer takes <paramref name="reader"/> to write, and where that comes from: as it measured
     /// its own writing since it was loaded; else as the service remembers it (<paramref name="remembered"/>,
     /// <see cref="GenerationOptions.WriteCost"/>); else as this device remembers it (<see cref="BrainSpeed"/>); else at its
-    /// reading speed, the only measure such a brain has.
+    /// reading speed, the only measure such a brain has. All of it at the speed the processor is allowed now
+    /// (<see cref="IReadingGenerator.SpeedAllowed"/>), which the brain's own measures are told at already.
     /// </summary>
     /// <remarks>
     /// THE FIRST ANSWER AFTER A LOAD WENT BY THE READING SPEED (2026-12-12). The inference process keeps no memory of the
@@ -2436,11 +2478,13 @@ public sealed class AIService : IAIService
     private (TimeSpan Pace, string From) WritePace(IReadingGenerator reader, TimeSpan readCost, TimeSpan? remembered)
     {
         if (reader.WriteCost is { Ticks: > 0 } wrote) return (wrote, "measured");
-        if (remembered is { Ticks: > 0 } kept) return (kept, "remembered");
+        var allowed = reader.SpeedAllowed;
+        if (TokenCost.Remembered(remembered, allowed) is { } kept) return (kept, "remembered");
         try
         {
-            if (!string.IsNullOrWhiteSpace(_options.ModelId) && BrainSpeed.MeasuredOf(_options.ModelId!) is > 0 and var perSecond)
-                return (TimeSpan.FromSeconds(1 / perSecond), "remembered here");
+            if (!string.IsNullOrWhiteSpace(_options.ModelId) && BrainSpeed.AtFullSpeedOf(_options.ModelId!) is > 0 and var perSecond
+                && TokenCost.Remembered(TimeSpan.FromSeconds(1 / perSecond), allowed) is { } here)
+                return (here, "remembered here");
         }
         catch { /* a memory that will not answer leaves the reading speed */ }
         return (readCost, "its reading speed");

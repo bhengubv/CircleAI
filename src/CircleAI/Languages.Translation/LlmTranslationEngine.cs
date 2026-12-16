@@ -74,10 +74,23 @@ public sealed class LlmTranslationEngine : ILiveTranslator
     /// NO THINKING: a translation is the words, not a problem to work - a brain that thinks first
     /// makes the person at the desk wait for nothing. ROOM FOR THE WORDS: an answer cap sized to
     /// the text, so a paragraph is not cut off at a chat answer's length, nor a word given 512.
+    /// <para>
+    /// AND THE LIKELIEST WORD EVERY TIME (2026-12-16). It was drawn at chat's temperature, where a
+    /// little chance is what keeps an assistant from sounding like a machine. A translation has a
+    /// right answer. Measured with the real 2B, eight everyday sentences into Japanese: the meaning
+    /// survived in 6 of 8 this way, and in 12 of 24 with the chance - which also made up questions
+    /// nobody asked ("How much does this cost?" came back as "Why should I buy this?").
+    /// </para>
+    /// <para>
+    /// STEADIER, NOT CURED. "Good morning" comes out as お早上好, half of it Chinese, either way, and
+    /// isiZulu comes out as nonsense: that is what the 2B knows, and neither a shorter prompt nor an
+    /// example in it changed that.
+    /// </para>
     /// </remarks>
     internal static GenerationOptions OptionsFor(TranslationRequest request) => new()
     {
         Plain = true,
+        Temperature = 0f,
         Effort = ReasoningEffort.Off,
         MaxTokens = Math.Clamp((request.Text?.Length ?? 0) / 2 + 64, 128, 1024),
     };

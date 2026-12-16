@@ -32,6 +32,10 @@ SRC = REPO / "src"
 # was meant to own had been unreachable from it for two releases.
 OUT = REPO / "src" / "CircleAI" / "Assistant" / "Capabilities.cs"
 
+# THE TWO LISTS A TILE HAS TO AGREE WITH, read rather than repeated here.
+PACKS = REPO / "src" / "CircleAI" / "Assistant" / "DomainPacks.cs"
+ROUTES = REPO / "src" / "CircleAI" / "Assistant" / "AppRoutes.cs"
+
 # -- what the machine needs, not what a person asks for -----------------------
 #
 # Kept as prefixes because the families are large and consistent: every
@@ -118,7 +122,7 @@ SERVICES = {
     # Learning
     "Education":         ("Learning", "Study help", "\U0001F4DA", "Help me study"),
     "Languages":         ("Learning", "Languages", "\U0001F310", "Help me with a language", "languages"),
-    "Languages.Translation": ("Learning", "Interpret", "\U0001F524", "Interpret between two languages", "interpret"),
+    "Languages.Translation": ("Learning", "Interpret", "\U0001F524", "Interpret between two languages", "translate"),
     "Research":          ("Learning", "Research", "\U0001F50E", "Help me research something"),
     "CodeAgent":         ("Learning", "Code", "\U0001F4BB", "Help me with some code"),
 
@@ -127,7 +131,7 @@ SERVICES = {
     "Presentations":     ("Making things", "A presentation", "\U0001F4CA", "Help me make a presentation"),
     "Charts":            ("Making things", "A chart", "\U0001F4C9", "Help me make a chart of some numbers"),
     "Visualization":     ("Making things", "Show me", "\U0001F5BC", "Draw me a picture of this"),
-    "Vision":            ("Making things", "Read a picture", "\U0001F4F7", "Look at a picture and tell me what it says", "chat"),
+    "Vision":            ("Making things", "Read a picture", "\U0001F4F7", "Look at a picture and tell me what it says", "seeing"),
     "Search":            ("Making things", "Look it up", "\U0001F50D", "Look something up for me"),
     "Creative":          ("Making things", "Make something up", "✨", "Help me write something creative"),
 
@@ -209,7 +213,40 @@ def classify():
     return unknown
 
 
+def packs():
+    """Every module that has a domain pack, from the table that names them.
+
+    THE TILES' PACKS WERE ADDED TO THE OUTPUT AND NOT TO THIS SCRIPT (OPEN-GAPS A9), so
+    the next run would have stripped the framing from thirty-nine tiles and said it
+    succeeded. A pack is named after its module, so there is nothing to write down twice:
+    a tile carries its module's pack when the module has one.
+    """
+    names = set(re.findall(r'^\s+\["([\w.]+)"\] = ', PACKS.read_text(encoding="utf-8"), re.M))
+    if not names:
+        raise SystemExit(f"no packs read from {PACKS.relative_to(REPO)} - has its table moved?")
+    return names
+
+
+def screens():
+    """Every route the app declares, from the one list that owns them."""
+    names = set(re.findall(r'^\s+new\("([\w-]+)", "', ROUTES.read_text(encoding="utf-8"), re.M))
+    if not names:
+        raise SystemExit(f"no routes read from {ROUTES.relative_to(REPO)} - has its table moved?")
+    return names
+
+
+def dead_ends():
+    """Tiles that open a screen the app does not have.
+
+    "Interpret" opened `interpret` after that screen became `translate`, and a person who
+    tapped it got Not Found. The route is typed in SERVICES, so it is checked here.
+    """
+    known = screens()
+    return [(v[1], v[4]) for v in SERVICES.values() if len(v) > 4 and v[4] not in known]
+
+
 def render():
+    framed = packs()
     lines = [
         "// Capabilities.cs",
         "//",
@@ -259,7 +296,11 @@ def render():
         "/// answered by asking, and forty screens for forty capabilities is how an",
         "/// assistant becomes a menu system.",
         "/// </param>",
-        "public sealed record Capability(string Title, string Icon, string Opener, string? Route = null);",
+        "/// <param name=\"Domain\">",
+        "/// The domain pack behind the tile (<see cref=\"DomainPacks\"/>), whose framing the chat it opens",
+        "/// puts in front of each question (OPEN-GAPS A9). Null for a tile no pack covers.",
+        "/// </param>",
+        "public sealed record Capability(string Title, string Icon, string Opener, string? Route = null, string? Domain = null);",
         "",
         "/// <summary>A section of the grid.</summary>",
         "public sealed record CapabilityGroup(string Title, Capability[] Items);",
@@ -286,8 +327,9 @@ def render():
         for module, v in items:
             _, title, icon, opener, *rest = v
             route = f', "{rest[0]}"' if rest else ""
+            domain = f', Domain: "{module}"' if module in framed else ""
             lines.append(f'            // src/CircleAI.{module}')
-            lines.append(f'            new("{title}", "{icon}", "{opener}"{route}),')
+            lines.append(f'            new("{title}", "{icon}", "{opener}"{route}{domain}),')
         lines.append("        ]),")
         lines.append("")
 
@@ -317,6 +359,13 @@ def main():
         print("UNCLASSIFIED MODULES - add to SERVICES or INFRASTRUCTURE:", file=sys.stderr)
         for m in unknown:
             print(f"  {m}", file=sys.stderr)
+        return 1
+
+    dead = dead_ends()
+    if dead:
+        print("TILES THAT OPEN NO SCREEN - the route is not in AppRoutes.cs:", file=sys.stderr)
+        for title, route in dead:
+            print(f"  {title}: {route}", file=sys.stderr)
         return 1
 
     text = render()

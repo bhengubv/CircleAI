@@ -10,6 +10,7 @@
     like a distinct thing.
 *@
 @page "/chat"
+@implements IDisposable
 @inject IBrain Brain
 @inject IFormFactor Host
 @inject IConversation Talk
@@ -38,7 +39,10 @@
         <div class="status">@_status</div>
     }
 
+    @* TWO BOXES, SO THE NEWEST TURN STAYS IN VIEW (Chat.razor.css, .turns): the outer one scrolls and
+       is held at its bottom end, the inner one is the conversation in its own order. *@
     <div class="turns">
+    <div class="turns-in">
         @if (_turns.Count == 0)
         {
             <div class="empty">
@@ -122,7 +126,9 @@
             </div>
         }
 
-        @foreach (var (turn, i) in _turns.Select((t, i) => (t, i)))
+        @* A COPY, because the words of an answer are put into the list from the link's own thread, and
+           a list changed while it is being walked throws. *@
+        @foreach (var (turn, i) in _turns.ToArray().Select((t, i) => (t, i)))
         {
             <div class="row @(turn.Mine ? "row-mine" : "row-its")" @key="i">
                 <div class="bubble @(turn.Mine ? "mine" : "its")">
@@ -146,6 +152,7 @@
                 </div>
             </div>
         }
+    </div>
     </div>
 
     @*
@@ -308,7 +315,13 @@
 </div>
 
 @code {
-    readonly List<Utterance> _turns = [];
+    /// <summary>
+    /// The conversation, which the app holds and this page draws (ChatThread). Its own when a head
+    /// registers none, which is what this page always had: turns that go when the page does.
+    /// </summary>
+    ChatThread _thread = new();
+
+    List<Utterance> _turns => _thread.Turns;
     string _draft = "";
 
     // The domain pack a tile opened this chat with; null for an ordinary chat.
@@ -330,7 +343,9 @@
     }
     string _status = "Getting ready…";
     bool _ready;
-    bool _busy;
+
+    /// <summary>A turn is being answered - one asked here, or on this page before it was left.</summary>
+    bool _busy { get => _thread.Busy; set => _thread.Busy = value; }
 
     /// <summary>The deep brain, when this head has one; null on a browser. Resolved, not injected.</summary>
     IDrafts? _drafts;
@@ -341,16 +356,23 @@
     /// runs on the OTHER mind, so the composer must stay live — talking to the floor while
     /// the deep writes is the whole reason this control exists.
     /// </summary>
-    bool _drafting;
+    bool _drafting { get => _thread.Drafting; set => _thread.Drafting = value; }
 
     /// <summary>The draft as it is written, streamed from the deep; empty when there is none.</summary>
-    string _draftText = "";
+    string _draftText { get => _thread.DraftText; set => _thread.DraftText = value; }
 
     /// <summary>What the current draft is of, shown above it.</summary>
-    string _draftOf = "";
+    string _draftOf { get => _thread.DraftOf; set => _thread.DraftOf = value; }
+
+    // WHICHEVER PAGE IS OPEN DRAWS IT. The words of an answer arrive in the method that asked for it,
+    // and that method may belong to a page somebody has left and come back from.
+    void OnThreadChanged() => _ = InvokeAsync(StateHasChanged);
 
     protected override async Task OnInitializedAsync()
     {
+        _thread = Provider.GetService(typeof(ChatThread)) as ChatThread ?? _thread;
+        _thread.Changed += OnThreadChanged;
+
         // The deep brain is optional per head — resolved, not injected, so a browser that
         // registers none renders without the Draft control rather than refusing to render.
         _drafts = Provider.GetService(typeof(IDrafts)) as IDrafts;
@@ -358,18 +380,22 @@
         var state = await Brain.StateAsync();
         _ready = state.Ready;
 
-        // ANSWERS THAT ARRIVED WHILE THIS SCREEN WAS GONE. A question is a record in
-        // the service now; leaving the screen or closing the app no longer throws its
-        // answer away, and this is where it is shown.
-        try
+        // ANSWERS THAT ARRIVED WHILE THE APP WAS CLOSED. A question is a record in the
+        // service now; closing the app no longer throws its answer away, and this is where
+        // it is shown. NOT WHILE ONE IS BEING ANSWERED HERE: that one is still the app's own,
+        // its answer is on its way into these turns, and collecting it would show it twice.
+        if (!_busy && !_drafting)
         {
-            foreach (var (question, answer) in await Brain.CollectUnseenAsync())
+            try
             {
-                _turns.Add(new Utterance(true, question));
-                _turns.Add(new Utterance(false, Strip(answer)));
+                foreach (var (question, answer) in await Brain.CollectUnseenAsync())
+                {
+                    _turns.Add(new Utterance(true, question));
+                    _turns.Add(new Utterance(false, Strip(answer)));
+                }
             }
+            catch { /* nothing to show is never a reason not to open the chat */ }
         }
-        catch { /* nothing to show is never a reason not to open the chat */ }
 
         // A TILE ARRIVES AS A QUESTION, not as a category. The grid's whole point
         // is getting somebody past the blank page, so the opener is put in the box
@@ -390,6 +416,54 @@
         // The reason, not "unavailable": "Answering needs a 548 MB model" tells
         // somebody what to do next.
         _status = state.Ready ? "" : state.Detail;
+        _waiting = _status;
+        if (!_ready) _ = WatchForReadyAsync();
+    }
+
+    bool _gone;
+
+    /// <summary>What this screen last said about the wait, so only those words are replaced.</summary>
+    string _waiting = "";
+
+    /// <summary>How often a chat that opened before the brain was ready asks again.</summary>
+    static readonly TimeSpan ReadyPoll = TimeSpan.FromSeconds(3);
+
+    /// <summary>Ask again until the brain is ready, then stop.</summary>
+    /// <remarks>
+    /// IT ASKED ONCE, WHEN IT OPENED, AND NEVER AGAIN (2026-12-15) - so a chat opened while the model
+    /// was loading said "Getting ready" for as long as it stayed open, over a brain that had finished.
+    /// Home had the same fault and polls for the same reason: the link has no channel back.
+    /// </remarks>
+    async Task WatchForReadyAsync()
+    {
+        while (!_gone && !_ready)
+        {
+            await Task.Delay(ReadyPoll);
+            if (_gone) return;
+
+            BrainState state;
+            try { state = await Brain.StateAsync(); }
+            catch { continue; }   // a failed read leaves the screen as it was
+
+            await InvokeAsync(() =>
+            {
+                if (_gone) return;
+                _ready = state.Ready;
+
+                // ONLY THE WAIT'S OWN WORDS. Once the line says something else - "Listening…", or why
+                // a turn stopped - it belongs to that.
+                var now = state.Ready ? "" : state.Detail;
+                if (_status == _waiting) _status = now;
+                _waiting = now;
+                StateHasChanged();
+            });
+        }
+    }
+
+    public void Dispose()
+    {
+        _gone = true;
+        _thread.Changed -= OnThreadChanged;
     }
 
     async Task OnKey(KeyboardEventArgs e)
@@ -444,14 +518,14 @@
                 fragment =>
                 {
                     _turns[at] = _turns[at] with { Text = Strip(_turns[at].Text + fragment) };
-                    InvokeAsync(StateHasChanged);
+                    _thread.Touch();
                 },
                 onToolStarted: () =>
                 {
                     // Drop the partial call head shown so far; the empty bubble
                     // shows the thinking dots again while the second pass runs.
                     _turns[at] = _turns[at] with { Text = "" };
-                    InvokeAsync(StateHasChanged);
+                    _thread.Touch();
                 },
                 question: text);
 
@@ -460,7 +534,7 @@
             if (answered.UsedTools)
             {
                 _turns[at] = _turns[at] with { Text = Strip(answered.Text) };
-                await InvokeAsync(StateHasChanged);
+                _thread.Touch();
             }
         }
         catch (Exception ex)
@@ -474,6 +548,7 @@
             // than as silence.
             if (string.IsNullOrWhiteSpace(_turns[at].Text)) _turns.RemoveAt(at);
             _busy = false;
+            _thread.Touch();      // the page that asked redraws itself; the one that is open now may be another
         }
     }
 
@@ -502,7 +577,7 @@
             await _drafts.DraftAsync(text, fragment =>
             {
                 _draftText = Strip(_draftText + fragment);
-                InvokeAsync(StateHasChanged);
+                _thread.Touch();
             });
         }
         catch (Exception ex)
@@ -512,7 +587,7 @@
         finally
         {
             _drafting = false;
-            await InvokeAsync(StateHasChanged);
+            _thread.Touch();
         }
     }
 
@@ -537,7 +612,7 @@
         _busy = true;
         try { await Talk.SayAsync(text); }
         catch (Exception ex) { _status = Trouble.Say(ex); }
-        finally { _busy = false; }
+        finally { _busy = false; _thread.Touch(); }
     }
 
     /// <summary>One spoken turn: listen, answer, say it back.</summary>
@@ -568,12 +643,12 @@
                 else _turns.Add(new Utterance(false, reply));
             }
 
-            InvokeAsync(StateHasChanged);
+            _thread.Touch();
         });
 
         try { await Talk.TurnAsync(updates); }
         catch (Exception ex) { _status = Trouble.Say(ex); }
-        finally { _busy = false; }
+        finally { _busy = false; _thread.Touch(); }
     }
 
     /// <summary>What to offer somebody who has not typed anything yet.</summary>
@@ -581,10 +656,15 @@
     /// PUT IN THE BOX, NOT SENT BLIND. Suggest fills the input and sends, so the
     /// question appears as theirs - a suggestion that fires invisibly leaves
     /// somebody unsure what was actually asked when the answer arrives.
+    /// <para>
+    /// ONLY WHAT IT CAN ANSWER (2026-12-16). The first of these asked for today's weather, and the
+    /// service says, rightly, that it cannot see live weather from this phone - so the first thing
+    /// the app suggested was the first thing it could not do.
+    /// </para>
     /// </remarks>
     static readonly string[] Examples =
     [
-        "What is the weather like today?",
+        "What is the capital of Kenya?",
         "Write a short thank-you message",
         "Tell me a joke",
     ];
@@ -602,37 +682,54 @@
         if (_busy) return;
         _busy = true;
         _status = "Looking at it…";
+        var at = -1;
 
         try
         {
+            // RESIZED BEFORE IT IS READ, AS THE PICTURE SCREEN DOES (Seeing.razor): the browser layer
+            // shrinks it to the edge the brain asks for, so a camera's full-size file is neither held
+            // in memory here nor turned away by the cap below.
+            var edge = Brain.MaxImageEdge;
+            var source = edge > 0
+                ? await e.File.RequestImageFileAsync("image/jpeg", edge, edge)
+                : e.File;
+
             // Capped: a modern phone camera produces files a vision model has no
             // use for at full size, and reading one into memory on a P30 is how a
             // screen dies rather than answers.
-            await using var stream = e.File.OpenReadStream(8 * 1024 * 1024);
+            await using var stream = source.OpenReadStream(8 * 1024 * 1024);
             using var buffer = new MemoryStream();
             await stream.CopyToAsync(buffer);
 
             _turns.Add(new Utterance(true, $"What is in this picture? ({e.File.Name})"));
             var reply = new Utterance(false, "");
             _turns.Add(reply);
-            var at = _turns.Count - 1;
+            at = _turns.Count - 1;
+            _thread.Touch();
 
             await Brain.SeeAsync("What is in this picture?", buffer.ToArray(), fragment =>
             {
                 _turns[at] = _turns[at] with { Text = _turns[at].Text + fragment };
-                InvokeAsync(StateHasChanged);
+                _thread.Touch();
             });
 
             if (string.IsNullOrWhiteSpace(_turns[at].Text)) _turns.RemoveAt(at);
+            _status = "";
         }
         catch (Exception ex)
         {
-            _status = Trouble.Say(ex);
+            // SAID, AND LEFT ON THE SCREEN (2026-12-15). The finally cleared the line this put the
+            // reason on, so a picture that could not be read showed nothing at all, and an answer
+            // that failed left its bubble thinking for ever. The reason goes where the answer would
+            // have been, as Send puts it.
+            var why = Trouble.Say(ex);
+            _status = at < 0 ? why : "";
+            if (at >= 0) _turns[at] = _turns[at] with { Text = why };
         }
         finally
         {
-            _status = "";
             _busy = false;
+            _thread.Touch();
         }
     }
 

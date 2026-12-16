@@ -235,6 +235,76 @@ public class InterpreterTests : TestContext
     }
 
     [Fact]
+    public void A_refused_translation_says_why_and_the_next_one_clears_it()
+    {
+        // THE REASON CROSSED THE LINK AND STOPPED AT THIS SCREEN. A refusal is thrown with the
+        // service's words in it so a person can act on them, and every one of them was shown as
+        // "That did not work. Try it again." And a typed line after it kept the old failure up
+        // over a translation that had worked.
+        Wire(mine: "en", where: new Whereabouts("JP", CountrySource.Timezone, "ZA"));
+        var talk = (FakeConversation)Services.GetRequiredService<IConversation>();
+        talk.TranslateFails = new InvalidOperationException("Circle AI is still getting ready.");
+        var screen = Screen();
+        screen.WaitForAssertion(() => Assert.Equal(2, screen.FindAll("button.keys").Count));
+
+        void TypeAndSend(string words)
+        {
+            screen.Find("button.keys").Click();
+            screen.Find("textarea.half-type").Input(words);
+            screen.Find("button.half-go").Click();
+        }
+
+        TypeAndSend("Good morning");
+        screen.WaitForAssertion(() => Assert.Equal(
+            "Circle AI is still getting ready.", screen.Find(".seam-note").TextContent.Trim()));
+
+        talk.TranslateFails = null;
+        TypeAndSend("Good evening");
+        screen.WaitForAssertion(() =>
+        {
+            Assert.Contains("] Good evening", screen.Markup, StringComparison.Ordinal);
+            Assert.DoesNotContain("still getting ready", screen.Markup, StringComparison.Ordinal);
+        });
+    }
+
+    [Fact]
+    public void A_translation_on_its_way_says_so_even_after_the_first()
+    {
+        // THE DOTS WERE ONLY EVER DRAWN ON AN EMPTY HALF, so from the second sentence on the other person saw the
+        // last translation under a new sentence, and nothing to say another was coming - five seconds of it on the P30.
+        Wire(mine: "en", where: new Whereabouts("JP", CountrySource.Timezone, "ZA"));
+        var talk = (FakeConversation)Services.GetRequiredService<IConversation>();
+        var screen = Screen();
+        screen.WaitForAssertion(() => Assert.Equal(2, screen.FindAll("button.keys").Count));
+
+        void TypeAndSend(string words)
+        {
+            screen.Find("button.keys").Click();
+            screen.Find("textarea.half-type").Input(words);
+            screen.Find("button.half-go").Click();
+        }
+
+        TypeAndSend("Good morning");
+        screen.WaitForAssertion(() => Assert.Contains("] Good morning", screen.Markup, StringComparison.Ordinal));
+        Assert.Empty(screen.FindAll(".line-waiting"));
+
+        talk.TranslateHeld = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TypeAndSend("Where is the station?");
+        screen.WaitForAssertion(() => Assert.Single(screen.FindAll(".line-waiting")));
+
+        // It is on the half the words are coming to, after what was already said there.
+        var half = screen.Find(".line-waiting").ParentElement!;
+        Assert.Contains("] Good morning", half.TextContent, StringComparison.Ordinal);
+
+        talk.TranslateHeld.SetResult("駅はどこですか？");
+        screen.WaitForAssertion(() =>
+        {
+            Assert.Contains("駅はどこですか？", screen.Markup, StringComparison.Ordinal);
+            Assert.Empty(screen.FindAll(".line-waiting"));
+        });
+    }
+
+    [Fact]
     public void Swapping_turns_the_conversation_around()
     {
         // The phone gets handed back the other way; the sides swap and so does

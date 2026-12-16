@@ -36,7 +36,7 @@ public static class ToolTurn
     public static async Task<string> RunAsync(
         IAIService brain, string prompt, string? question, GenerationOptions? options = null, CancellationToken ct = default)
     {
-        var need = ToolIntent.Classify(question);
+        var need = ToolIntent.Classify(WebQuery.Alone(question));
         if (InvocationFor(need, question) is { } invocation)
         {
             var result = await brain.InvokeToolAsync(invocation, ct).ConfigureAwait(false);
@@ -62,7 +62,7 @@ public static class ToolTurn
     public static async Task<string?> TryRunAsync(
         IAIService brain, string prompt, string? question, GenerationOptions? options = null, CancellationToken ct = default)
     {
-        var need = ToolIntent.Classify(question);
+        var need = ToolIntent.Classify(WebQuery.Alone(question));
         if (InvocationFor(need, question) is { } invocation)
         {
             var result = await brain.InvokeToolAsync(invocation, ct).ConfigureAwait(false);
@@ -84,7 +84,8 @@ public static class ToolTurn
         ToolNeed.Web => new ToolInvocation
         {
             ToolName = "web_search",
-            Arguments = new Dictionary<string, object?> { ["query"] = question! },
+            // THE WORDS TO LOOK UP, AND NOTHING THAT CAME WITH THEM (WebQuery): this is where they leave the phone.
+            Arguments = new Dictionary<string, object?> { ["query"] = WebQuery.From(question) },
         },
         _ => null,
     };

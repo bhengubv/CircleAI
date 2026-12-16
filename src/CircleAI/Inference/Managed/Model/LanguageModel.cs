@@ -352,6 +352,14 @@ public sealed class LanguageModel
     public ThoughtWatch? Watch { get; set; }
 
     /// <summary>
+    /// The layers asked of the flash ahead of the one computing (<see cref="LayerReadAhead"/>), for a model that reads them
+    /// where they lie in its mapped file - one that does not pair: told of each layer as a pass - a batch's or one token's -
+    /// begins it, so the layers after it are in RAM by the time the products reach them. Null asks nothing. Its owner
+    /// disposes it.
+    /// </summary>
+    public LayerReadAhead? ReadAhead { get; set; }
+
+    /// <summary>
     /// Asked before each layer of a pass - a batch's (ForwardBatch) or one token's (Forward): true stops the pass there
     /// with an <see cref="OperationCanceledException"/>, the state it was reading into left part-read for the caller to
     /// reset or rewind. For work that must stand aside for a question - the indexing queue's Watch - and for a turn whose
@@ -723,13 +731,14 @@ public sealed class LanguageModel
             // A STOP BEFORE EACH LAYER OF ONE TOKEN TOO (2026-12-12), as a batch has: on StarDust a token is two and a half
             // seconds, and a cancelled prompt read a token at a time waited for the whole of each. The caller goes back to a
             // whole point (ManagedChatGenerator.Unwind).
-            if (Interrupt?.Invoke() == true) throw new OperationCanceledException("The pass was asked to stop.");
+            if (Interrupt?.Invoke() == true) throw Stopped(started, faults, "The pass was asked to stop.");
             if (_skip is { } skip && skip[il])
             {
                 // A SKIPPED LAYER: the thought passes through unchanged. Lossless where the layer adds nothing.
                 LayerOutput?.Invoke(il, _x);
                 continue;
             }
+            ReadAhead?.Computing(il, _skip);
             var layer = _layers[il];
             Bind(il);
             try
@@ -762,6 +771,16 @@ public sealed class LanguageModel
         _tTotal += Stopwatch.GetTimestamp() - started;
         _tokens++;
         CountFaults(faults);
+    }
+
+    // A PASS STOPPED PART-WAY COUNTS ITS TIME AND ITS FAULTS, BUT NO TOKEN (2026-12-15). On StarDust the read-ahead's cold
+    // run hit its deadline while the answer read, and nothing said where that pass's five minutes had gone: a pass added its
+    // time and its page faults only once it finished. The stop that ends it says so now, and it goes out as before.
+    private OperationCanceledException Stopped(long started, (long Minor, long Major)? faults, string why)
+    {
+        _tTotal += Stopwatch.GetTimestamp() - started;
+        CountFaults(faults);
+        return new OperationCanceledException(why);
     }
 
     // The faults since `before`, added to the count TakeTimes hands out.
@@ -902,8 +921,9 @@ public sealed class LanguageModel
         {
             // WORK THAT STANDS ASIDE (the indexing queue's Watch): asked before each layer, so whoever is waiting for the
             // engine waits a layer of this batch, not the pass.
-            if (Interrupt?.Invoke() == true) throw new OperationCanceledException("The batch was asked to stand aside.");
+            if (Interrupt?.Invoke() == true) throw Stopped(started, faults, "The batch was asked to stand aside.");
             if (_skip is { } skip && skip[il]) continue;   // a skipped layer adds nothing to any of the batch's thoughts
+            ReadAhead?.Computing(il, _skip);
             var layer = _layers[il];
             // A LAYER READ FROM FLASH ONCE FOR THE WHOLE BATCH: every token of it computes on the same tiles.
             Bind(il);

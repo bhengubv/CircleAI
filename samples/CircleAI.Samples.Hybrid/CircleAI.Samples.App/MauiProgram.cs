@@ -192,6 +192,15 @@ public static class MauiProgram
         // and a singleton would show every visitor whoever spoke last.
         builder.Services.AddScoped<VoiceMark>();
 
+        // THE TYPED CONVERSATION, HELD FOR AS LONG AS THE APP RUNS (ChatThread): leaving the chat for
+        // another screen used to throw it away, with any answer still on its way. One, because a phone
+        // has one person holding it.
+        builder.Services.AddSingleton<ChatThread>();
+
+        // AND WHAT TRANSCRIBE HAS TAKEN DOWN (TranscribedSoFar), which went the same way: one look at
+        // Home, and the sentence somebody had just read back was not on its screen any more.
+        builder.Services.AddSingleton<TranscribedSoFar>();
+
         // THE MEMORY LOOP, CLOSED, AND NOW ACROSS THE LINK. LearnAsync has been
         // called on every utterance for a long time and RecallAsync from nowhere but
         // a diagnostic screen, so the phone accumulated everything anybody said and

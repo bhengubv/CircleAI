@@ -33,6 +33,8 @@
 @inject ISpokenLanguage Spoken
 @inject IKeepsTranscripts Kept
 @inject VoiceMark Mark
+@* OPTIONAL: a head that registers no TranscribedSoFar gives this page its own, as it gives Chat. *@
+@inject IServiceProvider Provider
 @implements IDisposable
 
 <div class="transcribe">
@@ -55,7 +57,8 @@
     else
     {
         <div class="lines" aria-live="polite">
-            @foreach (var line in _lines)
+            @* A COPY: a recording stopped by leaving this screen is added from wherever it was read back. *@
+            @foreach (var line in _lines.ToArray())
             {
                 <p class="line">@line</p>
             }
@@ -76,6 +79,13 @@
             @if (_running && _partial is { Length: > 0 })
             {
                 <p class="line line-partial">@_partial</p>
+            }
+            @* AND BEFORE ANYTHING IS SAID, THAT IT IS LISTENING (2026-12-16). Until the first words came
+               back the whole page was empty above the Stop button - a recorder that gives no sign it is
+               recording. Not while it is reading the recording back: then the status line says so. *@
+            else if (_running && _status is not { Length: > 0 })
+            {
+                <p class="line line-partial" role="status">Listening…</p>
             }
         </div>
     }
@@ -158,6 +168,12 @@
                     <span> &middot; confidence @t.Confidence.ToString("0.00")</span>
                 }
             }
+            @* AND WHERE IT WENT. Find is the one screen that reads kept recordings back, and
+               nothing but a spoken word led to it. *@
+            @if (_savedId is { Length: > 0 })
+            {
+                <span> &middot; <a class="kept-here" href="find">kept on this phone</a></span>
+            }
         </p>
     }
 
@@ -194,7 +210,23 @@
 </div>
 
 @code {
-    readonly List<string> _lines = [];
+    /// <summary>
+    /// What was taken down, which the app holds and this page draws (TranscribedSoFar). Its own when a head
+    /// registers none, which is what this page always had: words that go when the page does.
+    /// </summary>
+    TranscribedSoFar _sofar = new();
+
+    List<string> _lines => _sofar.Lines;
+
+    // WHICHEVER PAGE IS OPEN DRAWS IT. Leaving stops a recording, and it is read back after that - by the
+    // method of a page nobody is looking at any more.
+    void OnSoFarChanged() => _ = InvokeAsync(StateHasChanged);
+
+    protected override void OnInitialized()
+    {
+        _sofar = Provider.GetService(typeof(TranscribedSoFar)) as TranscribedSoFar ?? _sofar;
+        _sofar.Changed += OnSoFarChanged;
+    }
 
     /// <summary>
     /// The transcript WITH its timings, which _lines does not carry.
@@ -204,13 +236,13 @@
     /// what the screen shows - so rendering subtitles from it would produce a
     /// file where every caption sits at 00:00.
     /// </remarks>
-    Transcript? _transcript;
+    Transcript? _transcript { get => _sofar.Timed; set => _sofar.Timed = value; }
 
     /// <summary>Where the store filed it, or null if filing failed.</summary>
-    string? _savedId;
+    string? _savedId { get => _sofar.SavedId; set => _sofar.SavedId = value; }
 
     /// <summary>The rendered subtitle file, once asked for.</summary>
-    string? _subtitles;
+    string? _subtitles { get => _sofar.Subtitles; set => _sofar.Subtitles = value; }
 
     /// <summary>What is being heard right now, before the utterance closes.</summary>
     string? _partial;
@@ -218,7 +250,7 @@
     string? _trouble;
 
     /// <summary>The app working, as opposed to the app refusing.</summary>
-    string? _status;
+    string? _status { get => _sofar.Status; set => _sofar.Status = value; }
     bool _running;
 
     CancellationTokenSource? _cts;
@@ -295,16 +327,7 @@
                 // render and Find had half a corpus. Held in memory too, because
                 // AsSubtitles needs the TIMINGS and _lines is only the words.
                 _transcript = written;
-                try
-                {
-                    _savedId = await Kept.KeepAsync(file.Name, written);
-                }
-                catch
-                {
-                    // A transcript that could not be filed is still on screen and
-                    // still exportable. Losing the save is not losing the work.
-                    _savedId = null;
-                }
+                _savedId = await KeepAsync(file.Name, written);
             }
 
             _status = null;
@@ -320,8 +343,19 @@
         {
             _reading = null;
             try { File.Delete(spooled); } catch { /* temp is swept anyway */ }
-            StateHasChanged();
+            _sofar.Touch();
         }
+    }
+
+    /// <summary>File a transcript on this phone, or null when it could not be.</summary>
+    /// <remarks>
+    /// A transcript that could not be filed is still on screen and still
+    /// exportable. Losing the save is not losing the work.
+    /// </remarks>
+    async Task<string?> KeepAsync(string title, Transcript transcript)
+    {
+        try { return await Kept.KeepAsync(title, transcript); }
+        catch { return null; }
     }
 
     /// <summary>Start listening, or stop.</summary>
@@ -350,10 +384,11 @@
         {
             _running = false;
             _partial = null;
+            _status = null;      // a session that has ended is not being read back any more, however it ended
             Mark.Clear();
             _cts?.Dispose();
             _cts = null;
-            StateHasChanged();
+            _sofar.Touch();      // whichever page is open, which may not be this one any more
         }
     }
 
@@ -398,7 +433,7 @@
                 else _trouble = detail;
             }
 
-            InvokeAsync(StateHasChanged);
+            _sofar.Touch();
         });
 
         try
@@ -414,7 +449,16 @@
             // screen ended on "1 line" holding the 240. Within one session the read-back still replaces the
             // live text, because the live text was only ever the partial line above.
             if (whole is { Length: > 0 })
+            {
                 _lines.Add(whole.Trim());
+
+                // KEPT, AS A RECORDING OPENED FROM A FILE IS (2026-12-15). Only the file was: a meeting
+                // taken down live was gone the moment somebody left this screen, the one thing a recorder
+                // may not do. Leaving stops the session, and its read-back still arrives here to be kept.
+                // Words with no timings, so there are no subtitles to offer for it.
+                _savedId = await KeepAsync($"Recorded {DateTime.Now:d MMM yyyy, HH:mm}",
+                                           new Transcript(whole.Trim(), [], Spoken.Current));
+            }
         }
         catch (OperationCanceledException)
         {
@@ -431,13 +475,16 @@
 
     void Clear()
     {
-        _lines.Clear();
+        // AND WHAT WAS MADE FROM THEM: "Save subtitles" stayed up over an empty screen. What was kept
+        // stays kept - this clears the page for the next meeting, it does not delete the last one.
+        _sofar.Clear();
         _partial = null;
         _trouble = null;
     }
 
     public void Dispose()
     {
+        _sofar.Changed -= OnSoFarChanged;
         _cts?.Cancel();
         _cts?.Dispose();
     }

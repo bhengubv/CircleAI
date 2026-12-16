@@ -352,8 +352,16 @@ internal sealed class FakeConversation : IConversation
         string text, string fromTag, string toTag, CancellationToken ct = default)
     {
         Translated.Add((text, fromTag, toTag));
+        if (TranslateFails is { } why) return Task.FromException<string>(why);
+        if (TranslateHeld is { } held) return held.Task;
         return Task.FromResult(TranslatesTo ?? $"[{toTag}] {text}");
     }
+
+    /// <summary>What TranslateAsync throws, as the link throws a refusal. Null answers.</summary>
+    public Exception? TranslateFails { get; set; }
+
+    /// <summary>When set, a translation that takes as long as the test does: it ends when this does.</summary>
+    public TaskCompletionSource<string>? TranslateHeld { get; set; }
 
     /// <summary>Every translation asked for, in order.</summary>
     public List<(string Text, string From, string To)> Translated { get; } = [];
@@ -528,10 +536,13 @@ internal sealed class FakeBrain : IBrain
         return Task.FromResult(Answer);
     }
 
+    /// <summary>What SeeAsync throws, when a test wants a picture to fail. Null answers.</summary>
+    public Exception? SeeThrows { get; init; }
+
     public Task<string> SeeAsync(
         string question, byte[] image,
         Action<string>? token = null, CancellationToken ct = default)
-        => Task.FromResult(Answer);
+        => SeeThrows is null ? Task.FromResult(Answer) : Task.FromException<string>(SeeThrows);
 }
 
 /// <summary>A phone, as far as any screen can tell.</summary>

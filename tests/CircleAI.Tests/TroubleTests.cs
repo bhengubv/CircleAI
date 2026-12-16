@@ -35,6 +35,8 @@ public class TroubleTests
     [InlineData("Permission denied", "blocked")]
     [InlineData("No such file or directory", "still be downloading")]
     [InlineData("config.json not found", "still be downloading")]
+    [InlineData("No space left on device : '/data/user/0/pkg/files/memory/atoms.db'", "storage is full")]
+    [InlineData("SQLite Error 13: 'database or disk is full'.", "storage is full")]
     public void A_known_failure_says_the_cause_and_the_fix(string message, string expected)
         => Assert.Contains(expected, Trouble.Say(new InvalidOperationException(message)),
                            StringComparison.Ordinal);

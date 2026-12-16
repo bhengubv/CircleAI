@@ -53,6 +53,22 @@ public class TranscribeSessionTests : TestContext
     }
 
     [Fact]
+    public void It_says_it_is_listening_before_anything_is_heard()
+    {
+        // Until the first words came back, the page above Stop was empty: a recorder that gives no sign it is recording.
+        var talk = Wire();
+        var page = RenderComponent<Transcribe>();
+        Assert.DoesNotContain("Listening", page.Markup);
+
+        page.Find("button.record").Click();
+        page.WaitForAssertion(() => Assert.Equal("Listening…", page.Find(".lines .line-partial").TextContent.Trim()), TimeSpan.FromSeconds(5));
+
+        page.Find("button.record").Click();
+        page.WaitForAssertion(() => Assert.True(talk.WasCancelled), TimeSpan.FromSeconds(5));
+        page.WaitForAssertion(() => Assert.DoesNotContain("Listening", page.Markup), TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
     public void A_meeting_gets_a_meeting_length_silence()
     {
         // THE ONE SETTING THIS SCREEN HAS TO CHOOSE. People pause to think in a
@@ -149,5 +165,70 @@ public class TranscribeSessionTests : TestContext
         Assert.True(first < second, "the two parts are out of order");
         Assert.Equal(-1, markup.IndexOf("The first part", first + 1, StringComparison.Ordinal));
         Assert.Contains("2 lines", markup);
+    }
+
+    [Fact]
+    public void A_meeting_taken_down_live_is_kept_on_the_phone_and_the_screen_says_so()
+    {
+        // ONLY A RECORDING OPENED FROM A FILE WAS KEPT. A meeting was on the screen until somebody
+        // left it, and then nowhere.
+        var talk = Wire("The meeting is at three, in the small room.");
+        var store = new Remembering();
+        Services.AddSingleton<IKeepsTranscripts>(store);          // the last one registered is used
+        var page = RenderComponent<Transcribe>();
+
+        page.Find("button.record").Click();
+        page.WaitForAssertion(() => Assert.Equal(1, talk.Sessions), TimeSpan.FromSeconds(5));
+        page.Find("button.record").Click();
+
+        page.WaitForAssertion(() => Assert.Equal("find", page.Find("a.kept-here").GetAttribute("href")),
+                              TimeSpan.FromSeconds(5));
+        var (title, transcript) = Assert.Single(store.Kept);
+        Assert.StartsWith("Recorded ", title, StringComparison.Ordinal);
+        Assert.Equal("The meeting is at three, in the small room.", transcript.Text);
+        Assert.Empty(transcript.Lines);                           // no timings, so none are made up
+
+        // Clearing the page is not deleting the meeting.
+        page.Find("button.clear").Click();
+        Assert.Empty(page.FindAll("a.kept-here").ToList());
+        Assert.Single(store.Kept);
+    }
+
+    [Fact]
+    public void Leaving_the_screen_in_the_middle_of_a_meeting_still_keeps_it()
+    {
+        var talk = Wire("It was said before they left.");
+        var store = new Remembering();
+        Services.AddSingleton<IKeepsTranscripts>(store);
+        var page = RenderComponent<Transcribe>();
+
+        page.Find("button.record").Click();
+        page.WaitForAssertion(() => Assert.Equal(1, talk.Sessions), TimeSpan.FromSeconds(5));
+        page.InvokeAsync(page.Instance.Dispose);                  // what going to another screen does
+
+        Assert.True(SpinWait.SpinUntil(() => store.Kept.Count == 1, TimeSpan.FromSeconds(5)),
+            "the meeting was lost when the screen was left");
+        Assert.Equal("It was said before they left.", store.Kept[0].Transcript.Text);
+    }
+
+    /// <summary>A store that remembers what it was handed.</summary>
+    private sealed class Remembering : IKeepsTranscripts
+    {
+        public List<(string Title, Transcript Transcript)> Kept { get; } = [];
+
+        public Task<string> KeepAsync(string title, Transcript transcript, CancellationToken ct = default)
+        {
+            Kept.Add((title, transcript));
+            return Task.FromResult($"kept-{Kept.Count}");
+        }
+
+        public Task<IReadOnlyList<SavedTranscript>> AllAsync(CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<SavedTranscript>>([]);
+
+        public Task<SavedTranscript?> GetAsync(string id, CancellationToken ct = default)
+            => Task.FromResult<SavedTranscript?>(null);
+
+        public Task<bool> ForgetAsync(string id, CancellationToken ct = default)
+            => Task.FromResult(false);
     }
 }

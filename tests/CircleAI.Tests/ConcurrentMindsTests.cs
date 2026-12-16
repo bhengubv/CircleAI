@@ -43,6 +43,35 @@ public sealed class ConcurrentMindsTests
             QualityRank = rank,
         };
 
+    #region a deep brain that would not come up
+
+    [Theory]
+    [InlineData(BrainPhase.Failed, false)]     // ran out of time loading: the P30's 27B at the service's start
+    [InlineData(BrainPhase.Paused, false)]     // ran out of memory
+    [InlineData(BrainPhase.NoModel, false)]
+    [InlineData(BrainPhase.Ready, true)]
+    [InlineData(BrainPhase.Loading, true)]     // on its way: the work waits for it, as it always did
+    [InlineData(BrainPhase.Installed, true)]   // never asked yet
+    [InlineData(BrainPhase.Unknown, true)]
+    public void Background_work_goes_to_the_deep_brain_unless_it_has_just_failed_to_come_up(BrainPhase deep, bool takesIt)
+        => Assert.Equal(takesIt, ConcurrentMinds.DeepTakesWorkNow(deep));
+
+    [Fact]
+    public void The_service_asks_that_before_it_sends_a_draft_to_the_deep_brain()
+    {
+        // SOURCE-LEVEL: the service is an Android head no test project can reference. On the P30 a draft routed to a
+        // brain that failed every load came back "ask me again in a moment" every time.
+        var dir = AppContext.BaseDirectory;
+        while (dir is not null && !File.Exists(Path.Combine(dir, "CircleAI.sln"))) dir = Path.GetDirectoryName(dir);
+        Assert.NotNull(dir);
+        var service = File.ReadAllText(Path.Combine(dir!, "src", "CircleAIService", "ServiceApplication.cs"));
+
+        Assert.Contains("ConcurrentMinds.DeepTakesWorkNow(deepSupervisor.Status.Phase)", service);
+        Assert.Contains("TryTheDeepBrainAgain();", service);      // and it is not given up on
+    }
+
+    #endregion
+
     #region the floor holds the live conversation
 
     [Fact]

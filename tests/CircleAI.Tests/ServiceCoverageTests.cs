@@ -20,6 +20,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
+using CircleAI.Assistant;
 using Xunit;
 
 namespace CircleAI.Tests;
@@ -126,6 +127,31 @@ public class ServiceCoverageTests
         // tiles counts groups as well as capabilities, so provenance is the lower
         // bound: every capability is attributed.
         Assert.True(tiles >= provenance, $"{tiles} entries, {provenance} attributed");
+    }
+
+    [Fact]
+    public void The_generator_would_write_the_tiles_the_app_SHOWS()
+    {
+        // THE TEST ABOVE SAYS IT CATCHES AN EDIT MADE TO THE OUTPUT, AND IT DID NOT. Thirty-nine
+        // tiles were given their domain pack in Capabilities.cs alone (OPEN-GAPS A9), so the next
+        // run of the generator would have taken every one away again and reported success. This
+        // reads the generator's table - no Python needed - and holds the app's tiles to it.
+        var table = Regex.Matches(File.ReadAllText(GeneratorPath()),
+            @"^\s{4}""([\w.]+)"":\s+\(""([^""]+)"", ""([^""]+)"", ""[^""]+"", ""([^""]+)""(?:, ""([^""]+)"")?\),",
+            RegexOptions.Multiline);
+
+        var written = table.Select(m => string.Join(" | ",
+                m.Groups[2].Value, m.Groups[3].Value, m.Groups[4].Value,
+                m.Groups[5].Success ? m.Groups[5].Value : "-",
+                DomainPacks.All.ContainsKey(m.Groups[1].Value) ? m.Groups[1].Value : "-"))
+            .OrderBy(t => t, StringComparer.Ordinal).ToList();
+
+        var shown = Capabilities.All.SelectMany(g => g.Items.Select(c => string.Join(" | ",
+                g.Title, c.Title, c.Opener, c.Route ?? "-", c.Domain ?? "-")))
+            .OrderBy(t => t, StringComparer.Ordinal).ToList();
+
+        Assert.True(written.Count >= 40, $"only {written.Count} tiles read from the generator's table");
+        Assert.Equal(written, shown);
     }
 
     [Fact]

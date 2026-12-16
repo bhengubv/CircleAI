@@ -118,6 +118,105 @@
     cursor: pointer;
 }
 
+/*
+    THE OTHER WAY IN, AND WHAT COMES OUT, DRESSED (2026-12-16). None of this had a rule here: on the
+    P30 the row showed the browser's own grey "Choose file - No file chosen", with "or open a
+    recording" wrapped around it. The picker is still there and still what is pressed - stretched
+    over the label and made clear - so it takes the tap, the keyboard and a screen reader as before.
+    ::deep because InputFile draws the input, and these rules stop at what this page draws itself.
+*/
+.fromfile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.5rem;
+    flex: none;
+}
+
+.fromfile-label {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 44px;
+    border: 1px solid var(--hairline);
+    border-radius: 999px;
+    color: var(--brand-blue);
+    font-size: 0.9375rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.fromfile-label:active { background: var(--press); }
+
+.fromfile-label:has(input:focus-visible) {
+    outline: 2px solid var(--brand-blue);
+    outline-offset: 2px;
+}
+
+.fromfile-label ::deep input[type="file"] {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+}
+
+.fromfile-bar {
+    width: 100%;
+    accent-color: var(--brand-blue);
+}
+
+.fromfile-pct {
+    font-size: 0.8125rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-soft);
+}
+
+.kept-here { text-decoration: underline; }
+
+.subtitles {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    flex: none;
+}
+
+.subtitles-save {
+    min-height: 44px;
+    border: 1px solid var(--hairline);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--brand-blue);
+    font: inherit;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.subtitles-save:active { background: var(--press); }
+
+.subtitles-text {
+    font: inherit;
+    font-size: 0.8125rem;
+    width: 100%;
+    padding: 0.7rem 0.9rem;
+    color: var(--ink);
+    background: var(--raised);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius);
+    resize: none;
+}
+
+.subtitles-note {
+    margin: 0;
+    font-size: 0.8125rem;
+    color: var(--ink-soft);
+}
+
 .count {
     margin: 0;
     text-align: center;

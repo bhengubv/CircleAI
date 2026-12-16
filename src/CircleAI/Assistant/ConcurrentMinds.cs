@@ -185,6 +185,25 @@ public static class ConcurrentMinds
     }
 
     /// <summary>
+    /// Whether background work goes to the deep brain NOW, on a device that runs one
+    /// (<see cref="RunsASecondMind"/>): not when its brain has just failed to come up
+    /// (<paramref name="deep"/>). Then the floor does the work, in its background lane.
+    /// </summary>
+    /// <remarks>
+    /// A DRAFT THE BIG BRAIN CANNOT WRITE IS STILL A DRAFT SOMEBODY ASKED FOR (2026-12-16). On the P30
+    /// the 27B never came up: at the service's start it ran out of time, and asked for a draft it ran
+    /// the phone out of memory in fourteen seconds, taking four other apps' processes with it. The
+    /// person was told to ask again in a moment; the next try was half an hour away and would have
+    /// gone the same way. The 2B beside it wrote a short letter in nine seconds.
+    /// <para>
+    /// NOT A VERDICT ON THE MODEL (the owner, 2026-11-15: "no models should be blocked"): it is tried
+    /// again, paced by its hold-off, with nobody waiting on it - and takes the work back once it is up.
+    /// </para>
+    /// </remarks>
+    public static bool DeepTakesWorkNow(Lifecycle.BrainPhase deep) =>
+        deep is not (Lifecycle.BrainPhase.Failed or Lifecycle.BrainPhase.Paused or Lifecycle.BrainPhase.NoModel);
+
+    /// <summary>
     /// What the FLOOR does on <paramref name="e"/>, given what each mind is doing (<paramref name="now"/>):
     /// it answers a live turn at once; a barge-in stops its voice, and only when it has one; the deep
     /// brain's words fold into its stream at a seam (<see cref="MayFoldInNow"/>). Memory pressure is the

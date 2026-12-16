@@ -68,6 +68,43 @@ public sealed class SentenceStopTests(ITestOutputHelper output)
         Assert.Equal(AnswerGuard.WholeSentences(string.Concat(tokens.Take(38))), answer);
     }
 
+    // STARDUST'S ANSWER IN THE 3.9.3 CHECK (2026-12-13), as far as it was let go: the stop took the title's "?" for the end of a
+    // sentence, 59 s before the answer's end at 4.6 s a token, and the person was given this - its quote never closed.
+    private const string Titled = "The search results indicate there is a blog post titled \"Do Lions Actually Purr?";
+
+    [Fact]
+    public void An_answer_does_not_end_inside_a_quote_it_has_not_closed()
+    {
+        // The title goes on past its question mark, as the watch's did: a word with a capital next.
+        var tokens = Tokens(Titled + " The Answer May Surprise You and Other Questions About the Big Cats of Africa\" but it does not say whether they do.");
+        double At(int i) => i * 4.563;
+        var end = At(Tokens(Titled).Count) + 59;
+
+        var (answer, why, _) = Write(tokens, At, end);
+
+        // Not at "Purr?", nor anywhere else inside the quote: there is no sentence of the answer to end on before its end.
+        Assert.Null(why);
+        Assert.Equal(string.Concat(tokens), answer);
+
+        // Cut at its end instead - inside the title still - the guard gives what there is: up to the title's own "?", its
+        // quote shut.
+        var cut = string.Concat(tokens.Where((_, i) => At(i) <= end));
+        Assert.EndsWith(" of", cut, StringComparison.Ordinal);
+        Assert.Equal(Titled + "\"", AnswerGuard.WholeSentences(cut));
+    }
+
+    [Fact]
+    public void Once_its_quote_is_shut_an_answer_ends_on_its_sentence_as_any_answer_does()
+    {
+        var tokens = Tokens(Titled + " The Truth\" says they do not. Lions roar instead of purring.");
+        double At(int i) => i * 4.563;
+
+        var (answer, why, _) = Write(tokens, At, end: At(Tokens(Titled).Count) + 59);
+
+        Assert.NotNull(why);
+        Assert.Equal(Titled + " The Truth\" says they do not.", answer);
+    }
+
     [Fact]
     public void An_answer_with_time_for_its_next_sentence_goes_on_to_its_own_end()
     {
@@ -153,6 +190,16 @@ public sealed class SentenceStopTests(ITestOutputHelper output)
     [InlineData("Lions purr.", " ", false)]                            // a space alone says nothing yet
     [InlineData("Lions purr.", "", false)]                             // nothing yet
     [InlineData("titled \"Do Lions Actually Purr?\"", " but", false)]  // a question quoted mid-sentence (StarDust's)
+    [InlineData("titled \"Do Lions Actually Purr?", " The", false)]    // its quote still open (StarDust's, the 3.9.3 check)
+    [InlineData("titled \"Do Lions Actually Purr?", "\n", false)]
+    [InlineData("titled “Do Lions Purr?", " The", false)]
+    [InlineData("titled “Do Lions Purr?”", " The", true)]
+    [InlineData("He said \"Stop. Now.\"", " Then", true)]              // a quote of two sentences, shut
+    [InlineData("He said \"Stop.", " Now", false)]
+    [InlineData("Lions roar (see the study.", " It", false)]          // a bracket still open
+    [InlineData("「東京です。", "大阪", false)]
+    [InlineData("Size: 6\"\nLions purr.", " They", true)]               // a stray quote holds only its own paragraph
+    [InlineData("See point 1) above. Lions purr.", " They", true)]      // a closer with nothing open shuts nothing
     [InlineData("Mix it in step 2.", " Then", false)]                  // the "2." of a list
     [InlineData("Ask Dr.", " Smith", false)]                           // a title
     [InlineData("It is sold in the U.S.", " Army", false)]             // an initial

@@ -221,8 +221,11 @@ namespace CircleAI.Inference
         /// <summary>Maximum number of new tokens to produce.</summary>
         public int MaxTokens { get; init; } = 512;
 
+        /// <summary>The temperature a conversation is answered at, when nobody asks for another.</summary>
+        public const float ChatTemperature = 0.7f;
+
         /// <summary>Sampling temperature. 0 = greedy; higher = more random.</summary>
-        public float Temperature { get; init; } = 0.7f;
+        public float Temperature { get; init; } = ChatTemperature;
 
         /// <summary>Nucleus sampling cutoff (top-p). 1.0 disables.</summary>
         public float TopP { get; init; } = 0.9f;
@@ -425,8 +428,9 @@ namespace CircleAI.Inference
 
         /// <summary>
         /// How long one token of an answer took to write on this device when it was last measured, as the service
-        /// remembers it; null when no answer has measured it. A brain that has written nothing since it was loaded sizes
-        /// its answer by this (<see cref="AnswerWithin"/>) rather than by how fast it reads.
+        /// remembers it, told at the processor's full speed; null when no answer has measured it. A brain that has written
+        /// nothing since it was loaded sizes its answer by this (<see cref="AnswerWithin"/>), at the speed the processor is
+        /// allowed now, rather than by how fast it reads.
         /// </summary>
         /// <remarks>
         /// THE FIRST ANSWER AFTER A LOAD WAS SIZED AT THE SPEED OF READING (2026-12-12). A brain measures its writing on its

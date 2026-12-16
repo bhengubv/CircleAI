@@ -1,0 +1,99 @@
+/*
+    Find - everything the phone has been told, read back. A field, one button beside it, and what was
+    found as cards. It had no styles at all until 2026-12-16.
+*/
+
+.find {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+}
+
+.find-label {
+    font-size: 1.375rem;
+    font-weight: 700;
+    color: var(--ink);
+}
+
+.find-row {
+    display: flex;
+    gap: 0.5rem;
+}
+
+.find-input {
+    font: inherit;
+    flex: 1;
+    min-width: 0;
+    min-height: 2.75rem;
+    padding: 0.7rem 0.9rem;
+    color: var(--ink);
+    background: var(--raised);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius);
+}
+
+.find-input::placeholder { color: var(--ink-soft); opacity: 0.5; }
+.find-input:disabled { opacity: 0.6; }
+
+.find-go {
+    font: inherit;
+    font-weight: 600;
+    flex: none;
+    min-height: 2.75rem;
+    padding: 0 1.1rem;
+    color: var(--on-brand);
+    background: var(--brand-blue);
+    border: 0;
+    border-radius: var(--radius);
+    cursor: pointer;
+}
+
+.find-go:active:not(:disabled) { background: var(--blue-press); }
+.find-go:disabled { opacity: 0.45; cursor: default; }
+
+.find-note,
+.find-status {
+    margin: 0;
+    font-size: 0.875rem;
+    color: var(--ink-soft);
+}
+
+.find-hits {
+    display: flex;
+    flex-direction: column;
+    gap: 0.625rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.find-hit {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    padding: 0.75rem 1rem;
+    background: var(--card);
+    border: 1px solid var(--on-surface-line);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+}
+
+/* The recording a line came from, over the line itself. */
+.find-hit-from {
+    font-size: 0.75rem;
+    font-weight: 700;
+    color: var(--brand-blue);
+    overflow-wrap: anywhere;
+}
+
+.find-hit-text {
+    font-size: 1rem;
+    line-height: 1.45;
+    color: var(--on-surface);
+    overflow-wrap: anywhere;
+}
+
+.find-hit-sure {
+    font-size: 0.8125rem;
+    color: var(--on-surface-soft);
+}

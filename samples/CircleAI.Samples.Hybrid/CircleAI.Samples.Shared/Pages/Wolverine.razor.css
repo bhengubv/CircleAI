@@ -185,6 +185,22 @@
     font-weight: 700;
 }
 
+/* "Done" on a waiting row: the small outlined button You uses for an entry of its own lists. */
+.strike {
+    font: inherit;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    flex: 0 0 auto;
+    padding: 0.5rem 0.75rem;
+    color: var(--brand-blue);
+    background: transparent;
+    border: 1px solid var(--hairline, rgba(127, 127, 127, 0.25));
+    border-radius: 10px;
+    cursor: pointer;
+}
+
+.strike:active { background: var(--press); }
+
 .nothing {
     margin: 0;
     font-size: 0.9rem;
@@ -203,4 +219,12 @@
     font-size: 0.9rem;
     font-weight: 600;
     cursor: pointer;
+}
+
+.check:disabled { opacity: 0.45; cursor: default; }
+
+/* What came of the check, under its button. */
+.check-said {
+    margin: 0;
+    text-align: center;
 }

@@ -112,6 +112,15 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
     public Task<string> AskAsync(string prompt, Action<string>? token = null,
                                  CancellationToken ct = default) => AskAsync(prompt, spoken: false, token, ct);
 
+    /// <inheritdoc />
+    /// <remarks>
+    /// THE SERVICE IS TOLD BOTH: what the brain should read, and what the person asked. It answers hellos,
+    /// the time, sums and "I have a health question" itself, weighs how hard a question is, and looks things
+    /// up with it - all from the question, which a framed prompt hid from it.
+    /// </remarks>
+    public Task<string> AskAsync(string prompt, string? question, Action<string>? token = null, CancellationToken ct = default) =>
+        AskAsync(prompt, spoken: false, token, ct, question);
+
     /// <summary>Asks as somebody speaking asks: the answer will be read aloud, and is not thought over first.</summary>
     public Task<string> AskSpokenAsync(string prompt, Action<string>? token = null, CancellationToken ct = default) =>
         AskAsync(prompt, spoken: true, token, ct);
@@ -151,7 +160,8 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
         Trace("ask: submitting");
         var streamed = string.Empty;
         var rid = Guid.NewGuid().ToString("N");
-        Journal(add: new PendingAsk(rid, prompt, DateTimeOffset.UtcNow));
+        var asked = question ?? CircleAI.Assistant.Recalling.Question(prompt);
+        Journal(add: new PendingAsk(rid, prompt, DateTimeOffset.UtcNow, asked));
 
         // ONE PARTIAL SINK AND ONE SUBMIT, so the first ask and any retry after the device lock
         // stream into the same bubble and stay the same recorded ask (same id).
@@ -164,35 +174,11 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
             token?.Invoke(delta);
         }
         Task<LinkTurnReply> SubmitAsync() => client.AskDurablyAsync(
-            prompt, question ?? CircleAI.Assistant.Recalling.Question(prompt), _session, spoken: spoken,
+            prompt, asked, _session, spoken: spoken,
             clientRequestId: rid, partial: Stream, ct: ct);
 
-        var reply = await SubmitAsync().ConfigureAwait(false);
+        var reply = await OnceUnlockedAsync("ask", SubmitAsync, ct).ConfigureAwait(false);
         Trace($"ask: replied ok={reply.Ok} error={reply.Error ?? "-"} reason={reply.Reason ?? "-"} len={(reply.Reply ?? string.Empty).Length} streamed={streamed.Length}");
-
-        // THE PERSON-GATE IS THE ONE REFUSAL THE APP CAN FIX IN PLACE, AND IT FIXES ITSELF. A
-        // NeedsUnlock refusal means the brain's answer is held until the person confirms at the
-        // device lock. Raise the sheet (AnswerWithheld -> the app head's fingerprint/PIN prompt),
-        // then WAIT for the gate to open and re-ask on its own - the SAME question, same id, so it
-        // is one ask - so the answer arrives after they confirm instead of leaving them to ask
-        // again. Bounded, so a lock never passed does not wait forever; NoDeviceLock gets the signal
-        // and no retry, because there is nothing to pass.
-        if (!reply.Ok)
-        {
-            var denial = EgressDenialCode.Parse(reply.Reason);
-            if (denial != EgressDenial.None) AnswerWithheld?.Invoke(denial);
-            if (denial == EgressDenial.NeedsUnlock)
-            {
-                var give = DateTimeOffset.UtcNow.AddSeconds(90);
-                while (DateTimeOffset.UtcNow < give && !ct.IsCancellationRequested)
-                {
-                    await Task.Delay(1500, ct).ConfigureAwait(false);
-                    reply = await SubmitAsync().ConfigureAwait(false);
-                    if (reply.Ok || EgressDenialCode.Parse(reply.Reason) != EgressDenial.NeedsUnlock) break;
-                }
-                Trace($"ask: after the lock ok={reply.Ok} reason={reply.Reason ?? "-"} streamed={streamed.Length}");
-            }
-        }
 
         Journal(remove: rid);   // delivered (answered, or the person did not confirm in time)
 
@@ -214,6 +200,45 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
         else if (text.Length > streamed.Length && text.StartsWith(streamed, StringComparison.Ordinal))
             token?.Invoke(text[streamed.Length..]);
         return text;
+    }
+
+    /// <summary>
+    /// Sends an ask; when the service holds its answer at the device lock, asks the person for the lock
+    /// in place and sends the same ask again once they have passed it (<see cref="LinkLock"/>).
+    /// </summary>
+    /// <param name="what">What is being asked, for the trace.</param>
+    /// <param name="submit">Sends it - the same ask each time.</param>
+    /// <param name="ct">Stops the waiting.</param>
+    /// <remarks>
+    /// THE PERSON-GATE IS THE ONE REFUSAL THE APP CAN FIX IN PLACE, AND IT FIXES ITSELF. A NeedsUnlock
+    /// refusal means the brain's answer is held until the person confirms at the device lock. Raise the
+    /// sheet (<see cref="AnswerWithheld"/>, the app head's fingerprint/PIN prompt), then WAIT for the gate
+    /// to open and ask again, so the answer arrives after they confirm instead of leaving them to ask
+    /// again. Bounded, so a lock never passed does not wait forever; NoDeviceLock gets the signal and no
+    /// retry, because there is nothing to pass.
+    /// <para>
+    /// EVERY ASK, NOT ONLY A TYPED ONE (2026-12-15). A picture and a draft were refused at the same gate
+    /// and printed its sentence - "Open Circle AI and confirm it's you to continue." - inside Circle AI,
+    /// with nothing to press: the person had no way to do what it said.
+    /// </para>
+    /// </remarks>
+    private async Task<LinkTurnReply> OnceUnlockedAsync(string what, Func<Task<LinkTurnReply>> submit, CancellationToken ct)
+    {
+        var held = false;
+        var reply = await LinkLock.OnceUnlockedAsync(
+            _ => submit(),
+            static r => (r.Ok, r.Reason),
+            denial =>
+            {
+                held = denial == EgressDenial.NeedsUnlock;
+                Trace(held ? $"{what}: held at the device lock; asking the person and waiting"
+                           : $"{what}: refused at the device lock ({denial})");
+                AnswerWithheld?.Invoke(denial);
+            },
+            ct).ConfigureAwait(false);
+
+        if (held) Trace($"{what}: after the lock ok={reply.Ok} reason={reply.Reason ?? "-"}");
+        return reply;
     }
 
     /// <inheritdoc />
@@ -239,7 +264,7 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
         var streamed = string.Empty;
         var rid = Guid.NewGuid().ToString("N");
         Journal(add: new PendingAsk(rid, instruction, DateTimeOffset.UtcNow));
-        var reply = await client.AskDurablyAsync(
+        var reply = await OnceUnlockedAsync("draft", () => client.AskDurablyAsync(
             instruction, CircleAI.Assistant.Recalling.Question(instruction), _session, spoken: false,
             clientRequestId: rid,
             partial: text =>
@@ -250,7 +275,7 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
                 onFragment?.Invoke(delta);
             },
             lane: CircleAI.Assistant.Requests.AskLane.Background,
-            ct: ct).ConfigureAwait(false);
+            ct: ct), ct).ConfigureAwait(false);
         Trace($"draft: replied ok={reply.Ok} error={reply.Error ?? "-"} len={(reply.Reply ?? string.Empty).Length} streamed={streamed.Length}");
         Journal(remove: rid);
 
@@ -269,13 +294,32 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
     }
 
     /// <inheritdoc />
-    public async Task<string> AskWithToolsAsync(string prompt, CancellationToken ct = default)
-    {
-        var client = await ConnectAsync(ct).ConfigureAwait(false);
-        if (client is null) return NotLinked();
+    public Task<string> AskWithToolsAsync(string prompt, CancellationToken ct = default) =>
+        AskWithToolsAsync(prompt, question: null, ct);
 
-        var reply = await client.AskAsync(_session, prompt, agentic: true, ct)
-                                .ConfigureAwait(false);
+    /// <inheritdoc />
+    /// <remarks>
+    /// AN ASK LIKE ANY OTHER, WITH TOOLS ALLOWED (2026-12-16). A question about the weather, the news or the
+    /// battery comes through here, and it still went by the old blocking call, which had missed three things the
+    /// other asks have: held at the device lock it printed "Open Circle AI and confirm it's you to continue."
+    /// inside Circle AI, with nothing to press; it was lost when the app was closed; and it carried one string,
+    /// so a web search was given whatever this app had put in front of the question.
+    /// </remarks>
+    public async Task<string> AskWithToolsAsync(string prompt, string? question, CancellationToken ct = default)
+    {
+        Trace("tools: connecting");
+        var client = await ConnectAsync(ct).ConfigureAwait(false);
+        if (client is null) { Trace("tools: NOT CONNECTED"); return NotLinked(); }
+
+        Trace("tools: submitting");
+        var rid = Guid.NewGuid().ToString("N");
+        var asked = question ?? CircleAI.Assistant.Recalling.Question(prompt);
+        Journal(add: new PendingAsk(rid, prompt, DateTimeOffset.UtcNow, asked));
+        var reply = await OnceUnlockedAsync("tools", () => client.AskDurablyAsync(
+            prompt, asked, _session, clientRequestId: rid, agentic: true, ct: ct), ct).ConfigureAwait(false);
+        Trace($"tools: replied ok={reply.Ok} error={reply.Error ?? "-"} reason={reply.Reason ?? "-"} len={(reply.Reply ?? string.Empty).Length}");
+        Journal(remove: rid);
+
         return reply.Ok ? reply.Reply ?? string.Empty
                         : reply.Error ?? "CircleAI could not answer.";
     }
@@ -303,14 +347,14 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
         if (client is null) return NotLinked();
 
         var streamed = string.Empty;
-        var reply = await client.AskAboutPictureAsync(question, image, _session,
+        var reply = await OnceUnlockedAsync("picture", () => client.AskAboutPictureAsync(question, image, _session,
             partial: text =>
             {
                 if (text.Length <= streamed.Length || !text.StartsWith(streamed, StringComparison.Ordinal)) return;
                 var delta = text[streamed.Length..];
                 streamed = text;
                 token?.Invoke(delta);
-            }, ct).ConfigureAwait(false);
+            }, ct), ct).ConfigureAwait(false);
 
         if (!reply.Ok)
         {
@@ -364,7 +408,7 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
     /// device lock, ask them to - in place - and hear the SAME audio again once they have.
     /// </summary>
     /// <remarks>
-    /// THE ASK'S WAY WITH THE LOCK, FOR THE EARS (the private <c>AskAsync</c> above):
+    /// THE ASK'S WAY WITH THE LOCK, FOR THE EARS (<see cref="LinkAudioLock.OnceUnlockedAsync"/>):
     /// raise <see cref="AnswerWithheld"/> once, then try again every second and a half for up to
     /// ninety, so what they said survives their passing the lock instead of being asked again or
     /// lost. Called AFTER the turn has stopped listening, never from the ears mid-sentence: the
@@ -377,25 +421,18 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
         var client = await ConnectAsync(ct).ConfigureAwait(false);
         if (client is null) throw new InvalidOperationException(NotLinked());
 
-        var reply = await client.TranscribeAsync(pcm16, language, ct).ConfigureAwait(false);
-        if (!reply.Ok)
-        {
-            var denial = EgressDenialCode.Parse(reply.Reason);
-            if (denial != EgressDenial.None) AnswerWithheld?.Invoke(denial);
-            if (denial == EgressDenial.NeedsUnlock)
+        var held = false;
+        var reply = await LinkAudioLock.OnceUnlockedAsync(
+            tok => client.TranscribeAsync(pcm16, language, tok),
+            denial =>
             {
-                Trace("hear: held at the device lock; waiting for the person");
-                var give = DateTimeOffset.UtcNow.AddSeconds(90);
-                while (DateTimeOffset.UtcNow < give && !ct.IsCancellationRequested)
-                {
-                    await Task.Delay(1500, ct).ConfigureAwait(false);
-                    reply = await client.TranscribeAsync(pcm16, language, ct).ConfigureAwait(false);
-                    if (reply.Ok || EgressDenialCode.Parse(reply.Reason) != EgressDenial.NeedsUnlock) break;
-                }
-                Trace($"hear: after the lock ok={reply.Ok} reason={reply.Reason ?? "-"}");
-            }
-        }
+                held = denial == EgressDenial.NeedsUnlock;
+                if (held) Trace("hear: held at the device lock; waiting for the person");
+                AnswerWithheld?.Invoke(denial);
+            },
+            ct).ConfigureAwait(false);
 
+        if (held) Trace($"hear: after the lock ok={reply.Ok} reason={reply.Reason ?? "-"}");
         return reply.Ok ? reply.Text : throw new InvalidOperationException(reply.Error ?? "CircleAI could not hear that.");
     }
 
@@ -569,7 +606,9 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
     // Asking again with the SAME request id is how it is fetched: the service answers
     // with the ask it already has, and never asks the model a second time.
 
-    private sealed record PendingAsk(string Rid, string Prompt, DateTimeOffset At);
+    // THE QUESTION AS IT WAS ASKED, beside what the model was given: an answer that arrives late is shown under the
+    // person's own words, never under a paragraph this app wrote. Null in a file an older build left.
+    private sealed record PendingAsk(string Rid, string Prompt, DateTimeOffset At, string? Question = null);
 
     private static readonly object JournalGate = new();
 
@@ -616,12 +655,12 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
 
         foreach (var p in pending)
         {
-            var reply = await client.SubmitAskAsync(p.Rid, _session, p.Prompt,
-                CircleAI.Assistant.Recalling.Question(p.Prompt), ct: ct).ConfigureAwait(false);
+            var asked = p.Question ?? CircleAI.Assistant.Recalling.Question(p.Prompt);
+            var reply = await client.SubmitAskAsync(p.Rid, _session, p.Prompt, asked, ct: ct).ConfigureAwait(false);
             if (!reply.Ok || reply.Rows.Count == 0 || LinkAskRows.ReadAsk(reply.Rows[0]) is not { IsFinal: true } done) continue;
 
             var answer = done.State == CircleAI.Assistant.Requests.AskState.Succeeded ? done.Text : done.Sentence ?? string.Empty;
-            if (!string.IsNullOrWhiteSpace(answer)) found.Add((CircleAI.Assistant.Recalling.Question(p.Prompt), answer));
+            if (!string.IsNullOrWhiteSpace(answer)) found.Add((asked, answer));
             Journal(remove: p.Rid);
         }
         Trace($"ask journal: {found.Count} answer(s) collected that arrived while away");
@@ -643,6 +682,10 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
             // is merely waking up.
             _client = await CircleAiLinkClient.ConnectAsync(_context, timeout: null, ct)
                                               .ConfigureAwait(false);
+
+            // AN ANSWER UNDER WAY CAN BE HELD TOO: a service that restarts while it is answering comes
+            // back with its lock closed, and only the link, following that answer, can see it.
+            if (_client is not null) _client.Withheld = denial => AnswerWithheld?.Invoke(denial);
             return _client;
         }
         finally

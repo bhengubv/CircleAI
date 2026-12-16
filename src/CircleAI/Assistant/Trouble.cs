@@ -94,6 +94,12 @@ public static class Trouble
             return "The model file on this phone could not be opened. "
                  + "Re-downloading it usually fixes it.";
 
+        // A FULL PHONE, AND BEFORE MEMORY: the system's message carries the file's path, and a
+        // path under a "memory" folder would read as the other kind of full.
+        if (msg.Contains("No space left", StringComparison.OrdinalIgnoreCase)
+         || msg.Contains("disk is full", StringComparison.OrdinalIgnoreCase))
+            return "This phone's storage is full. Freeing some space usually fixes it.";
+
         if (msg.Contains("memory", StringComparison.OrdinalIgnoreCase)
          || msg.Contains("OutOfMemory", StringComparison.OrdinalIgnoreCase))
             return "Not enough free memory. Closing other apps usually fixes it.";

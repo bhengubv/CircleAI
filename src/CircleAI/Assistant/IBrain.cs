@@ -43,9 +43,31 @@ public interface IBrain
     Task<string> AskAsync(
         string prompt, Action<string>? token = null, CancellationToken ct = default);
 
+    /// <summary>
+    /// Ask, with the question the person asked given apart from <paramref name="prompt"/>, which may
+    /// carry more than it.
+    /// </summary>
+    /// <param name="prompt">What the model reads: the question, and anything this app put in front of it.</param>
+    /// <param name="question">The question alone, as the person asked it; null when the prompt is only that.</param>
+    /// <param name="token">Called with each fragment as it is produced.</param>
+    /// <param name="ct">Cancellation.</param>
+    /// <remarks>
+    /// THE FRAMING IS NOT THE QUESTION (2026-12-16). A Services tile puts its subject's paragraph in
+    /// front of what somebody types, and that whole text was all the service was given. On the P30
+    /// "I have a health question" arrived as 449 characters: it was weighed as a hard one, thought
+    /// about, and answered after 75 seconds with a sentence about safety guidelines - where the
+    /// service, shown the question, asks for it at once.
+    /// <para>
+    /// A DEFAULT that ignores the question, so a head that has nothing to do with it - and every
+    /// test fake - needs no change; the linked brain hands it to the service.
+    /// </para>
+    /// </remarks>
+    Task<string> AskAsync(string prompt, string? question, Action<string>? token = null, CancellationToken ct = default)
+        => AskAsync(prompt, token, ct);
+
     /// <summary>Answer a question about an image.</summary>
     /// <remarks>
-    /// Its own method rather than a flag on <see cref="AskAsync"/>, because
+    /// Its own method rather than a flag on <see cref="AskAsync(string, Action{string}?, CancellationToken)"/>, because
     /// whether the phone can SEE is a separate selection decision from whether it
     /// can answer - a device may have a chat model and no vision model, and that
     /// has to be reportable rather than discovered by catching an exception thrown
