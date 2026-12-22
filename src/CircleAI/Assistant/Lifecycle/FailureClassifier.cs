@@ -107,6 +107,7 @@ public static class FailureClassifier
                 "OperationCanceledException" or "TaskCanceledException" => F(FailureKind.Cancelled, Certainty.Certain, "exception=" + ex, "the work was cancelled"),
                 "TimeoutException" => F(FailureKind.TimedOut, Certainty.Certain, "exception=" + ex, "the work ran out of time"),
                 "OutOfMemoryException" => F(FailureKind.OutOfMemory, Certainty.Certain, "exception=" + ex, "the phone ran out of memory"),
+                "PictureNotReadException" => F(FailureKind.PictureNotRead, Certainty.Certain, "exception=" + ex, "the picture model here could not read the picture"),
                 _ => F(FailureKind.ManagedError, Certainty.Certain, "exception=" + ex, "an error in Circle AI's own code"),
             };
         }

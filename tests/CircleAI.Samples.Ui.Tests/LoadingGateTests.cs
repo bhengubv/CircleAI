@@ -31,8 +31,24 @@ public class LoadingGateTests : TestContext
         // The loading screen waits for the brain now - warming the voice and
         // leaving the model cold was half a job. Ready by default here.
         Services.AddSingleton<IBrain>(new FakeBrain());
+        Services.AddSingleton<IAppPairing>(new FakePairing());
         JSInterop.Mode = JSRuntimeMode.Loose;
         return talk;
+    }
+
+    [Fact]
+    public void Without_the_service_there_is_nothing_to_wait_for_and_Home_comes_at_once()
+    {
+        // ON ANGELDUST ON 2026-12-17 this screen said "CircleAI is not installed" three times over, with nothing to press,
+        // and asked a brain that was not there whether it was ready for forty seconds. Home has the offer to install it.
+        var talk = Wire(new Census([new CensusRow("CircleAI", false, 0, "Not installed.")], 0, 1, "CircleAI is not installed."));
+        Services.AddSingleton<IAppPairing>(new FakePairing { Facts = new(Complete: false, MayInstall: true, CanOffer: false) });
+
+        var loading = RenderComponent<Loading>();
+
+        loading.WaitForAssertion(() => Assert.EndsWith("/home", Where()), TimeSpan.FromSeconds(2));   // sooner than a census is held
+        Assert.Equal(0, talk.Prepared);
+        Assert.DoesNotContain("not installed", loading.Markup);
     }
 
     private string Where() => Services.GetRequiredService<NavigationManager>().Uri;

@@ -257,25 +257,142 @@ public sealed class CrashVerdictTests : IDisposable
     }
 
     [Fact]
-    public void Nothing_in_the_product_writes_a_refusal()
+    public void Only_a_brain_that_never_finishes_loading_here_is_refused_in_the_product()
     {
         // THE ONE WRITER WAS CrashVerdict.Record. A refusal kept a model off a phone for good until a person pardoned it,
-        // and the owner's rule is that no model is blocked (2026-11-15). Guarded at the source, in the files that handle a
-        // crash: none of them calls the catalogue's Refuse.
+        // and the owner's rule is that no model is blocked (2026-11-15). Save one, since 2026-12-22 ("Yes, remove it"): a
+        // brain that never finishes loading here. Guarded at the source, in the files that handle a crash: one call of the
+        // catalogue's Refuse, in CrashVerdict, with that reason and no other.
         string[] handlers =
         [
             System.IO.Path.Combine("src", "CircleAI", "Inference", "Models", "CrashVerdict.cs"),
             System.IO.Path.Combine("src", "CircleAI", "Device", "CircleNeuronService.cs"),
             System.IO.Path.Combine("src", "CircleAIService", "Droid", "Inference", "InferenceSupervisor.cs"),
             System.IO.Path.Combine("src", "CircleAIService", "ServiceApplication.cs"),
+            System.IO.Path.Combine("src", "CircleAIService", "Droid", "HousekeepingPass.cs"),
         ];
         var calls = handlers
             .SelectMany(f => System.IO.File.ReadLines(System.IO.Path.Combine(Root(), f)).Select((line, i) => (File: f, Line: i + 1, Text: line.Trim())))
             .Where(l => l.Text.Contains(".Refuse(", StringComparison.Ordinal) && !l.Text.StartsWith("//", StringComparison.Ordinal))
-            .Select(l => $"{System.IO.Path.GetFileName(l.File)}:{l.Line}: {l.Text}")
             .ToList();
 
-        Assert.True(calls.Count == 0, "a refusal is written at: " + string.Join("; ", calls));
+        var call = Assert.Single(calls);
+        Assert.Equal("CrashVerdict.cs", System.IO.Path.GetFileName(call.File));
+        Assert.Contains("NeverLoadsReason", call.Text, StringComparison.Ordinal);
+    }
+
+    // ── a brain that never finishes loading here (the owner, 2026-12-22: "Yes, remove it") ──────────────────────
+    //
+    // THE P30's 27B: in every log kept from 16 to 21 Dec it stopped inside its load - fourteen tries, eight ended by the
+    // watchdog, five by the phone, one by an update - and never once finished, while the 2B answered beside it.
+
+    [Fact]
+    public void A_brain_that_never_finishes_loading_here_is_refused_after_five_stops_in_a_row()
+    {
+        _cat.Upsert(Model("big", 16));
+        _cat.Upsert(Model("small", 9));
+        _cat.RecordLoad("small");
+
+        Assert.False(CrashVerdict.RecordNeverLoads(_cat, "big", CrashVerdict.NeverLoadsAfter - 1, _said.Add));
+        Assert.False(_cat.Assessment("big")!.Refused, "refused before five loads in a row had stopped");
+
+        Assert.True(CrashVerdict.RecordNeverLoads(_cat, "big", CrashVerdict.NeverLoadsAfter, _said.Add));
+        var big = _cat.Assessment("big")!;
+        Assert.True(big.Refused);
+        Assert.True(CrashVerdict.NeverLoadsHere(big.RefusedReason), big.RefusedReason);
+        Assert.Contains(_said, s => s.Contains("big has never finished loading on this phone", StringComparison.Ordinal)
+                                    && s.Contains("housekeeping removes it", StringComparison.Ordinal));
+
+        // Said once: a brain already refused is not refused - or announced - again.
+        _said.Clear();
+        Assert.False(CrashVerdict.RecordNeverLoads(_cat, "big", CrashVerdict.NeverLoadsAfter + 3, _said.Add));
+        Assert.Empty(_said);
+    }
+
+    [Fact]
+    public void A_brain_that_has_loaded_here_is_never_refused_for_its_stops()
+    {
+        // Once loaded here, the phone can run it: whatever stopped it since is the moment's.
+        _cat.Upsert(Model("big", 16));
+        _cat.Upsert(Model("small", 9));
+        _cat.RecordLoad("small");
+        _cat.RecordLoad("big");
+
+        Assert.False(CrashVerdict.RecordNeverLoads(_cat, "big", 40, _said.Add));
+        Assert.False(_cat.Assessment("big")!.Refused);
+    }
+
+    [Fact]
+    public void The_only_brain_is_never_refused_for_its_stops()
+    {
+        // No other brain has loaded here: refusing this one would leave the phone nothing to answer with.
+        _cat.Upsert(Model("big", 16));
+        _cat.Upsert(Model("small", 9));
+
+        Assert.False(CrashVerdict.RecordNeverLoads(_cat, "big", 40, _said.Add));
+        Assert.False(_cat.Assessment("big")!.Refused);
+    }
+
+    [Fact]
+    public void Only_a_brain_is_refused_for_never_loading()
+    {
+        _cat.Upsert(Model("small", 9));
+        _cat.RecordLoad("small");
+        _cat.Upsert(Model("voice", 5) with { Modality = ModelModality.Tts });
+
+        Assert.False(CrashVerdict.RecordNeverLoads(_cat, "voice", 40, _said.Add));
+        Assert.False(CrashVerdict.RecordNeverLoads(_cat, "not-catalogued", 40, _said.Add));
+        Assert.False(CrashVerdict.RecordNeverLoads(null, "small", 40, _said.Add));
+        Assert.False(_cat.Assessment("voice")!.Refused);
+    }
+
+    [Fact]
+    public void Every_start_keeps_the_refusal_of_a_brain_that_never_loads_and_lifts_the_rest()
+    {
+        _cat.Upsert(Model("big", 16));
+        _cat.Upsert(Model("old", 12));
+        _cat.Upsert(Model("small", 9));
+        _cat.RecordLoad("small");
+        Assert.True(CrashVerdict.RecordNeverLoads(_cat, "big", CrashVerdict.NeverLoadsAfter, _said.Add));
+        _cat.Refuse("old", CrashVerdict.Reason);
+
+        Assert.Equal(1, CrashVerdict.LiftRefusals(_cat, _said.Add));
+
+        Assert.True(CrashVerdict.IsRefused(_cat, "big"), "lifted at the next start, it would be fetched again and never load");
+        Assert.False(CrashVerdict.IsRefused(_cat, "old"));
+    }
+
+    [Fact]
+    public void A_brain_that_never_loads_here_is_offered_by_no_download_again()
+    {
+        // ONE SEAM FOR EVERY DOWNLOAD (ModelOffer.NotWorthOffering): setup's plan, the fetch service's resume and the
+        // upgrade's climb all read it, so a refused brain is fetched by none of them.
+        _cat.Upsert(Model("big", 16));
+        _cat.Upsert(Model("small", 9));
+        _cat.RecordLoad("small");
+        Assert.True(CrashVerdict.RecordNeverLoads(_cat, "big", CrashVerdict.NeverLoadsAfter, _said.Add));
+
+        var notOffered = ModelOffer.NotWorthOffering(_cat);
+        Assert.True(notOffered("big"));
+        Assert.False(notOffered("small"));
+    }
+
+    [Fact]
+    public void The_supervisor_refuses_a_brain_that_never_loads_and_asks_for_housekeeping_at_once()
+    {
+        // Android-only, so guarded at the source like the rest of the supervisor's wiring.
+        var supervisor = System.IO.File.ReadAllText(System.IO.Path.Combine(
+            Root(), "src", "CircleAIService", "Droid", "Inference", "InferenceSupervisor.cs"));
+
+        var failsAt = supervisor.IndexOf("private void Fail(Failure failure, string? model", StringComparison.Ordinal);
+        var waits   = supervisor.IndexOf("if (model is not null && FailurePolicy.HoldsOff(failure.Kind, failure.Phase)) RecordSetback(model);", failsAt, StringComparison.Ordinal);
+        var refuse  = supervisor.IndexOf("CrashVerdict.RecordNeverLoads(_catalogue(), model, stopped.Count", failsAt, StringComparison.Ordinal);
+        var status  = supervisor.IndexOf("Set(new BrainWorkerStatus(phase, LoadStep.None, model, failure, retry", failsAt, StringComparison.Ordinal);
+        var tidy    = supervisor.IndexOf("CircleAI.Device.CircleNeuronService.Housekeep?.Invoke(", failsAt, StringComparison.Ordinal);
+        var next    = supervisor.IndexOf("private void OnWorkerDied(", failsAt, StringComparison.Ordinal);
+
+        Assert.True(waits > failsAt && refuse > waits, "the stop must be counted before the count is judged");
+        Assert.True(tidy > status && tidy < next, "housekeeping must be asked for after the slot says it stopped, inside Fail");
     }
 
     [Fact]

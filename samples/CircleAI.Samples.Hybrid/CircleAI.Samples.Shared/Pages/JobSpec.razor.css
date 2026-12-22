@@ -41,6 +41,39 @@
 
 .go:disabled { opacity: 0.45; cursor: default; }
 
+/* Two that belong together, side by side; the soft one is the choice, not the step. */
+.pair { display: flex; gap: 10px; }
+.pair .go { flex: 1; padding: 0.6rem 0.5rem; }
+
+.go-soft {
+    color: var(--brand-blue);
+    background: transparent;
+    border: 1px solid var(--hairline);
+}
+
+.letter-label {
+    display: block;
+    font-size: 14px;
+    color: var(--ink-soft);
+    padding: 22px 0 8px;
+}
+
+/* WHITE, because it is a page: what is read here is what is sent. */
+.letter {
+    font: inherit;
+    font-size: 15px;
+    line-height: 1.5;
+    display: block;
+    width: 100%;
+    padding: 18px;
+    color: #000000;
+    background: #ffffff;
+    border: 0;
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+    resize: vertical;
+}
+
 .out {
     font-size: 14px;
     color: var(--ink);

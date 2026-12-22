@@ -164,16 +164,34 @@ public static class OnnxSessionFactory
         // keyed on the path alone would serve the previous language's graph — and
         // it survives app restarts, so the wrong voice would persist silently.
         if (IsUsableOptimisedCopy(modelPath, optimised))
-            return Create(optimised, Options(GraphOptimizationLevel.ORT_DISABLE_ALL));
+        {
+            try { return Create(optimised, Options(GraphOptimizationLevel.ORT_DISABLE_ALL)); }
+            catch (OnnxRuntimeException ex) when (!ex.Message.Contains("alloc", StringComparison.OrdinalIgnoreCase))
+            {
+                // HALF A COPY, LEFT BY A PROCESS THAT WAS ENDED WHILE IT WROTE IT. It was taken for a good one and failed at
+                // every open from then on, so a voice or a model that was being opened for the first time as a phone ran out
+                // of memory never opened again. The model itself is whole: the copy goes, and is made again. (Memory that
+                // could not be allocated says nothing against the copy, which stays.)
+                try { File.Delete(optimised); } catch { /* read-only: the model is opened from itself below */ }
+            }
+        }
 
         var opts = Options(GraphOptimizationLevel.ORT_ENABLE_ALL);
 
         // Emit the optimised graph so the NEXT open skips this entirely.
         // Best-effort: a read-only location must not stop us synthesising.
-        try { opts.OptimizedModelFilePath = optimised; }
+        //
+        // UNDER ANOTHER NAME UNTIL IT IS WHOLE. It is hundreds of megabytes for the largest model, written as it is opened,
+        // which is when a phone is likeliest to end the process. What is left then ends in .tmp, which the store's own
+        // clean-up removes (CatalogueHousekeeping.SweepAbandoned).
+        var writing = optimised + CircleAI.Inference.DownloadSidecar.TempSuffix;
+        try { opts.OptimizedModelFilePath = writing; }
         catch { }
 
-        return Create(modelPath, opts);
+        var session = Create(modelPath, opts);
+        try { if (File.Exists(writing)) File.Move(writing, optimised, overwrite: true); }
+        catch { /* the next open makes it again */ }
+        return session;
     }
 
     /// <summary>

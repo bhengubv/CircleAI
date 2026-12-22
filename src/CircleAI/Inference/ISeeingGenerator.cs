@@ -16,3 +16,6 @@ public interface ISeeingGenerator
     /// <summary>Whether it reads a picture now - the C# engine only with its vision tower beside it.</summary>
     bool CanSee { get; }
 }
+
+/// <summary>A generator that reads pictures could not read this one, and would not read it the next time either.</summary>
+public sealed class PictureNotReadException(string message) : InvalidOperationException(message);

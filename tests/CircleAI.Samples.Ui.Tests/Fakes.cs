@@ -274,9 +274,12 @@ internal sealed class FakeConversation : IConversation
         updates.Report(new TurnState(TurnPhase.Idle));
     }
 
+    /// <summary>What a press of "Say it" goes through, for a test that says when; nothing is heard otherwise.</summary>
+    public Func<IProgress<TurnState>, CancellationToken, Task<string?>>? Dictates { get; init; }
+
     public Task<string?> DictateAsync(
         IProgress<TurnState> updates, CancellationToken ct = default, string? language = null)
-        => Task.FromResult<string?>(null);
+        => Dictates?.Invoke(updates, ct) ?? Task.FromResult<string?>(null);
 
     /// <summary>What a session should hand back, and what it was asked for.</summary>
     /// <remarks>

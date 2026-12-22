@@ -272,6 +272,14 @@ a { color: var(--brand-blue); text-decoration: none; }
     padding-bottom: calc(var(--gutter) + 1.25rem + env(safe-area-inset-bottom, 0px));
 }
 
+/*
+    WHILE SOMEBODY TYPES, THE MENU STEPS ASIDE (keyboard.js), and so does the room kept for the round button that stands out
+    of it. The box is just above the keyboard then, and the conversation has the rest: 184px of it on a P30, where the menu
+    left 83.
+*/
+:root[data-keyboard] .tabbar { display: none; }
+:root[data-keyboard] .app-body { padding-bottom: 0; }
+
 .stack { display: grid; gap: var(--gutter); }
 
 /* -- cards and controls ------------------------------------------------- */

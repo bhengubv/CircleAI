@@ -329,10 +329,10 @@ public sealed class TheBrainFloorTests : IDisposable
         var plan = FirstRun.Plan(_registry, loader,
             Probe(availableBytes: 24_000_000_000, totalBytes: 32_000_000_000), speech: false);
 
-        // The eyes slot: a brain's own tower rides behind that brain as "the brain's eyes" (Step 4)
-        // and is not the eyes a desktop is given.
-        var eyes = Assert.Single(plan, s => s.Modality == ModelModality.Vision && !BrainCompanions.IsCompanion(s.Model)).Model;
-        Assert.Equal("SmolVLM-256M-Instruct-MNN", eyes.Name);
+        // ITS BRAIN'S OWN, AND NOTHING BESIDE THEM (the owner, 2026-12-16: "Yes, swap them"): a brain that sees for itself
+        // needs no picture model of its own next to it.
+        var eyes = Assert.Single(plan, s => s.Modality == ModelModality.Vision).Model;
+        Assert.True(BrainCompanions.IsTower(eyes), $"a desktop was given {eyes.Name}");
         Assert.Equal("Apache-2.0", eyes.License);
     }
 

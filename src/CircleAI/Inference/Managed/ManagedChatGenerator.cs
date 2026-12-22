@@ -58,6 +58,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using CircleAI.Core.Logging;
 using CircleAI.Inference.Managed.Gguf;
+using CircleAI.Inference.Managed.Kernels;
 using CircleAI.Inference.Managed.Model;
 using CircleAI.Inference.Managed.Runtime;
 using CircleAI.Inference.Managed.Sampling;
@@ -276,6 +277,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     // THE FEED-FORWARD'S STORE, when this load reads its feed-forward from flash: armed warm before a token runs, kept
     // while turns keep coming, and let go once the engine has been idle for the recipe's time (Stopwatch ticks).
     private TileStore? _ffnStore;
+    private TileStore? _ffnWritten;   // its store, written since this load began: taken up by the next cold turn (KeepFfnStore)
     private TileStore? _mixStore;
     private LayerStream? _stream;
 
@@ -322,8 +324,10 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
 
     // Seeing: the tower beside the model (its shape read at load, its weights on the first picture),
     // the template's picture token, and the last few pictures' tokens by their hash.
-    private readonly string? _towerPath;
-    private readonly VisionConfig? _towerConfig;
+    private volatile string? _towerPath;
+    private VisionConfig? _towerConfig;
+    private readonly object _lookGate = new();
+    private long? _lookedAt;
     private readonly int _imagePad;
     private GgufFile? _towerFile;
     private VisionTower? _tower;
@@ -397,8 +401,28 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     /// <summary>Tokens one conversation can hold.</summary>
     public int ContextLength => _state.Capacity;
 
-    /// <summary>Whether the model can see: its vision tower was found and read.</summary>
-    public bool CanSee => _towerPath is not null;
+    /// <summary>Whether the model can see: its vision tower was found and read, as it loaded or since.</summary>
+    public bool CanSee => _towerPath is not null || FoundSince();
+
+    // ITS PICTURE FILE MAY ARRIVE AFTER IT DID: a brain is fetched first and answers at once, its file behind it. One that
+    // found none as it loaded looks again when a picture comes, at most once a minute, so nobody has to restart anything.
+    // Where the caller named a tower, or said none, there is nothing to look for.
+    private bool FoundSince()
+    {
+        if (_options.VisionTowerPath is not null || _imagePad < 0) return false;
+        lock (_lookGate)
+        {
+            if (_towerPath is not null) return true;
+            var now = Environment.TickCount64;
+            if (_lookedAt is { } at && now - at < 60_000) return false;
+            _lookedAt = now;
+            if (FindTower(_file.FilePath, null, _file, _model.Config) is not { } found) return false;
+            _towerConfig = found.Config;
+            _towerPath = found.Path;   // last: CanSee reads it without this gate
+            CircleLog.Info(Area, $"sees now, with {Path.GetFileName(found.Path)}: it arrived after this brain had loaded");
+            return true;
+        }
+    }
 
     /// <summary>The vision tower the model sees with, or null.</summary>
     public string? VisionTowerPath => _towerPath;
@@ -1219,7 +1243,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
 
         // THE HEAD STREAMS IN WHILE THE PROMPT IS READ: the groups of the head's store in the scripts the
         // conversation writes in, on the device's channels. Armed before the first logits; let go at the end.
-        var headLoading = StartHead(prompt, options, built);
+        var headLoading = StartHead(prompt, options, built, ct);
         IHeadRows? surface = null;
         void ArmHead()
         {
@@ -1315,8 +1339,28 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                 // A STREAMED TRUNK THAT DRAFTS WITH ITS MTP HEAD STILL READS ITS PROMPT IN PASSES: the head catches up on each
                 // pass from the trunk's own hidden states (Observed), so it never costs a flash pass a token. A head on a trunk
                 // kept whole in RAM reads a token at a time as before - there a pass is no cheaper than a token.
-                var together = (options.JustRead && !leanState) || built.Slots is not null || (_speculator is not null && !leanState) ? 1
+                // A PICTURE'S TOKENS GO IN TOGETHER TOO, AND SO DO THE WORDS AROUND IT (2026-12-17): one of the two to a pass.
+                // With a drafting head they go one at a time, as before: the head has no place for a picture's tokens.
+                var together = (options.JustRead && !leanState) || (_speculator is not null && (!leanState || built.Slots is not null)) ? 1
                     : Together(i, readTo, primed, leanState ? -1 : lastTurn, leanState ? StreamedReadTogether : LanguageModel.ReadTogether);
+                if (together > 1 && built.Slots is { } kinds) together = OfAKind(kinds, i, together);
+                if (together > 1 && built.Slots is { } places && places[i].Image >= 0)
+                {
+                    var (image, index) = places[i];
+                    var tokens = Seen(built.Images[image], timing, ct);
+                    var read = new float[]?[together];
+                    if (i + together == prompt.Count)
+                    {
+                        read[together - 1] = _logits;
+                        ArmHead();
+                    }
+                    inPass = true;
+                    _model.ForwardImageBatch(tokens.Values.AsSpan(index * tokens.Width, together * tokens.Width), index, tokens.Columns, tokens.Rows, _state, read);
+                    inPass = false;
+                    _history.AddRange(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(prompt).Slice(i, together));
+                    i += together - 1;
+                    continue;
+                }
                 if (together > 1)
                 {
                     var read = new float[]?[together];
@@ -1344,7 +1388,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                     // A picture token goes in as the tower made it; an MTP head drafts from text, so
                     // it does not see this position (its drafts there may miss - the reply cannot).
                     var (image, index) = slots[i];
-                    var tokens = Seen(built.Images[image]);
+                    var tokens = Seen(built.Images[image], timing, ct);
                     if (i == prompt.Count - 1) ArmHead();
                     _model.ForwardImageToken(tokens.Token(index), index, tokens.Columns, tokens.Rows, _state, i == prompt.Count - 1 ? _logits : default);
                 }
@@ -1805,7 +1849,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         var recording = _model.RecordFfn;
         try
         {
-            if (_model.HeadFromStore && Volatile.Read(ref _headStore) is { } store)
+            if (_model.HeadFromStore && HeadStoreHere(CancellationToken.None) is { } store)
             {
                 head = store.Load(store.Surface([Script.Latin]), Volatile.Read(ref _channels));
                 _model.Head = head;
@@ -1882,6 +1926,10 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     /// <summary>Sets when a call last wanted the engine to <paramref name="ago"/> before now.</summary>
     internal void LastAskedForTest(TimeSpan ago) =>
         Volatile.Write(ref _lastCall, Stopwatch.GetTimestamp() - (long)(ago.TotalSeconds * Stopwatch.Frequency));
+
+    /// <summary>Sets when a turn last used the feed-forward to <paramref name="ago"/> before now: the idle clock's next look lets a warm one go.</summary>
+    internal void LastUsedFfnForTest(TimeSpan ago) =>
+        Volatile.Write(ref _ffnUsed, Stopwatch.GetTimestamp() - (long)(ago.TotalSeconds * Stopwatch.Frequency));
 
     /// <summary>Whether a finished index is in place to serve this engine's turns.</summary>
     internal bool IndexAdopted => _indexCore is not null;
@@ -2421,7 +2469,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             if (_indexCore is not null || _indexServing is not null) DropIndex("the check reads with every neuron first");
             EnsureFfnWarm();
             _stream?.TakeParts();   // what opening the stream read is not the pass's
-            if (_model.HeadFromStore && Volatile.Read(ref _headStore) is { } store)
+            if (_model.HeadFromStore && HeadStoreHere(CancellationToken.None) is { } store)
             {
                 head = _stream is { Slots: > 0 }
                     ? store.Stream(store.Surface([Script.Latin]), Volatile.Read(ref _channels), Volatile.Read(ref _readBytes))
@@ -2719,10 +2767,10 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     // logits), pictures, MTP drafting, or so many scripts that nearly all of the head would come in anyway.
     // A TRUNK THAT STREAMS ITS LAYERS STREAMS ITS HEAD TOO: read from flash as each pass scores it, two windows in RAM
     // where the surface would hold 198 MB of the 27B's - the room the drafter needs beside it on the P30.
-    private Task<IHeadRows>? StartHead(List<int> prompt, GenerationOptions options, PromptIds built)
+    private Task<IHeadRows>? StartHead(List<int> prompt, GenerationOptions options, PromptIds built, CancellationToken ct)
     {
-        var store = Volatile.Read(ref _headStore);
-        if (store is null || options.JustRead) return null;
+        if (Volatile.Read(ref _headStore) is null || options.JustRead) return null;
+        if (HeadStoreHere(ct) is not { } store) return null;
         var served = _model.HeadFromStore;
         if (!served && (_speculator is not null || built.Slots is not null)) return null;
         var scripts = ScriptsOf(prompt);
@@ -2987,9 +3035,10 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                 return;
             }
             var path = FfnPath(directory, ggufPath);
-            if (FfnStore.Open(_file, path) is not null)
+            if (FfnStore.Open(_file, path) is { } there)
             {
-                CircleLog.Info(Area, "the feed-forward's store is already on flash; the next load reads it instead of repacking");
+                Volatile.Write(ref _ffnWritten, there);
+                CircleLog.Info(Area, "the feed-forward's store is already on flash; the next cold turn reads it instead of repacking");
                 return;
             }
             if (existing is not null && FreeFlash(directory) is { } free && free < existing.DataBytes + StoreMargin)
@@ -3018,7 +3067,8 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
                     CircleLog.Warn(Area, "the feed-forward's store was wrong and is gone; the feed-forward is repacked from the file each pass");
                     return;
                 }
-                CircleLog.Info(Area, "the feed-forward's store is ready; from the next load the feed-forward is read from flash pre-tiled, no repack");
+                Volatile.Write(ref _ffnWritten, store);
+                CircleLog.Info(Area, "the feed-forward's store is ready; from the next cold turn the feed-forward is read from flash pre-tiled, no repack");
             }
             finally
             {
@@ -3046,12 +3096,14 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     // and writes it; the rest serve in place and read it on the next load.
     private static readonly object StoreWriteGate = new();
     private static readonly HashSet<string> WritingStores = new();
+    private static readonly object HeadRewriteGate = new();   // a head's store written again under a loaded brain (HeadStoreHere)
     private static readonly TimeSpan FfnKeptWarm = TimeSpan.FromMinutes(3);
 
     // THE FEED-FORWARD IS ARMED BEFORE A TOKEN RUNS, streamed in from flash when it is cold - or, for a model that reads
     // every layer from flash, the layers' stream is opened. Under the gate.
     private void EnsureFfnWarm()
     {
+        if (_ffnWarm is null && _stream is null) KeepFfnStore();
         if (_model.MixFromStore)
         {
             EnsureLayers();
@@ -3063,6 +3115,126 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         _model.ArmFfn(warm);
         _ffnWarm = warm;
         CircleLog.Info(Area, Invariant($"feed-forward: {warm.Bytes / 1048576.0:F0} MB streamed in from flash in {warm.Elapsed.TotalMilliseconds:F0} ms on {warm.Channels} channel(s){(warm.Direct ? ", past the cache" : ", dropped from the cache")} - it was cold"));
+    }
+
+    // A STORE CAN GO FROM UNDER THE ENGINE (2026-12-18). The stores live in the platform's cache folder
+    // (DefaultStoreDirectory), which Android empties when the phone runs short of space - and AngelDust, 98% full, did, some
+    // time between 04:36 and 11:07, with the 9B loaded. The next question opened the feed-forward's store, found no file and
+    // failed; the healer took the FileNotFoundException for a damaged model, found the model whole, gave up for an hour, and
+    // every question after was told "Part of my brain needs repairing" until the service was restarted by hand - which wrote
+    // both stores again in 17 s. Now a turn makes again what went, as the index's files already were (OpenLayers): the
+    // feed-forward is read from the model's own file meanwhile and its store written again beside the turns (WriteFfnAgain);
+    // the head's store at once (HeadStoreHere), because a model that keeps no copy of its head has nothing else to score with.
+    // AND A STORE WRITTEN WHILE THIS LOAD READS THE FEED-FORWARD IN PLACE IS TAKEN UP by the next turn that finds it cold - the
+    // one written again here, and the one the first load writes (PrepareFfn) - instead of at the next load. After the restart
+    // the 9B read its feed-forward from its own file, repacked each pass, for the whole session. Under the gate, cold.
+    private void KeepFfnStore()
+    {
+        if (_ffnStore is { InPlace: true } && Interlocked.Exchange(ref _ffnWritten, null) is { } written)
+        {
+            _ffnStore = written;
+            CircleLog.Info(Area, "the feed-forward's store is on flash: from this turn it is read pre-tiled, no repack each pass");
+        }
+        if (_ffnStore is not { InPlace: false } gone || File.Exists(gone.FilePath)) return;
+        _ffnStore = InPlace(_file, _options, TileSet.FeedForward);
+        CircleLog.Warn(Area, Invariant($"the feed-forward's store is gone from {Path.GetDirectoryName(gone.FilePath)} (the folder was emptied under the engine): read from the model's own file, repacked each pass, while it is written again"));
+        WriteFfnAgain(gone.FilePath, gone.DataBytes);
+    }
+
+    // The feed-forward's store written again beside the turns, checked against the model, and handed to the next cold turn.
+    // After the store work at load, never beside it, and waited for when the generator goes, as that is (Dispose): both read the
+    // mapped model file.
+    private void WriteFfnAgain(string path, long bytes)
+    {
+        var ct = _storeCancel.Token;
+        var before = _storeTask ?? Task.CompletedTask;
+        // NOT CANCELLED AS A TASK: one cancelled before the work ahead of it ended would end at once, and Dispose, waiting on it,
+        // would let the mapped file go under that work. It runs, and sees the stop itself.
+        _storeTask = before.ContinueWith(_ =>
+        {
+            if (ct.IsCancellationRequested) return;
+            lock (StoreWriteGate)
+            {
+                if (!WritingStores.Add(path)) return;   // another load of this model is writing it; the next load reads it
+            }
+            try
+            {
+                if (FreeFlash(Path.GetDirectoryName(path)!) is { } free && free < bytes + StoreMargin)
+                {
+                    CircleLog.Info(Area, Invariant($"the feed-forward's store is not written again: {free / 1048576.0:F0} MB free on flash, it wants about {bytes / 1048576.0:F0} MB plus {StoreMargin / 1048576.0:F0} MB spare; read from the model's own file each pass until there is room at a load"));
+                    return;
+                }
+                var started = Stopwatch.GetTimestamp();
+                var store = FfnStore.Write(_file, path, ct);
+                var written = Stopwatch.GetElapsedTime(started);
+                if (ct.IsCancellationRequested) return;   // the generator is going: no check that reads the file it lets go
+                var wrong = store.Verify(_file);
+                CircleLog.Info(Area, Invariant($"the feed-forward's store written again: {store.Entries.Count} tensors, {store.DataBytes / 1048576.0:F0} MB in {written.TotalMilliseconds:F0} ms; checked in {(Stopwatch.GetElapsedTime(started) - written).TotalMilliseconds:F0} ms: {wrong} of {store.Entries.Count} differ from the model"));
+                if (wrong != 0)
+                {
+                    File.Delete(path);
+                    CircleLog.Warn(Area, "the feed-forward's store written again was wrong and is gone; read from the model's own file each pass");
+                    return;
+                }
+                Volatile.Write(ref _ffnWritten, store);
+            }
+            catch (OperationCanceledException)
+            {
+                // The generator is going.
+            }
+            catch (Exception ex)
+            {
+                CircleLog.Warn(Area, $"the feed-forward's store could not be written again ({ex.GetType().Name}: {ex.Message}); read from the model's own file each pass");
+            }
+            finally
+            {
+                lock (StoreWriteGate) { WritingStores.Remove(path); }
+            }
+        }, CancellationToken.None, TaskContinuationOptions.LongRunning, TaskScheduler.Default);
+    }
+
+    // THE HEAD'S STORE AS A TURN FINDS IT: written again at once when its folder was emptied under the engine (KeepFfnStore),
+    // and checked against the model - 275 MB of the 9B's in 2.3 s on AngelDust, once. A model that keeps its own copy of the
+    // head reads the whole head instead when it cannot be written again; one that keeps none has nothing else to score with,
+    // and the turn fails with the disk's own reason - a full phone said as one, never as a model to fetch again. Under the gate.
+    private HeadStore? HeadStoreHere(CancellationToken ct)
+    {
+        var store = Volatile.Read(ref _headStore);
+        if (store is null || File.Exists(store.FilePath)) return store;
+        var folder = Path.GetDirectoryName(store.FilePath);
+        try
+        {
+            // ONE WRITER AT A TIME IN THE PROCESS: two loads of one model that found it gone together would both write its
+            // ".partial", and the second would fail. The one that waited reads what the first wrote.
+            lock (HeadRewriteGate)
+            {
+                if (HeadStore.Open(_file, store.FilePath, store.Layout) is { } written)
+                {
+                    Volatile.Write(ref _headStore, written);
+                    return written;
+                }
+                var started = Stopwatch.GetTimestamp();
+                var again = HeadStore.Write(_file, store.FilePath, ScriptOf, layout: store.Layout, ct: ct);
+                var took = Stopwatch.GetElapsedTime(started);
+                var wrong = again.Verify(_file);
+                CircleLog.Warn(Area, Invariant($"the head's store was gone from {folder} (the folder was emptied under the engine): written again ({again.Layout}), {again.Bytes / 1048576.0:F0} MB in {took.TotalMilliseconds:F0} ms; checked in {(Stopwatch.GetElapsedTime(started) - took).TotalMilliseconds:F0} ms: {wrong} of {again.Rows:N0} rows differ from the model"));
+                if (wrong == 0)
+                {
+                    Volatile.Write(ref _headStore, again);
+                    return again;
+                }
+                File.Delete(store.FilePath);
+            }
+            if (_model.HeadFromStore)
+                throw new InvalidDataException($"The head's store, written again from {Path.GetFileName(_file.FilePath)}, differs from it.");
+        }
+        catch (Exception ex) when (!_model.HeadFromStore && ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            CircleLog.Warn(Area, $"the head's store is gone from {folder} and could not be written again ({ex.GetType().Name}: {ex.Message})");
+        }
+        Volatile.Write(ref _headStore, null);
+        CircleLog.Info(Area, "no head store until the next load: every turn reads the whole head");
+        return null;
     }
 
     // THE LAYERS' STREAM FOR A MODEL THAT READS EVERY LAYER FROM FLASH, opened when a turn needs it: every layer warm where
@@ -3576,6 +3748,14 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         if (i < primed) end = Math.Min(end, primed);
         if (i < lastTurn) end = Math.Min(end, lastTurn);
         return end - i;
+    }
+
+    // How many of the next tokens, at most this many, are of one kind with the one at i: words, or the same picture's.
+    private static int OfAKind((int Image, int Index)[] slots, int i, int most)
+    {
+        var n = 1;
+        while (n < most && slots[i + n].Image == slots[i].Image) n++;
+        return n;
     }
 
     // Where the last thing said ends: before its turn's end and the line after it.
@@ -4092,7 +4272,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             if (m.ImageBytes is { Length: > 0 })
             {
                 if (isSystem) throw new NotSupportedException("A system message cannot carry a picture: the model's own template refuses one.");
-                if (_towerPath is null)
+                if (!CanSee)
                     throw new NotSupportedException($"{Path.GetFileName(_file.FilePath)} has no vision tower beside it (a *mmproj*.gguf in its folder), so it cannot see; images go to a vision brain.");
                 turns.Add(new OrderedDictionary<string, object?>(StringComparer.Ordinal) { ["role"] = m.Role.ToLowerInvariant(), ["content"] = Picture(m.Content) });
                 continue;
@@ -4224,8 +4404,8 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
     }
 
     // A picture's tokens: from the last few seen, else decoded by the platform, brought within the
-    // budget and run through the tower now.
-    private ImageEmbeddings Seen(PromptImage picture)
+    // budget and run through the tower now - each layer of it said as progress, and a stop heard between them.
+    private ImageEmbeddings Seen(PromptImage picture, TurnTimingRecorder? timing, CancellationToken ct)
     {
         var key = picture.Hash + ":" + MaxPixels.ToString(CultureInfo.InvariantCulture);
         foreach (var (k, tokens) in _seen)
@@ -4235,11 +4415,11 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
         var tower = Tower();
         var started = Stopwatch.GetTimestamp();
         var raster = ImageDecoder.Decode(picture.Bytes);
-        var seen = tower.Encode(raster, MaxPixels);
+        var seen = tower.Encode(raster, MaxPixels, (done, of) => timing?.Looking(of, done), ct);
         if (seen.Columns != picture.Columns || seen.Rows != picture.Rows)
             throw new InvalidDataException($"The picture decoded to {raster.Width}x{raster.Height}, not the size its header gave: {seen.Columns}x{seen.Rows} tokens where {picture.Columns}x{picture.Rows} were planned.");
         LastPicture = Stopwatch.GetElapsedTime(started);
-        CircleLog.Info(Area, Invariant($"a {raster.Width}x{raster.Height} picture seen as {seen.Columns}x{seen.Rows} tokens in {LastPicture.TotalMilliseconds:F0} ms (the tower {tower.LastEncode.TotalMilliseconds:F0} ms)"));
+        CircleLog.Info(Area, Invariant($"a {raster.Width}x{raster.Height} picture seen as {seen.Columns}x{seen.Rows} tokens in {LastPicture.TotalMilliseconds:F0} ms (the tower {tower.LastEncode.TotalMilliseconds:F0} ms: products {tower.LastProducts.TotalMilliseconds:F0}, attention {tower.LastAttention.TotalMilliseconds:F0})"));
         _seen.Add((key, seen));
         if (_seen.Count > PicturesKept) _seen.RemoveAt(0);
         return seen;
@@ -4261,7 +4441,7 @@ public sealed class ManagedChatGenerator : IToolCallingGenerator, ISeeingGenerat
             file.Dispose();
             throw;
         }
-        CircleLog.Info(Area, Invariant($"vision tower ready: {Path.GetFileName(_towerPath)}, {_tower.Config.Layers} layers of {_tower.Config.Embedding}, in {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms"));
+        CircleLog.Info(Area, Invariant($"vision tower ready: {Path.GetFileName(_towerPath)}, {_tower.Config.Layers} layers of {_tower.Config.Embedding}, multiplied with {WeightMatrix.Named(_tower.Kernel)}, in {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms"));
         return _tower;
     }
 

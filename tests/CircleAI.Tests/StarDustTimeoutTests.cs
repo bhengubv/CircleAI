@@ -849,8 +849,8 @@ public sealed class StarDustTimeoutTests : IDisposable
 
     // ── a deadline that counts progress, and an answer that has an end ──────
 
-    /// <summary>A brain that reads its prompt a step at a time when the test lets it, then answers.</summary>
-    private sealed class ReadingWorker(int steps, bool answers = true) : IBrainWorker
+    /// <summary>A brain that reads its prompt a step at a time when the test lets it - or looks at a picture - then answers.</summary>
+    private sealed class ReadingWorker(int steps, bool answers = true, bool looking = false) : IBrainWorker
     {
         private readonly TaskCompletionSource[] _go = [.. Enumerable.Range(0, steps).Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously))];
         private readonly TaskCompletionSource[] _parked = [.. Enumerable.Range(0, steps).Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously))];
@@ -872,7 +872,9 @@ public sealed class StarDustTimeoutTests : IDisposable
             {
                 _parked[i].TrySetResult();
                 await _go[i].Task.WaitAsync(ct);
-                yield return new BrainChunk(string.Empty, Progress: new TurnProgress(TurnProgress.Reading, 618, (i + 1) * 8, 0));
+                yield return new BrainChunk(string.Empty, Progress: looking
+                    ? new TurnProgress(TurnProgress.Looking, 24, i + 1, 0)
+                    : new TurnProgress(TurnProgress.Reading, 618, (i + 1) * 8, 0));
             }
             if (!answers) await Task.Delay(Timeout.Infinite, ct);
             yield return new BrainChunk("Rain is water falling from clouds.");
@@ -944,6 +946,51 @@ public sealed class StarDustTimeoutTests : IDisposable
         Assert.Equal((AskState.Failed, FailureKind.TimedOut), (done.State, done.Kind));
         Assert.Equal("deadline", done.Timing!.Finish);
         Assert.Equal(618, done.Timing.PromptTokens);   // how much it had to read, kept on the failure
+    }
+
+    [Fact]
+    public async Task A_photo_looked_at_for_longer_than_the_deadline_is_not_cut_while_it_gets_somewhere()
+    {
+        // The P30, 2026-12-17: a photo's first two minutes were all in the tower, which said nothing, so the ask was stopped.
+        var limits = ServiceLimits.Default with { TextWriteInterval = TimeSpan.FromHours(1), GenerationDeadline = TimeSpan.FromSeconds(2) };
+        var clock = new HandClock();
+        var brain = new ReadingWorker(steps: 24, looking: true);
+        await using var front = new RequestCoordinator(Store("looking.db"), brain, limits, clock: clock);
+        front.Start();
+        var id = Submit(front, "looking");
+
+        for (var i = 0; i < 24; i++)
+        {
+            await brain.Parked(i).WaitAsync(Patience);
+            clock.Advance(TimeSpan.FromSeconds(1));
+            brain.Step(i);
+        }
+        Assert.Equal(AskState.Succeeded, (await Final(front, id)).State);
+    }
+
+    [Fact]
+    public async Task The_steps_of_looking_at_a_photo_are_not_kept_as_the_length_of_its_prompt()
+    {
+        var limits = ServiceLimits.Default with
+        {
+            TextWriteInterval = TimeSpan.FromHours(1), GenerationDeadline = TimeSpan.FromSeconds(2), AnswerLimit = TimeSpan.FromSeconds(6),
+        };
+        var clock = new HandClock();
+        var brain = new ReadingWorker(steps: 20, answers: false, looking: true);
+        await using var front = new RequestCoordinator(Store("lookingend.db"), brain, limits, clock: clock);
+        front.Start();
+        var id = Submit(front, "lookingend");
+
+        for (var i = 0; i < 6; i++)
+        {
+            await brain.Parked(i).WaitAsync(Patience);
+            clock.Advance(TimeSpan.FromSeconds(1));
+            brain.Step(i);
+        }
+
+        var done = await Final(front, id);
+        Assert.Equal((AskState.Failed, FailureKind.TimedOut), (done.State, done.Kind));
+        Assert.Equal(-1, done.Timing!.PromptTokens);
     }
 
     [Fact]

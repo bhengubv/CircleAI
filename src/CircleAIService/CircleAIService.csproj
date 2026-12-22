@@ -65,7 +65,7 @@
 
     <!-- Android's versionCode. It MUST increase on every build somebody could install
          over, or the install is refused with no useful message. -->
-    <ApplicationVersion>63</ApplicationVersion>
+    <ApplicationVersion>64</ApplicationVersion>
     <ApplicationDisplayVersion>1.2</ApplicationDisplayVersion>
 
     <!-- Every release ships a 64-bit and a 32-bit APK. -p:CircleAIAbi=32 builds the
@@ -99,10 +99,12 @@
     <TieredCompilation Condition="'$(TargetFramework)' == 'net10.0-android' And '$(CircleAIAbi)' != '32'">false</TieredCompilation>
 
     <!-- The apps version themselves; 3.9.x in Directory.Build.props is the package's.
-         This is what the Windows EXE reports as its file and product version. -->
+         This is what the Windows EXE reports as its file and product version. THE OTHER TWO FOLLOW
+         IT: typed, they stayed on 1.1.0.0 when this moved to 1.2.0, and 3.9.3's Windows files named
+         the version before their own. -->
     <Version>1.2.0</Version>
-    <AssemblyVersion>1.1.0.0</AssemblyVersion>
-    <FileVersion>1.1.0.0</FileVersion>
+    <AssemblyVersion>$(Version).0</AssemblyVersion>
+    <FileVersion>$(Version).0</FileVersion>
 
     <!-- Plain APK so `adb install` works without a bundletool step. Also: a Release
          -t:Install of an app bundle UNINSTALLS first and takes the downloaded models

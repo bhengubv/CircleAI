@@ -66,6 +66,16 @@ public static class PersonalSpeech
         }
     }
 
+    /// <summary>Forgets every word this person taught it to say. True when the file is gone.</summary>
+    public static bool ForgetEverything()
+    {
+        lock (Gate)
+        {
+            _table = null;              // read again from a file that is no longer there: an empty one
+            return Erase.File(Path);
+        }
+    }
+
     /// <summary>What this person's spellings do to a sentence before it is spoken.</summary>
     /// <remarks>
     /// UNCHANGED FOR MOST LANGUAGES, AND THAT IS CORRECT. These are Nguni and

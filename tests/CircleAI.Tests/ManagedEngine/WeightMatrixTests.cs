@@ -4,9 +4,9 @@
 // layout is the format's and not the reader's: Q8_0 blocks, F16 and F32 rows, a convolution kernel
 // read flattened. Each output must be its row's dot product in the fork's rounding - Q8_0 against
 // the activations quantised as Q8Activations quantises them, F16 against fp16-rounded activations,
-// F32 as it is - summed exactly here in double; the AVX2 path must equal the scalar path (to the
-// bit for Q8_0, whose blocks it sums exactly); and any number of threads must give one thread's
-// answer, to the bit. GELU is the fork's fp16 table.
+// F32 as it is - summed exactly here in double; the vector paths must equal the scalar path (to the
+// bit for Q8_0, whose blocks they sum exactly), the 128-bit one among them, which is a phone's; and any
+// number of threads must give one thread's answer, to the bit. GELU is the fork's fp16 table.
 
 using System.Runtime.Intrinsics.X86;
 using CircleAI.Inference.Managed.Gguf;
@@ -60,10 +60,62 @@ public sealed class WeightMatrixTests
                 else for (var i = 0; i < avx.Length; i++) Assert.True(Math.Abs(avx[i] - scalar[i]) <= 1e-6f * Math.Max(1f, Math.Abs(scalar[i])), $"{type} AVX2 {i}");
             }
 
+            // A PHONE'S WIDTH. The instruction that multiplies differs from one processor to the next and the loop does not,
+            // so this holds the loop, and the phone holds its own instruction to the plain sums as it opens a picture file (Agrees).
+            if (System.Runtime.Intrinsics.Vector128.IsHardwareAccelerated)
+            {
+                var phone = new float[Tokens * Rows];
+                matrix.Multiply(x, Tokens, phone, bias, new ProductScratch(), pool: null, KernelPath.Vector128);
+                if (type == GgmlType.Q8_0) Assert.Equal(scalar, phone);
+                else for (var i = 0; i < phone.Length; i++) Assert.True(Math.Abs(phone[i] - scalar[i]) <= 1e-6f * Math.Max(1f, Math.Abs(scalar[i])), $"{type} 128 bits {i}");
+                Assert.True(matrix.Agrees(KernelPath.Vector128));
+                Assert.True(matrix.Agrees(WeightMatrix.Best));
+            }
+
             using var pool = new WorkerPool(4);
             var threaded = new float[Tokens * Rows];
             matrix.Multiply(x, Tokens, threaded, bias, new ProductScratch(), pool, KernelPath.Scalar);
             Assert.Equal(scalar, threaded);
+        });
+    }
+
+    [Fact]
+    public void Many_activation_rows_against_a_wide_weight_are_each_summed_as_one_would_be()
+    {
+        // More than one block of activation rows and an odd one over, on a weight of whole tiles: every path and one thread or three.
+        const int columns = 256, rows = 48, tokens = 35;
+        var rng = new Random(20261217);
+        var data = new byte[columns / 32 * rows * 34];
+        for (var i = 0; i < data.Length; i += 34)
+        {
+            BitConverter.TryWriteBytes(data.AsSpan(i, 2), (Half)(0.001 + rng.NextDouble() * 0.02));
+            for (var j = 0; j < 32; j++) data[i + 2 + j] = (byte)(sbyte)(rng.Next(8) == 0 ? -127 : rng.Next(-127, 128));   // the ends of the range, often
+        }
+        var x = Values(rng, tokens * columns, 2.0);
+        var bytes = new GgufBuilder().String("general.architecture", "test").Tensor("w", [columns, rows], (uint)GgmlType.Q8_0, data).Build();
+
+        GgufBuilder.Read(bytes, file =>
+        {
+            var matrix = WeightMatrix.Bind(file, "w", columns, rows);
+            var alone = new float[tokens * rows];
+            for (var t = 0; t < tokens; t++)
+            {
+                var y = new float[rows];
+                matrix.Multiply(x.AsSpan(t * columns, columns).ToArray(), 1, y, null, new ProductScratch(), null, KernelPath.Scalar);
+                y.CopyTo(alone, t * rows);
+            }
+
+            using var pool = new WorkerPool(3);
+            foreach (var path in new[] { KernelPath.Scalar, KernelPath.Vector128, KernelPath.Avx2 })
+            {
+                if (path == KernelPath.Avx2 && !Avx2.IsSupported) continue;
+                foreach (var threads in new[] { null, pool })
+                {
+                    var together = new float[tokens * rows];
+                    matrix.Multiply(x, tokens, together, null, new ProductScratch(), threads, path);
+                    Assert.Equal(alone, together);
+                }
+            }
         });
     }
 

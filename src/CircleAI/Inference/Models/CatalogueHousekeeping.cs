@@ -83,6 +83,31 @@
 // high one - similar size, higher rank - when a phone may be on the medium voice on
 // purpose, for speed. Voices are chosen by name and language, not by this ranking,
 // so they are not this rule's to judge.
+//
+// AND THE PICTURE MODEL BESIDE A BRAIN THAT SEES (the owner, 2026-12-16: "Yes, swap them").
+// A Bonsai 2 brain reads a picture with a file of its own. Once that file is whole on the
+// device and its brain has loaded there, the picture model that stood in for it goes: on the
+// P30 SmolVLM failed every picture it was given (OPEN-GAPS E32). Without the file it stays,
+// as the only eyes the device has. No ranking is asked: one sees for the brain, the other
+// in its place.
+//
+// AND WHAT THE ENGINE MADE OF A MODEL IS HOUSEKEEPING'S TOO (the owner, 2026-12-22: "housekeeping
+// should be doing its job - the full phone means it has been failing - find out why", then "Yes,
+// fix it"). The P30 stood at 99% full holding 5.1 GB of the brain's working files in the app's cache
+// folder - the stores, the index, copies a load began - that no rule here ever looked at: every tidy
+// walks around them since 2026-12-12 (CacheEviction.Walk), because deleting one under a loaded brain
+// stopped it answering, and a model's stores went only with the model. Of the 5.1 GB the engine's
+// own lines named 724 MB, the 2B's head and feed-forward and the 27B's head; the rest nothing named.
+// So the working files of a model no brain here runs go - made again from the model if one loads it
+// - and so does a copy a load began and stopped writing (SweepWorkingFiles). The store's own account
+// counts the files lying loose beside the model folders too (Held).
+//
+// AND A BRAIN THAT NEVER FINISHES LOADING HERE GOES (the owner, 2026-12-22, of the P30's 27B: "Yes,
+// remove it"). "A model that no longer fits is not removed" (below) keeps a model this phone ran and
+// may run again; the 27B never once finished a load there - fourteen tries in the logs kept, each
+// stopped by the watchdog or the phone. Once its loads have stopped often enough in a row, beside a
+// brain that has loaded, the phone refuses it (CrashVerdict.RecordNeverLoads), and that refusal is
+// what this reads: it goes, with what the engine made of it, for a brain that answers here.
 
 using System;
 using System.Collections.Generic;
@@ -97,6 +122,15 @@ namespace CircleAI.Inference;
 
 /// <summary>One model the housekeeping policy would reclaim, and why.</summary>
 public readonly record struct HousekeepingReclaim(string Id, string Reason);
+
+/// <summary>One file in the engine's working folder, as the working-files sweep sees it.</summary>
+/// <param name="Name">The file's name, without its folder.</param>
+/// <param name="Bytes">Its size.</param>
+/// <param name="LastWriteUtc">When it was last written.</param>
+public readonly record struct WorkingFile(string Name, long Bytes, DateTime LastWriteUtc);
+
+/// <summary>One working file the sweep removes, its size, and why.</summary>
+public readonly record struct WorkingRemoval(string Name, long Bytes, string Reason);
 
 /// <summary>
 /// Decides which installed models are superseded clutter, and (optionally) reclaims
@@ -142,10 +176,10 @@ public static class CatalogueHousekeeping
     {
         ArgumentNullException.ThrowIfNull(catalog);
 
-        var installed = catalog.AllAssessed()
-            .Where(a => a.Installed && a.Entry.Modality == ModelModality.Chat)
-            .ToList();
-        if (installed.Count < 2) return Array.Empty<HousekeepingReclaim>();
+        var here = catalog.AllAssessed().Where(a => a.Installed).ToList();
+        var eyes = EyesTheBrainReplaces(here, keep);
+        var installed = here.Where(a => a.Entry.Modality == ModelModality.Chat).ToList();
+        if (installed.Count < 2) return eyes;
 
         // THE ONLY MODELS ALLOWED TO REPLACE ANOTHER: loaded here, not refused, not
         // retired. Proof, not prediction - `compatible` is today's free-RAM reading
@@ -163,7 +197,7 @@ public static class CatalogueHousekeeping
         var keepers = installed
             .Where(k => k.Proven && !k.Refused && !k.Entry.Retired && IsReady(k.Entry))
             .ToList();
-        if (keepers.Count == 0) return Array.Empty<HousekeepingReclaim>();
+        if (keepers.Count == 0) return eyes;
 
         // BEST FIRST, AND A MODEL BEING REMOVED REPLACES NOTHING. Decided in one pass
         // over a fixed list of keepers, a ladder of steps each within the size rule -
@@ -199,6 +233,25 @@ public static class CatalogueHousekeeping
                     $"retired below the brain's floor, and {best.Name} has loaded here"));
                 planned.Add(m.Name);
                 continue;
+            }
+
+            // IT NEVER FINISHES LOADING HERE (the owner, 2026-12-22: "Yes, remove it"). Refused on this phone once its loads
+            // kept stopping and none ever finished (CrashVerdict.RecordNeverLoads): it answers nobody here, neither slot loads
+            // it and no download brings it back - and its file was the largest thing on a full phone, the P30's 27B at 5.9 GB.
+            // It goes for a brain that has loaded here and answers; with none, it stays, as every rule here leaves a device
+            // its only brain. What the engine made of it goes with it (removeStore, in Reclaim).
+            if (CrashVerdict.NeverLoadsHere(a.RefusedReason))
+            {
+                var answering = ModelChoice.Best(keepers
+                    .Where(k => k.Entry.Name != m.Name && !planned.Contains(k.Entry.Name))
+                    .Select(k => k.Entry));
+                if (answering is not null)
+                {
+                    reclaim.Add(new HousekeepingReclaim(m.Name,
+                        $"{CrashVerdict.NeverLoadsReason}, and {answering.Name} has loaded here and answers"));
+                    planned.Add(m.Name);
+                    continue;
+                }
             }
 
             // NOTHING IS LEFT TO TRY OF IT HERE (its index failed with every neuron listed): it answers nobody, and goes
@@ -268,7 +321,23 @@ public static class CatalogueHousekeeping
             // 2.9 GB of a download that STOPPED - never installed, invisible to every
             // rule here, and handled by SweepAbandoned below.
         }
+        reclaim.AddRange(eyes);
         return reclaim;
+    }
+
+    // The picture models a brain here makes needless: it has loaded on this device, and the file it sees with is whole on it.
+    private static List<HousekeepingReclaim> EyesTheBrainReplaces(IReadOnlyList<AssessedModel> here, Func<string, bool>? keep)
+    {
+        bool OnDevice(string name) => here.Any(a => string.Equals(a.Entry.Name, name, StringComparison.OrdinalIgnoreCase));
+        foreach (var brain in here.Where(a => a.Entry.Modality == ModelModality.Chat && a.Proven && !a.Refused && !a.Entry.Retired))
+        {
+            if (BrainCompanions.EyesHere(brain.Entry, here.Select(a => a.Entry), OnDevice) is not { } file) continue;
+            return here
+                .Where(a => BrainCompanions.IsStandaloneEyes(a.Entry) && keep?.Invoke(a.Entry.Name) != true)
+                .Select(a => new HousekeepingReclaim(a.Entry.Name, $"{brain.Entry.Name} sees for itself here, with {file.Name}"))
+                .ToList();
+        }
+        return [];
     }
 
     /// <summary>
@@ -495,6 +564,186 @@ public static class CatalogueHousekeeping
         return freed;
     }
 
+    /// <summary>The unfinished copies a load writes from nothing every time, and so never carries on.</summary>
+    /// <remarks>
+    /// THE HEAD'S AND THE FEED-FORWARD'S, AND NO OTHER. Each is written to a ".partial" and renamed when whole (HeadStore,
+    /// TileStore), and a write that stops is begun again from nothing - so one nothing has written to for a while is a
+    /// copy the watchdog or the phone cut off, which only a sweep removes: the clean-up beside the write runs on an error,
+    /// never on a kill. An index's unfinished pieces are another thing: the indexing carries on from them (CachedIndex opens
+    /// its ".partial" to go on), the way a download goes on from its .tmp - and the 8.6 GB SweepAbandoned once cost is why a
+    /// file something resumes is never this sweep's.
+    /// </remarks>
+    private static readonly string[] UnfinishedFromNothing = [".head.partial", ".ffn.partial"];
+
+    /// <summary>
+    /// The model file a working file was made of - "Ternary-Bonsai-2-2B-PTQ1_0.gguf" for
+    /// "Ternary-Bonsai-2-2B-PTQ1_0.gguf.head" - or null for a file made of no model: the device's measured flash, its kernels.
+    /// </summary>
+    /// <remarks>
+    /// THE ENGINE NAMES EVERYTHING IT KEEPS FOR A MODEL AFTER THE MODEL'S FILE AND A DOT, and reads them back the same way
+    /// (ManagedChatGenerator.RemoveStoreOf): the head's store, the feed-forward's, what its neurons fired, its index and that
+    /// index's record. A name with no ".gguf." in it names no model.
+    /// </remarks>
+    public static string? ModelFileOf(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        var at = name.IndexOf(".gguf.", StringComparison.OrdinalIgnoreCase);
+        return at <= 0 ? null : name[..(at + ".gguf".Length)];
+    }
+
+    /// <summary>
+    /// Which of the engine's working files go: every one made of a model no brain here runs, and a copy a load began and
+    /// stopped writing. Pure - no I/O, no clock of its own. The record of a model's index is never among them.
+    /// </summary>
+    /// <param name="files">The engine's working folder, as listed.</param>
+    /// <param name="inUse">
+    /// Whether a model's file ("x.gguf") is one a brain here runs or is about to: the floor's, the deep slot's, a brain whose
+    /// index is being built or serves. A reading that throws keeps the model's files.
+    /// </param>
+    /// <param name="nowUtc">The clock, passed in.</param>
+    /// <param name="idleFor">How long an unfinished copy must have gone unwritten before it counts as cut off.</param>
+    /// <remarks>
+    /// A MODEL NO BRAIN RUNS HAS NO USE FOR WHAT WAS MADE OF IT: it is made again from the model's own file when one loads
+    /// it - 17 s for both of the 9B's stores on AngelDust - and it costs no data. What is lost is the time to make it again,
+    /// which is worth less than gigabytes of a phone that is full.
+    /// </remarks>
+    public static IReadOnlyList<WorkingRemoval> PlanWorkingFiles(
+        IReadOnlyList<WorkingFile> files, Func<string, bool> inUse, DateTime nowUtc, TimeSpan idleFor)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        ArgumentNullException.ThrowIfNull(inUse);
+
+        bool InUse(string model)
+        {
+            try { return inUse(model); }
+            catch { return true; }   // a reading that fails is no sign the brain does not run: its files stay
+        }
+
+        var removals = new List<WorkingRemoval>();
+        foreach (var file in files)
+        {
+            if (ModelFileOf(file.Name) is not { } model) continue;   // the device's own, made of no model
+
+            // THE RECORD OF ITS INDEX STAYS, whatever becomes of the rest: a few hundred bytes that say how its check went,
+            // which the climb reads so a brain is not fetched again into the same failure (BrainInWaiting.StepOf).
+            if (string.Equals(file.Name, Managed.Store.IndexingQueue.RecordName(model), StringComparison.Ordinal)) continue;
+
+            if (!InUse(model))
+            {
+                removals.Add(new WorkingRemoval(file.Name, file.Bytes,
+                    $"made of {model}, which no brain here runs; made again from the model if one loads it"));
+                continue;
+            }
+
+            var idle = nowUtc - file.LastWriteUtc;
+            if (idle > idleFor && UnfinishedFromNothing.Any(s => file.Name.EndsWith(s, StringComparison.OrdinalIgnoreCase)))
+                removals.Add(new WorkingRemoval(file.Name, file.Bytes,
+                    $"a copy of {model} a load began and stopped writing {Ago(idle)} ago; the next is begun from nothing"));
+        }
+        return removals;
+    }
+
+    /// <summary>
+    /// Remove the engine's working files that serve nobody (<see cref="PlanWorkingFiles"/>) from
+    /// <paramref name="storeDirectory"/>, say what the brain's folders hold and what went, and report the bytes freed.
+    /// </summary>
+    /// <param name="storeDirectory">The engine's store folder: ManagedChatGenerator.DefaultStoreDirectory on a phone.</param>
+    /// <param name="inUse">Whether a model's file is one a brain here runs (see <see cref="PlanWorkingFiles"/>).</param>
+    /// <param name="idleFor">How long an unfinished copy must have gone unwritten before it counts as cut off.</param>
+    /// <param name="say">Where to report: what is held, model by model; each file that went and why; the total.</param>
+    /// <param name="besides">
+    /// The brain's other folders - the primed starts beside the stores - counted in what is held and never touched: the
+    /// engine keeps a few of those and lets the rest go itself.
+    /// </param>
+    /// <remarks>
+    /// SAID EVERY TIME, WHETHER OR NOT ANYTHING WENT, the way Reclaim says the model store: on the P30 the brain's working
+    /// files were 5.1 GB of a full phone, and the only place that said so was the app's storage screen.
+    /// <para>
+    /// ONLY THE FOLDER'S OWN FILES, not the folders inside it: the engine keeps nothing for a model below its store folder.
+    /// A file that is gone, held open or cannot be read is left, and said.
+    /// </para>
+    /// </remarks>
+    public static long SweepWorkingFiles(string? storeDirectory, Func<string, bool> inUse, TimeSpan idleFor,
+                                         Action<string>? say = null, IReadOnlyList<string>? besides = null)
+    {
+        ArgumentNullException.ThrowIfNull(inUse);
+
+        var others = (besides ?? []).Select(folder => (Folder: folder, Bytes: SizeOf(folder))).ToList();
+        var beside = others.Sum(o => o.Bytes);
+
+        var files = new List<WorkingFile>();
+        if (!string.IsNullOrWhiteSpace(storeDirectory) && Directory.Exists(storeDirectory))
+        {
+            try
+            {
+                foreach (var path in Directory.EnumerateFiles(storeDirectory))
+                {
+                    try
+                    {
+                        var info = new FileInfo(path);
+                        files.Add(new WorkingFile(info.Name, info.Length, info.LastWriteTimeUtc));
+                    }
+                    catch { /* gone or unreadable: neither counted nor touched */ }
+                }
+            }
+            catch { /* the folder could not be listed: nothing is removed */ }
+        }
+
+        foreach (var model in files.GroupBy(f => ModelFileOf(f.Name) ?? "no model (the device's own)")
+                                   .OrderByDescending(g => g.Sum(f => f.Bytes)))
+            say?.Invoke($"working files of {model.Key}: {Megabytes(model.Sum(f => f.Bytes))} MB in {model.Count()} file(s)");
+        foreach (var (folder, bytes) in others)
+            say?.Invoke($"working files in {Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))}: {Megabytes(bytes)} MB, kept");
+
+        var plan = PlanWorkingFiles(files, inUse, DateTime.UtcNow, idleFor);
+        long freed = 0;
+        foreach (var item in plan)
+        {
+            try
+            {
+                File.Delete(Path.Combine(storeDirectory!, item.Name));
+                freed += item.Bytes;
+                say?.Invoke($"removed {item.Name}, {Megabytes(item.Bytes)} MB: {item.Reason}");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                say?.Invoke($"left {item.Name}: {ex.Message}");
+            }
+        }
+
+        say?.Invoke($"the brain's working files held {Megabytes(files.Sum(f => f.Bytes) + beside)} MB; {plan.Count} to remove, {Megabytes(freed)} MB freed");
+        return freed;
+    }
+
+    /// <summary>Whether a phone with <paramref name="freeBytes"/> free of <paramref name="totalBytes"/> is below its floor.</summary>
+    /// <remarks>
+    /// THE FLOOR IS THE DEVICE'S (MemoryBudget.FreeFloorFraction, a tenth): below it Android itself struggles. An unknown
+    /// reading - either figure zero - is not short: housekeeping is not hurried on a guess.
+    /// </remarks>
+    public static bool ShortOfSpace(long freeBytes, long totalBytes) =>
+        totalBytes > 0 && freeBytes > 0 && freeBytes < (long)(totalBytes * CircleAI.Assistant.MemoryBudget.FreeFloorFraction);
+
+    // How long ago, as a person reads it.
+    private static string Ago(TimeSpan span) => span.TotalDays >= 2
+        ? span.TotalDays.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + " days"
+        : span.TotalHours.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + " h";
+
+    // The bytes under a folder, or 0 - never throws.
+    private static long SizeOf(string? folder)
+    {
+        long bytes = 0;
+        try
+        {
+            if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return 0;
+            foreach (var file in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
+            {
+                try { bytes += new FileInfo(file).Length; } catch { /* vanished or unreadable: not counted */ }
+            }
+        }
+        catch { /* the folder went while it was read */ }
+        return bytes;
+    }
+
     /// <summary>
     /// Reclaim the superseded models under <paramref name="modelsDirectory"/>: delete
     /// each planned model's folder (only when its <c>installed.json</c> marks it a
@@ -601,8 +850,9 @@ public static class CatalogueHousekeeping
         return reclaimed;
     }
 
-    // Every model's folder in the store and the bytes in it, largest first - measured off the disk, whatever the
-    // catalogue says of it (a voice, the ears, a half-fetched download: all of it is the store).
+    // Every model's folder in the store and the bytes in it, and every file lying loose beside them, largest first -
+    // measured off the disk, whatever the catalogue says of it (a voice, the ears, a half-fetched download: all of it is
+    // the store).
     private static List<(string Name, long Bytes)> Held(string modelsDirectory)
     {
         var held = new List<(string Name, long Bytes)>();
@@ -622,6 +872,15 @@ public static class CatalogueHousekeeping
                 catch { /* the folder went while it was read */ }
                 held.Add((Path.GetFileName(folder), bytes));
             }
+
+            // AND WHAT LIES LOOSE BESIDE THE FOLDERS (2026-12-22). The P30's store said "79 model dir(s), 1 file(s)" and this
+            // listed the 79: a file at the top of the store was in no line and no total, so the store's account of itself
+            // came out short of what it held. Named apart, so a file is never taken for a model of the same name.
+            foreach (var file in Directory.EnumerateFiles(modelsDirectory))
+            {
+                try { held.Add((LooseFile + Path.GetFileName(file), new FileInfo(file).Length)); }
+                catch { /* vanished or unreadable: not counted */ }
+            }
         }
         catch { /* the walk failing is not fatal: housekeeping still runs */ }
         held.Sort((a, b) => b.Bytes != a.Bytes ? b.Bytes.CompareTo(a.Bytes) : string.CompareOrdinal(a.Name, b.Name));
@@ -630,4 +889,7 @@ public static class CatalogueHousekeeping
 
     private static string Megabytes(long bytes) =>
         (bytes / 1_000_000.0).ToString("F0", System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>How the store's account names a file lying loose beside the model folders.</summary>
+    public const string LooseFile = "(loose file) ";
 }

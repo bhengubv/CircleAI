@@ -55,4 +55,10 @@ public interface IAskStore : IDisposable
 
     /// <summary>Forget everything one caller asked (final or not). Returns how many.</summary>
     int Forget(string callerKey);
+
+    /// <summary>
+    /// Forget every ask there is, whoever made it, and leave none of its words in the file. True when none is left. A store
+    /// that cannot says so: false, and the person is told what stayed.
+    /// </summary>
+    bool ForgetEverything() => false;
 }

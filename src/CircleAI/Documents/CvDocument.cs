@@ -45,6 +45,15 @@ public sealed record CvDocument(
     IReadOnlyList<string>?          Languages      = null)
 {
     /// <summary>
+    /// The skills as a cloud: the same ones as <see cref="Skills"/>, with how large each is drawn, in the order they stand on
+    /// the page. Empty prints them as a plain list.
+    /// </summary>
+    public IReadOnlyList<CvSkill> Cloud { get; init; } = System.Array.Empty<CvSkill>();
+
+    /// <summary>People an employer can ask. Optional, and nobody is on it who was not named.</summary>
+    public IReadOnlyList<CvReference> References { get; init; } = System.Array.Empty<CvReference>();
+
+    /// <summary>
     /// A safe, non-null CV built from only the essentials. This is the
     /// DETERMINISTIC FALLBACK: if the model returns unparseable JSON, the host
     /// still produces a real PDF from the user's raw input rather than nothing.
@@ -57,6 +66,18 @@ public sealed record CvDocument(
             Education:  System.Array.Empty<CvEducation>(),
             Skills:     System.Array.Empty<string>());
 }
+
+/// <summary>One skill in the cloud.</summary>
+/// <param name="Name">e.g. "Health and safety".</param>
+/// <param name="Weight">How large it is drawn, from 1 to 3.</param>
+public sealed record CvSkill(string Name, int Weight);
+
+/// <summary>Somebody an employer can ask about the person.</summary>
+/// <param name="Name">e.g. "Thandi Mokoena".</param>
+/// <param name="Relation">How they know the person, e.g. "Manager at Bluegum Distributors". Optional.</param>
+/// <param name="Phone">Optional.</param>
+/// <param name="Email">Optional.</param>
+public sealed record CvReference(string Name, string? Relation = null, string? Phone = null, string? Email = null);
 
 /// <summary>Contact block for the CV header.</summary>
 /// <param name="Email">Optional.</param>
@@ -74,7 +95,9 @@ public sealed record CvContact(
 /// <param name="Organisation">Employer.</param>
 /// <param name="Location">Optional.</param>
 /// <param name="StartDate">Free text, e.g. "Feb 2022".</param>
-/// <param name="EndDate">Free text, or <c>null</c> for "Present".</param>
+/// <param name="EndDate">
+/// Free text, or <c>null</c> for "Present", or empty when <paramref name="StartDate"/> says it all ("about two years").
+/// </param>
 /// <param name="Highlights">Bullet points — what was done/achieved, ideally quantified.</param>
 public sealed record CvExperience(
     string                Title,
@@ -82,7 +105,22 @@ public sealed record CvExperience(
     string?               Location,
     string                StartDate,
     string?               EndDate,
-    IReadOnlyList<string> Highlights);
+    IReadOnlyList<string> Highlights)
+{
+    /// <summary>When it was, in one line, as it is printed; empty when nobody said.</summary>
+    /// <remarks>
+    /// ONE PLACE, because the screen and the page each had their own: "March 2022 until now – Present", and " – Present"
+    /// for a job with no dates at all.
+    /// </remarks>
+    public string Period => (string.IsNullOrWhiteSpace(StartDate), EndDate) switch
+    {
+        (true, null or "") => "",
+        (true, var end)    => $"Until {end}",
+        (false, null)      => $"{StartDate} – Present",
+        (false, "")        => StartDate,
+        (false, var end)   => $"{StartDate} – {end}",
+    };
+}
 
 /// <summary>One qualification.</summary>
 /// <param name="Qualification">e.g. "National Senior Certificate", "BSc Computer Science".</param>

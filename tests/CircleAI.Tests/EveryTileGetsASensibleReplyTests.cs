@@ -47,7 +47,7 @@ public sealed class EveryTileGetsASensibleReplyTests
         if (await Instant(opener) is not { } said) return;   // the brain's to answer
 
         // The one instant answer a tile may get is being asked what they need.
-        Assert.True(said.StartsWith("Sure. What", StringComparison.Ordinal) && said.EndsWith('?'), $"{tile}: \"{opener}\" gets \"{said}\"");
+        Assert.True(said.StartsWith("Sure. Wh", StringComparison.Ordinal) && said.EndsWith('?'), $"{tile}: \"{opener}\" gets \"{said}\"");
         Assert.DoesNotContain("with something", said);
         Assert.DoesNotContain(" my ", said);                 // said back to the person, not as the person
     }
@@ -62,8 +62,19 @@ public sealed class EveryTileGetsASensibleReplyTests
     [InlineData("Help me with something", "Sure. What do you need help with?")]
     [InlineData("Help me with some code", "Sure. What do you need to sort out with the code?")]
     [InlineData("Help me deal with a government office", "Sure. What do you need to sort out with the government office?")]
+    [InlineData("Help me plan a trip", "Sure. Where do you want to go, and when?")]
+    [InlineData("Can you plan a weekend trip?", "Sure. Where do you want to go, and when?")]
     public async Task They_are_asked_for_it_in_words_somebody_would_use(string opener, string reply)
         => Assert.Equal(reply, await Instant(opener));
+
+    // It says where, or it is not about going anywhere: the brain has something to start from.
+    [Theory]
+    [InlineData("Plan a trip to Durban")]
+    [InlineData("Help me plan a three-day trip to Cape Town in March")]
+    [InlineData("Help me plan a Durban trip")]
+    [InlineData("Help me plan meals")]
+    [InlineData("Help me plan my money this month")]
+    public async Task A_plan_with_something_in_it_goes_to_the_brain(string asked) => Assert.Null(await Instant(asked));
 
     [Theory]
     [InlineData("Play a game with me", false)]

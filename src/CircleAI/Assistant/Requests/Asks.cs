@@ -92,6 +92,11 @@ public static class AskStates
 /// The message goes to the model exactly as written - no persona, notes or tools, no shortcut, no
 /// answer guard, no history: a service the brain performs on text (a translation), not a turn.
 /// </param>
+/// <param name="Work">
+/// A piece of work an app needs done with words - a line of a CV worded better, a cover letter, a choice from a list - that
+/// nobody is standing in front of the phone waiting to hear (IBrain.WorkAsync). It has as long as the brain takes to write
+/// it, no shortcut answers it, and its text is the app's to read, so the answer guard leaves it as written.
+/// </param>
 public sealed record AskSubmission(
     string CallerKey,
     string? ClientRequestId,
@@ -102,7 +107,8 @@ public sealed record AskSubmission(
     bool Spoken = false,
     bool Agentic = false,
     bool SideEffectFree = true,
-    bool Plain = false)
+    bool Plain = false,
+    bool Work = false)
 {
     /// <summary>The question to search and classify on: the raw question when given, else the message.</summary>
     public string Asked => string.IsNullOrWhiteSpace(Question) ? Message : Question!;
@@ -226,6 +232,12 @@ public sealed record AskRecord(
     public bool Plain { get; init; }
 
     /// <summary>
+    /// A piece of work for the app, not a question somebody asked (see <see cref="AskSubmission.Work"/>). Kept on the record
+    /// so work resumed after a crash is still given its time.
+    /// </summary>
+    public bool Work { get; init; }
+
+    /// <summary>
     /// How far the answer has got while it is being answered - reading, thinking, writing, a tool - and how much of its
     /// prompt and answer is done; null when nothing has said. Held by the coordinator while the ask runs, never stored:
     /// it is news about now, and a record read back after a restart has none.
@@ -259,6 +271,7 @@ public sealed record AskRecord(
         Timing: null)
     {
         Plain = s.Plain,
+        Work = s.Work,
     };
 }
 

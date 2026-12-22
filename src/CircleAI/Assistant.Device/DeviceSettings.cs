@@ -36,7 +36,8 @@ public sealed class DeviceSettings : ISettings
     private const string BorrowOnKey = "app.borrow.enabled";
     private const string BorrowNodeKey = "app.borrow.node";
 
-    private static string DocumentsDir => AppPaths.Data;
+    // BOTH PLACES. It looked in the first alone, and every CV is written to the second: "Nothing written yet", beside a CV.
+    private static string[] DocumentsDirs => [AppPaths.Data, CvFile.Folder];
 
     /// <inheritdoc />
     // OFF THE LOOPER. This is read on nearly every screen's OnInitializedAsync, and it
@@ -166,7 +167,7 @@ public sealed class DeviceSettings : ISettings
         {
             try
             {
-                return Directory.EnumerateFiles(DocumentsDir)
+                return DocumentsDirs.Distinct(StringComparer.Ordinal).Where(Directory.Exists).SelectMany(Directory.EnumerateFiles)
                     .Where(f => Kind(f) is not null)
                     .Select(f =>
                     {
@@ -196,7 +197,7 @@ public sealed class DeviceSettings : ISettings
                 // still a path, and deleting by whatever string arrives is how a
                 // list becomes a way to remove something it never listed.
                 var full = Path.GetFullPath(path);
-                if (!full.StartsWith(Path.GetFullPath(DocumentsDir), StringComparison.Ordinal))
+                if (!DocumentsDirs.Any(d => full.StartsWith(Path.GetFullPath(d), StringComparison.Ordinal)))
                     return;
                 if (Kind(full) is null) return;
 
@@ -223,6 +224,7 @@ public sealed class DeviceSettings : ISettings
         if (!name.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
             && !name.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) return null;
 
+        if (CvFile.IsCv(name)) return "CV";           // first: one aimed at "Discovery" is not a cover letter
         if (name.Contains("cover", StringComparison.OrdinalIgnoreCase)) return "Cover letter";
         if (name.Contains("invoice", StringComparison.OrdinalIgnoreCase)) return "Invoice";
         return "CV";

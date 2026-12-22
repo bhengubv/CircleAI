@@ -101,6 +101,11 @@ public interface IModelCatalog
     /// again"). A crash is counted and paces the next tries instead (CrashVerdict), and
     /// every start lifts the refusals an earlier build wrote (CrashVerdict.LiftRefusals).
     /// </para>
+    /// <para>
+    /// SAVE ONE (the owner, 2026-12-22: "Yes, remove it"): a brain that never finishes
+    /// loading here, beside one that does (CrashVerdict.RecordNeverLoads). That refusal is
+    /// the one every start keeps.
+    /// </para>
     /// </remarks>
     void Refuse(string id, string reason);
 

@@ -694,7 +694,7 @@ public sealed class DeviceConversation : IConversation
         // the cached processor, so the common case of turn after turn in one
         // language costs nothing.
         if (listener.Transcriber is WhisperNetTranscriber primable)
-            primable.Vocabulary = SpokenVocabulary.For(language ?? _spoken.Current);
+            primable.Vocabulary = SpokenVocabulary.ForATurn(language ?? _spoken.Current);
 
 
         var result = await listener.Transcriber

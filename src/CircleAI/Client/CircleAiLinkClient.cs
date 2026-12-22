@@ -240,7 +240,7 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
     public Task<LinkRowsReply> SubmitAskAsync(
         string clientRequestId, string sessionId, string message, string? question = null,
         CircleAI.Assistant.Requests.AskLane lane = CircleAI.Assistant.Requests.AskLane.Foreground,
-        bool spoken = false, bool agentic = false, CancellationToken ct = default)
+        bool spoken = false, bool agentic = false, bool work = false, CancellationToken ct = default)
     {
         var args = new Dictionary<string, string>(StringComparer.Ordinal)
         {
@@ -252,6 +252,7 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
             [LinkAskRows.ArgAgentic]   = agentic ? "1" : "0",
         };
         if (!string.IsNullOrWhiteSpace(question)) args[LinkAskRows.ArgQuestion] = question!;
+        if (work) args[LinkAskRows.ArgWork] = "1";   // an older service reads no such key, and asks it as before
         return VerbAsync(new LinkVerbRequest(LinkVerb.AskSubmit, Args: args), ct);
     }
 
@@ -325,6 +326,7 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
     /// <param name="partial">Called with the whole answer so far, each time it grows.</param>
     /// <param name="clientRequestId">Pass the id of an ask this app already submitted to pick it up again.</param>
     /// <param name="agentic">Tools may be run for this one: a web search, the battery.</param>
+    /// <param name="work">A piece of work for this app, not a question a person asked (AskSubmission.Work).</param>
     /// <param name="ct">Stops following; the ask is withdrawn.</param>
     /// <remarks>
     /// A RETRY IS THE SAME ASK. Re-submitting after the service died sends the same
@@ -336,6 +338,7 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
         Action<string>? partial = null, string? clientRequestId = null,
         CircleAI.Assistant.Requests.AskLane lane = CircleAI.Assistant.Requests.AskLane.Foreground,
         bool agentic = false,
+        bool work = false,
         CancellationToken ct = default)
     {
         // AN OLDER SERVICE TAKES ONE STRING, AND SEARCHES THE WEB FOR ALL OF IT. A tool turn gives it the question on its
@@ -350,7 +353,7 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
         LinkAskView? view = null;
         while (view is null)
         {
-            var submitted = await SubmitAskAsync(rid, sessionId, message, question, lane: lane, spoken: spoken, agentic: agentic, ct: ct).ConfigureAwait(false);
+            var submitted = await SubmitAskAsync(rid, sessionId, message, question, lane: lane, spoken: spoken, agentic: agentic, work: work, ct: ct).ConfigureAwait(false);
             if (submitted.Ok && submitted.Rows.Count > 0) { view = LinkAskRows.ReadAsk(submitted.Rows[0]); break; }
             if (submitted.Error == "unknown verb")
             {
@@ -518,6 +521,11 @@ public sealed class CircleAiLinkClient : Java.Lang.Object, IServiceConnection, I
     public Task<LinkRowsReply> RememberAsync(
         string text, string? subject = null, CancellationToken ct = default)
         => VerbAsync(new LinkVerbRequest(LinkVerb.Remember, Text: text, Subject: subject), ct);
+
+    /// <summary>Forget everything the service holds about the person, for good. The person's own app only, past the device
+    /// lock. Each row names something that could not be deleted; none when all of it is gone.</summary>
+    public Task<LinkRowsReply> ForgetAsync(CancellationToken ct = default)
+        => VerbAsync(new LinkVerbRequest(LinkVerb.Forget), ct);
 
     /// <summary>Search or list the skill library. Needs a <c>Skills</c> grant. Each row
     /// is <c>[id, name]</c>. A null or empty query lists the pack.</summary>

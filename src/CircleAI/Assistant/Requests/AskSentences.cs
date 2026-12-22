@@ -51,6 +51,9 @@ public static class AskSentences
     /// <summary>It waited too long to still be wanted.</summary>
     public const string Expired = "I couldn't get to that in time. Ask me again whenever you like.";
 
+    /// <summary>The picture model here cannot read pictures, so asking again is not what helps.</summary>
+    public const string CannotReadPictures = "I can't read pictures on this phone yet, so I won't guess what's in this one.";
+
     /// <summary>Anything else.</summary>
     public const string CouldNotAnswer = "I couldn't answer that just now. Could you ask me again?";
 
@@ -90,6 +93,7 @@ public static class AskSentences
         FailureKind.Cancelled           => Cancelled,
         FailureKind.TimedOut            => TimedOut,
         FailureKind.Rejected            => Busy,
+        FailureKind.PictureNotRead      => CannotReadPictures,
         _                               => CouldNotAnswer,
     };
 

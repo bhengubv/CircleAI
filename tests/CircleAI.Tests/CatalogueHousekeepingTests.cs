@@ -283,6 +283,118 @@ public class CatalogueHousekeepingTests
         }
     }
 
+    // ── housekeeping follows the model selector (the owner, 2026-12-22) ──────────────────────────────────────────
+
+    [Fact]
+    public void The_brain_the_floor_picks_stays_beside_a_better_one_the_deep_slot_reads_from_flash()
+    {
+        // ANGELDUST: "Housekeeping needs to follow model selector rules too". Its own rule removed the floor's 4B because
+        // the deep slot's 9B, read from flash, had loaded there - and setup, which follows the selector, fetched it back.
+        using var cat = NewCatalog();
+        var fourB = new ModelEntry("Ternary-Bonsai-2-4B", "1.0", "PTQ1_0")
+            { Engine = ModelEngine.Managed, Modality = ModelModality.Chat, TotalBytes = 950_000_000, MinRamGb = 2, QualityRank = 10 };
+        var nineB = new ModelEntry("Ternary-Bonsai-2-9B", "1.0", "PTQ1_0")
+            { Engine = ModelEngine.Managed, Modality = ModelModality.Chat, TotalBytes = 1_997_000_000, MinRamGb = 4, QualityRank = 12 };
+        cat.Upsert(fourB);
+        cat.Upsert(nineB);
+        Installed(cat, fourB.Name, nineB.Name);
+        cat.RecordLoad(nineB.Name);
+        bool FromFlash(ModelEntry e) => e.Name == nineB.Name;
+
+        // Housekeeping's own rule alone: the 4B goes for the 9B.
+        Assert.Contains(CatalogueHousekeeping.Plan(cat, readFromFlash: FromFlash), r => r.Id == fourB.Name);
+
+        // Following the selector, both slots' picks are kept back, and the 4B stays.
+        var picks = CircleAI.Assistant.ConcurrentMinds.Picks([fourB, nineB], e => e.Name == fourB.Name, bestFit: nineB.Name);
+        Assert.Empty(CatalogueHousekeeping.Plan(cat, keep: id => picks.Contains(id), readFromFlash: FromFlash));
+    }
+
+    // ── a brain that never finishes loading here (the owner, 2026-12-22: "Yes, remove it") ──────────────────────
+
+    [Fact]
+    public void A_brain_that_never_finishes_loading_here_goes_for_one_that_answers()
+    {
+        // THE P30: the 27B stopped in every load and never finished one, while the 2B answered beside it.
+        using var cat = NewCatalog();
+        cat.Upsert(Row("Big-27B", quality: 16, totalBytes: 5_947_000_000));
+        cat.Upsert(Row("Small-2B", quality: 9, totalBytes: 429_000_000));
+        Installed(cat, "Big-27B", "Small-2B");
+        cat.RecordLoad("Small-2B");
+        Assert.True(CrashVerdict.RecordNeverLoads(cat, "Big-27B", CrashVerdict.NeverLoadsAfter));
+
+        var plan = CatalogueHousekeeping.Plan(cat);
+
+        var gone = Assert.Single(plan);
+        Assert.Equal("Big-27B", gone.Id);
+        Assert.Contains(CrashVerdict.NeverLoadsReason, gone.Reason, StringComparison.Ordinal);
+        Assert.Contains("Small-2B has loaded here and answers", gone.Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_brain_that_never_loads_stays_while_no_other_answers()
+    {
+        // Every rule here leaves a device its only brain: the 2B is on the phone but has not loaded, so nothing answers.
+        using var cat = NewCatalog();
+        cat.Upsert(Row("Big-27B", quality: 16, totalBytes: 5_947_000_000));
+        cat.Upsert(Row("Small-2B", quality: 9, totalBytes: 429_000_000));
+        Installed(cat, "Big-27B", "Small-2B");
+        cat.Refuse("Big-27B", CrashVerdict.NeverLoadsReason + ": 5 loads in a row stopped, and none ever finished");
+
+        Assert.DoesNotContain(CatalogueHousekeeping.Plan(cat), r => r.Id == "Big-27B");
+    }
+
+    [Fact]
+    public void Any_other_refusal_is_still_not_housekeepings_to_act_on()
+    {
+        // An earlier build's refusal is lifted at the next start (CrashVerdict.LiftRefusals), not acted on here.
+        using var cat = NewCatalog();
+        cat.Upsert(Row("Big-27B", quality: 16, totalBytes: 5_947_000_000));
+        cat.Upsert(Row("Small-2B", quality: 9, totalBytes: 429_000_000));
+        Installed(cat, "Big-27B", "Small-2B");
+        cat.RecordLoad("Small-2B");
+        cat.Refuse("Big-27B", CrashVerdict.Reason);
+
+        Assert.DoesNotContain(CatalogueHousekeeping.Plan(cat), r => r.Id == "Big-27B");
+    }
+
+    [Fact]
+    public void A_brain_that_never_loads_is_kept_back_while_a_slot_is_loading_it()
+    {
+        // keep is the pass's: the brain a slot is loading or running now is never deleted under it.
+        using var cat = NewCatalog();
+        cat.Upsert(Row("Big-27B", quality: 16, totalBytes: 5_947_000_000));
+        cat.Upsert(Row("Small-2B", quality: 9, totalBytes: 429_000_000));
+        Installed(cat, "Big-27B", "Small-2B");
+        cat.RecordLoad("Small-2B");
+        Assert.True(CrashVerdict.RecordNeverLoads(cat, "Big-27B", CrashVerdict.NeverLoadsAfter));
+
+        Assert.Empty(CatalogueHousekeeping.Plan(cat, keep: id => id == "Big-27B"));
+    }
+
+    [Fact]
+    public void Reclaim_counts_a_file_lying_loose_beside_the_model_folders()
+    {
+        // THE P30's STORE SAID "79 model dir(s), 1 file(s)" and its account listed the 79 (2026-12-22): the loose file was
+        // in no line and no total, so the store's account of itself came out short of what it held.
+        using var cat = NewCatalog();
+        var said = new List<string>();
+        var dir = Path.Combine(Path.GetTempPath(), "circleai-hk-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(dir, "Ternary-Bonsai-2-2B"));
+        File.WriteAllBytes(Path.Combine(dir, "Ternary-Bonsai-2-2B", "model.gguf"), new byte[2_000_000]);
+        File.WriteAllBytes(Path.Combine(dir, "stray.bin"), new byte[3_000_000]);
+        try
+        {
+            Assert.Equal(0, CatalogueHousekeeping.Reclaim(cat, dir, say: said.Add));
+            Assert.Contains($"holds {CatalogueHousekeeping.LooseFile}stray.bin: 3 MB", said);
+            Assert.Contains("holds Ternary-Bonsai-2-2B: 2 MB", said);
+            Assert.True(File.Exists(Path.Combine(dir, "stray.bin")), "counted, never removed: a loose file is not this rule's to judge");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     [Fact]
     public void Reclaim_says_its_count_even_when_it_is_zero()
     {

@@ -72,6 +72,24 @@ public static class BrainCompanions
     /// <summary>Whether a row only makes sense beside a brain: a tower or a drafter.</summary>
     public static bool IsCompanion(ModelEntry entry) => IsTower(entry) || IsDrafter(entry);
 
+    /// <summary>Whether a row is a picture model of its own, which looks at a picture without the brain (SmolVLM).</summary>
+    public static bool IsStandaloneEyes(ModelEntry entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        return entry.Modality == ModelModality.Vision && !IsCompanion(entry);
+    }
+
+    /// <summary>The picture file <paramref name="brain"/> sees with on this device, among <paramref name="rows"/>; null when it has none here.</summary>
+    public static ModelEntry? EyesHere(ModelEntry brain, IEnumerable<ModelEntry> rows, Func<string, bool> onDevice)
+    {
+        ArgumentNullException.ThrowIfNull(brain);
+        ArgumentNullException.ThrowIfNull(rows);
+        ArgumentNullException.ThrowIfNull(onDevice);
+        return brain.Engine != ModelEngine.Managed
+            ? null
+            : rows.FirstOrDefault(r => !r.Retired && r.Engine == ModelEngine.Managed && IsTower(r) && Belongs(r, brain) && onDevice(r.Name));
+    }
+
     /// <summary>Whether <paramref name="companion"/> belongs to <paramref name="brain"/>.</summary>
     public static bool Belongs(ModelEntry companion, ModelEntry brain)
     {

@@ -174,7 +174,8 @@ public static class MauiProgram
             sp.GetRequiredService<IRemembers>(),
             // THE LANGUAGE TRAVELS WITH EACH TURN: what to expect, and what to answer in.
             sp.GetRequiredService<ISpokenLanguage>(),
-            sp.GetRequiredService<ISettings>()));
+            sp.GetRequiredService<ISettings>(),
+            sp.GetRequiredService<IMicrophoneAccess>()));
         builder.Services.AddSingleton<IProfile, DeviceProfile>();
         // LISTENING RUNS IN THE SERVICE. DeviceResidentAssistant did it here — found
         // the bundle, installed the wake word, started the resident service, held the
@@ -218,6 +219,30 @@ public static class MauiProgram
         builder.Services.AddSingleton(sp => new CircleAI.Search.MeaningIndex(
             new CircleAI.Client.LinkedMeaning((CircleAI.Client.LinkedBrain)sp.GetRequiredService<IBrain>()),
             System.IO.Path.Combine(FileSystem.AppDataDirectory, "Transcripts", "meaning.celq")));
+
+        // "FORGET ME" EMPTIES EVERY ONE OF THESE (ForgetMe), AND THE PROFILE. It used to delete the profile alone and say that
+        // everything was gone. What this app holds is listed here, beside where it is made; what the service holds is the
+        // service's list, reached over the link.
+        builder.Services.AddSingleton<IForgets>(sp => new CircleAI.Client.LinkedForgetting(
+            (CircleAI.Client.LinkedBrain)sp.GetRequiredService<IBrain>()));
+        builder.Services.AddSingleton<IForgets>(sp => new Forgets("the words of your recordings", async ct =>
+        {
+            sp.GetRequiredService<TranscribedSoFar>().Clear();
+            sp.GetRequiredService<TranscribedSoFar>().Touch();
+            // The index first: it lies in the same folder, and would write its copy back at the next search.
+            return await sp.GetRequiredService<CircleAI.Search.MeaningIndex>().ForgetEverythingAsync(ct).ConfigureAwait(false)
+                   & ((FileTranscriptStore)sp.GetRequiredService<IKeepsTranscripts>()).ForgetEverything();
+        }));
+        builder.Services.AddSingleton<IForgets>(sp => new Forgets("the chat on the screen", () =>
+        {
+            sp.GetRequiredService<ChatThread>().Clear();
+            return true;
+        }));
+        builder.Services.AddSingleton<IForgets>(_ => new Forgets("pictures and sound still on their way", () =>
+            Erase.Files(System.IO.Path.Combine(FileSystem.CacheDirectory, "link-pictures"))
+            & Erase.Files(FileSystem.CacheDirectory, name => name.StartsWith("say-", StringComparison.Ordinal)
+                                                             || name.StartsWith("session-", StringComparison.Ordinal))));
+        builder.Services.AddForgetMe();
 
         // ONE OWNER FOR THE CONVERSATION. Registered after IRemembers so the
         // effects get the real memory rather than the do-nothing fallback.

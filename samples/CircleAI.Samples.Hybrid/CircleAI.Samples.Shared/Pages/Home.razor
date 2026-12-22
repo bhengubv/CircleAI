@@ -29,12 +29,13 @@
 @inject CapabilityRegistry Can
 @* Where a capability narrates each step it takes - see IAnnounces. *@
 @inject IAnnounces Announcer
+@inject IAppPairing Pairing
 @implements IDisposable
 
 @* HALF OF THIS APP MAY NOT BE INSTALLED, and until it is there is nothing Home can
    do for anybody. Renders nothing at all when the pair is complete and this phone
    has nothing to pass on, so it is not furniture. *@
-<PairingNotice />
+<PairingNotice @ref="_missing" OnStep="StateHasChanged" />
 
 <div class="home">
 
@@ -327,8 +328,17 @@
                       && _ready.Stage != ReadyStage.NeedsSetup
                       && Voice.Availability == VoiceAvailability.OnDevice;
 
+    /// <summary>The notice about the half that is missing, which the circle presses too.</summary>
+    PairingNotice? _missing;
+
+    /// <summary>Whether both halves of Circle AI are here. Read when this screen appears and when the app comes back.</summary>
+    bool _whole = true;
+
     string Prompt => Mark.State switch
     {
+        // WITHOUT ITS BRAIN THE CIRCLE SAID "Pick a language to hear - the shared CircleAI voice, over the cross-app link",
+        // on AngelDust on 2026-12-17: two things it could not do, in words nobody but us uses.
+        _ when !_whole => _missing?.OnItsWay == true ? AssistantPairingCopy.CircleWaits : AssistantPairingCopy.CircleSays,
         // "Getting it ready" read as setup, not thought - and it is shown for the
         // seconds between the last word and the first word back, which on this
         // phone is exactly when somebody wonders whether it heard them.
@@ -346,6 +356,7 @@
     /// people - and it is the fact the old flow buried behind a settings link.
     /// </summary>
     string Caption => _detail
+        ?? (_whole ? null : _missing?.OnItsWay == true ? "" : AssistantPairingCopy.CircleDoes)
         ?? _setup?.Describe()
         ?? _progress
         ?? (Translating
@@ -616,6 +627,7 @@
     {
         try
         {
+            _whole = Pairing.Facts.Complete;
             var fresh = await Setup.ReadinessAsync();
             await InvokeAsync(() =>
             {
@@ -634,6 +646,7 @@
     {
         Mark.Changed += OnMarkChanged;
         AppLifecycle.Resumed += OnResumed;
+        _whole = Pairing.Facts.Complete;
 
         _ready = await Setup.ReadinessAsync();
 
@@ -761,6 +774,13 @@
         {
             running.Stop();
             _detail = "Stopped.";
+            return;
+        }
+
+        // HALF OF IT IS NOT HERE, and the biggest control on the screen gets it: the same errand as the card's own button.
+        if (!_whole && _missing is { } missing)
+        {
+            await missing.PressAsync();
             return;
         }
 

@@ -80,6 +80,8 @@ public static class LinkAskRows
     public const string ArgAgentic = "agentic";
     /// <summary>AskSubmit: "0" when the ask must never be re-run after a crash.</summary>
     public const string ArgSideEffectFree = "sef";
+    /// <summary>AskSubmit: "1" when it is a piece of work for the app, not a question a person asked (AskSubmission.Work).</summary>
+    public const string ArgWork = "work";
     /// <summary>AskStatus: send answer text from this character offset.</summary>
     public const string ArgSince = "since";
     /// <summary>AskStatus/Status: the change sequence the caller already has.</summary>

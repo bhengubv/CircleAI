@@ -993,8 +993,22 @@ public sealed class DurableQuestionsTests : IDisposable
     [InlineData(FailureKind.OutOfMemory, WorkPhase.Idle, false)]
     [InlineData(FailureKind.AndroidStopped, WorkPhase.Load, false)]
     [InlineData(FailureKind.FaultInjected, WorkPhase.Load, false)]
+    // A LOAD OUR OWN WATCHDOG ENDED (2026-12-22): the P30's 27B, ended inside every load and loaded again within five minutes,
+    // day and night. It waits like any setback now; an answer the watchdog ended is the question's to retry, not a load's.
+    [InlineData(FailureKind.TimedOut, WorkPhase.Load, true)]
+    [InlineData(FailureKind.TimedOut, WorkPhase.Warm, true)]
+    [InlineData(FailureKind.TimedOut, WorkPhase.Decode, false)]
+    [InlineData(FailureKind.TimedOut, WorkPhase.Prefill, false)]
     public void A_load_stopped_unexplained_or_for_memory_and_a_crash_while_working_hold_the_next_one_off(FailureKind kind, WorkPhase phase, bool holds)
         => Assert.Equal(holds, FailurePolicy.HoldsOff(kind, phase));
+
+    [Fact]
+    public void A_load_the_watchdog_ended_is_never_held_against_the_model()
+    {
+        // Paced, never counted and never refused (the owner, 2026-11-15: "no models should be blocked").
+        Assert.False(FailurePolicy.CountsAgainstModel(FailureKind.TimedOut, WorkPhase.Load));
+        Assert.False(FailurePolicy.CountsAgainstModel(FailureKind.TimedOut, WorkPhase.Warm));
+    }
 
     // ── readiness ────────────────────────────────────────────────────────────
 

@@ -184,9 +184,9 @@ public sealed class StepFourPlanTests : IDisposable
         Assert.Equal("the brain's eyes", plan[at + 1].Title);
         Assert.Equal("faster answers", plan[at + 2].Title);
 
-        // A tower for another brain is fetched nowhere; a whole vision model is still "the eyes".
+        // A tower for another brain is fetched nowhere; nor is a picture model beside a brain that sees for itself.
         Assert.DoesNotContain(otherTower.Name, names);
-        Assert.Equal("the eyes", plan.Single(s => s.Model.Name == eyes.Name).Title);
+        Assert.DoesNotContain(eyes.Name, names);
 
         // One brain - a drafter is not one - and it is the one a fetcher lifts to the front.
         Assert.Single(plan, s => s.Modality == ModelModality.Chat && !BrainCompanions.IsCompanion(s.Model));

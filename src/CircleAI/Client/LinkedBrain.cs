@@ -121,6 +121,31 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
     public Task<string> AskAsync(string prompt, string? question, Action<string>? token = null, CancellationToken ct = default) =>
         AskAsync(prompt, spoken: false, token, ct, question);
 
+    /// <inheritdoc />
+    /// <remarks>
+    /// NO SESSION AND NOTHING IN THE JOURNAL: the service takes it as a question on its own and keeps no conversation of it,
+    /// and the chat is never told of it (<see cref="CollectUnseenAsync"/>). It is quicker too. In the conversation each one
+    /// was read with all those before it: on AngelDust the nine of one CV grew from 215 tokens to 2,721, and the last was
+    /// two and a half minutes of reading. Still a record in the service, so that one held at the device lock is asked again
+    /// once the person has passed it, as every ask is.
+    /// <para>
+    /// AND SAID TO BE WORK, NOT A QUESTION (2026-12-18). The service gave it what it gives a question somebody waits on: eight
+    /// minutes in all, its answer sized to them, a shortcut first and the answer guard after. On AngelDust, the phone hot and
+    /// the 9B at a word every four and a half seconds, "Word it better" was allowed 53 tokens of a letter, cut off mid-sentence,
+    /// and the guard left 62 characters of it; and the look at a job advert ("Which of my skills does this job ask for") was
+    /// answered by the memory shortcut in 190 ms, "You told me ...", where the brain should have read it.
+    /// </para>
+    /// </remarks>
+    public async Task<string> WorkAsync(string prompt, string about, CancellationToken ct = default)
+    {
+        var client = await ConnectAsync(ct).ConfigureAwait(false) ?? throw new InvalidOperationException(NotLinked());
+        var rid = Guid.NewGuid().ToString("N");
+        var reply = await OnceUnlockedAsync("work", () => client.AskDurablyAsync(
+            prompt, about, sessionId: string.Empty, clientRequestId: rid, work: true, ct: ct), ct).ConfigureAwait(false);
+        Trace($"work: replied ok={reply.Ok} error={reply.Error ?? "-"} len={(reply.Reply ?? string.Empty).Length}");
+        return reply.Ok ? reply.Reply ?? string.Empty : throw new InvalidOperationException(reply.Error ?? "CircleAI could not do that.");
+    }
+
     /// <summary>Asks as somebody speaking asks: the answer will be read aloud, and is not thought over first.</summary>
     public Task<string> AskSpokenAsync(string prompt, Action<string>? token = null, CancellationToken ct = default) =>
         AskAsync(prompt, spoken: true, token, ct);
@@ -263,9 +288,10 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
         Trace("draft: submitting (background -> deep)");
         var streamed = string.Empty;
         var rid = Guid.NewGuid().ToString("N");
-        Journal(add: new PendingAsk(rid, instruction, DateTimeOffset.UtcNow));
+        var document = CircleAI.Assistant.Drafting.WrittenOut(instruction);
+        Journal(add: new PendingAsk(rid, document, DateTimeOffset.UtcNow, instruction));
         var reply = await OnceUnlockedAsync("draft", () => client.AskDurablyAsync(
-            instruction, CircleAI.Assistant.Recalling.Question(instruction), _session, spoken: false,
+            document, CircleAI.Assistant.Recalling.Question(instruction), _session, spoken: false,
             clientRequestId: rid,
             partial: text =>
             {
@@ -696,6 +722,33 @@ public sealed class LinkedBrain : IBrain, IDrafts, IDisposable
 
     /// <summary>Start a fresh conversation; the service keeps history per session id.</summary>
     public void NewSession() => _session = Guid.NewGuid().ToString("n");
+
+    /// <summary>What the service's half of "Forget me" is called when it could not be reached, or would not.</summary>
+    public const string WhatItWasTold = "what you have told the assistant";
+
+    /// <summary>
+    /// Forgets this app's end of the conversation - the questions still owed an answer, by their words, and the session the
+    /// brain is carrying on - and has the service forget everything it holds about the person. What could not be deleted, as a
+    /// person would say it; empty when nothing is left.
+    /// </summary>
+    public async Task<System.Collections.Generic.IReadOnlyList<string>> ForgetEverythingAsync(CancellationToken ct = default)
+    {
+        var left = new System.Collections.Generic.List<string>();
+        lock (JournalGate)
+            if (!CircleAI.Assistant.Erase.File(JournalPath)) left.Add("the questions still waiting for an answer");
+        NewSession();
+
+        var client = await ConnectAsync(ct).ConfigureAwait(false);
+        if (client is null) { left.Add(WhatItWasTold); return left; }
+
+        // HELD AT THE LOCK, IT ASKS FOR THE LOCK AND CARRIES ON, as a question does.
+        var reply = await LinkLock.OnceUnlockedAsync(
+            client.ForgetAsync, r => (r.Ok, r.Reason), denial => AnswerWithheld?.Invoke(denial), ct).ConfigureAwait(false);
+        Trace($"forget: ok={reply.Ok} error={reply.Error ?? "-"} left={reply.Rows.Count}");
+        if (!reply.Ok) left.Add(WhatItWasTold);
+        left.AddRange(reply.Rows.Where(r => r.Count > 0).Select(r => r[0]));
+        return left;
+    }
 
     /// <inheritdoc />
     public void Dispose()

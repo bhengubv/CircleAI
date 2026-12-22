@@ -121,7 +121,7 @@ public sealed class PdfSharpDocumentEngine : IDocumentEngine
                nameof(request));
 
     /// <summary>A filename-safe stem from a person's name, e.g. "Thabo Mokoena" → "Thabo-Mokoena".</summary>
-    private static string SafeFileStem(string name)
+    internal static string SafeFileStem(string name)
     {
         if (string.IsNullOrWhiteSpace(name)) return "CV";
 

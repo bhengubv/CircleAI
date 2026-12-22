@@ -31,6 +31,7 @@ public class LoadingSaysWhatItHasTests : TestContext
         Services.AddSingleton<ISetup>(new FakeSetup { Census = census });
         Services.AddSingleton<IWiringProbe>(new BrowserWiringProbeStub());
         Services.AddSingleton<IBrain>(new FakeBrain());
+        Services.AddSingleton<IAppPairing>(new FakePairing());
         JSInterop.Mode = JSRuntimeMode.Loose;
     }
 

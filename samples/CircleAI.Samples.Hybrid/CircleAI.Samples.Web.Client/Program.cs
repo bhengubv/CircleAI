@@ -53,6 +53,7 @@ builder.Services.AddConversationStore();
 builder.Services.AddSingleton<ISetup, BrowserSetup>();
 builder.Services.AddSingleton<IConversation, BrowserConversation>();
 builder.Services.AddSingleton<IProfile, BrowserProfile>();
+builder.Services.AddForgetMe();
 builder.Services.AddSingleton<IResidentAssistant, BrowserResidentAssistant>();
 
 // ONE MICROPHONE, SO ONE ANSWER TO WHAT IT IS DOING. Home's circle and the

@@ -30,6 +30,7 @@ public sealed class LoadingWaitsForTheBrainTests : TestContext
         Services.AddSingleton<ISetup>(new FakeSetup());
         Services.AddSingleton<IWiringProbe>(new BrowserWiringProbeStub());
         Services.AddSingleton<IBrain>(brain);
+        Services.AddSingleton<IAppPairing>(new FakePairing());
         JSInterop.Mode = JSRuntimeMode.Loose;
         return brain;
     }
@@ -52,7 +53,8 @@ public sealed class LoadingWaitsForTheBrainTests : TestContext
             "Pages", "Loading.razor"));
 
         var warms  = source.IndexOf("await BrainAsync();", StringComparison.Ordinal);
-        var leaves = source.IndexOf("Nav.NavigateTo(\"home\")", StringComparison.Ordinal);
+        // The way out, and not the one for a phone with no service, which has nothing to warm.
+        var leaves = source.IndexOf("Nav.NavigateTo(\"home\")", source.IndexOf("async Task LeaveAsync()", StringComparison.Ordinal), StringComparison.Ordinal);
 
         Assert.True(warms  > 0, "the loading screen never waits for the brain");
         Assert.True(leaves > 0, "the loading screen never navigates");

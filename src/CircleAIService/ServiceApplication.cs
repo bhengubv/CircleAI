@@ -627,6 +627,7 @@ public sealed partial class ServiceApplication : Application
             // failed every load, and a draft routed to it came back "ask me again in a moment" for good. The floor writes
             // it, and the big brain gets its next try once the floor is done - never beside it, which is what took the
             // phone's memory, and never sooner than its hold-off allows (the supervisor refuses that itself).
+            // NOR TO ONE STILL COMING UP THAT HAS NEVER SERVED HERE (2026-12-17): a letter waited 159 seconds on such a load.
             var deepTrying = 0;
             void TryTheDeepBrainAgain()
             {
@@ -649,14 +650,47 @@ public sealed partial class ServiceApplication : Application
                 toDeep: s =>
                 {
                     if (!CircleAI.Assistant.ConcurrentMinds.RoutesToDeep(s.Lane) || !deepSupervisor.RunsASecondMind()) return false;
-                    if (CircleAI.Assistant.ConcurrentMinds.DeepTakesWorkNow(deepSupervisor.Status.Phase)) return true;
-                    global::Android.Util.Log.Info("CircleAI.Asks.Deep", "the deep brain did not come up here, so the floor takes this background work");
+                    var deepIs = deepSupervisor.Status.Phase;
+                    if (CircleAI.Assistant.ConcurrentMinds.DeepTakesWorkNow(deepIs, deepSupervisor.SecondMindHasServedHere())) return true;
+                    global::Android.Util.Log.Info("CircleAI.Asks.Deep", $"the deep brain is not up here ({deepIs}), so the floor takes this background work");
                     TryTheDeepBrainAgain();
                     return false;
                 });
 
             CircleNeuronService.Brain = brain;
             CircleNeuronService.Asks = slotted;
+
+            // "FORGET ME", THE SERVICE'S HALF (the owner, 2026-12-16): every place THIS process keeps something a person said,
+            // asked, showed it or played to it. Each looks again after it has deleted, and what is left goes back to the app by
+            // name (LinkVerb.Forget). A place added to the service later is added here, or the app tells somebody it is gone
+            // when it is not - which is what it did.
+            var forgetting = new CircleAI.Assistant.ForgetMe(
+            [
+                new CircleAI.Assistant.Forgets("what you have told the assistant", ct =>
+                    CircleNeuronLinkService.Memory is MemoryService memory ? memory.ForgetEverythingAsync(ct) : Task.FromResult(false)),
+                new CircleAI.Assistant.Forgets("the questions you have asked", () => coordinator.ForgetEverything() & deepCoordinator.ForgetEverything()),
+                new CircleAI.Assistant.Forgets("the pictures you have asked about", () => CircleNeuronLinkService.Images?.ForgetEverything() != false),
+                new CircleAI.Assistant.Forgets("the recordings you have sent", () =>
+                {
+                    CircleNeuronLinkService.ForgetRecordings();
+                    var cache = CircleAI.Assistant.Device.AppPaths.Cache;
+                    return CircleAI.Assistant.Erase.Files(System.IO.Path.Combine(cache, "link-recordings"))
+                           & CircleAI.Assistant.Erase.Files(System.IO.Path.Combine(cache, "worker-images"))
+                           & CircleAI.Assistant.Erase.Files(cache, name => name.StartsWith("say-", StringComparison.Ordinal));
+                }),
+                new CircleAI.Assistant.Forgets("how you say your words", CircleAI.Assistant.Device.PersonalSpeech.ForgetEverything),
+
+                // AND THE CONVERSATION THE BRAIN IS CARRYING ON. It holds what was said in its own working memory, so a name given
+                // a minute ago could still be answered with once everything else had gone. Both brains are let go, and the next
+                // question loads one that has heard nothing.
+                new CircleAI.Assistant.Forgets("the conversation you were having", async ct =>
+                {
+                    await supervisor.ReleaseAsync(ct).ConfigureAwait(false);
+                    await deepSupervisor.ReleaseAsync(ct).ConfigureAwait(false);
+                    return true;
+                }),
+            ]);
+            CircleNeuronLinkService.Forgetting = () => forgetting.EverythingAsync();
 
             // CAPTURE THE DEEP BRAIN'S FINISHED DELIVERABLES so the floor can fold them into the conversation at a
             // seam (FoldInChannel / ConcurrentMinds.MayFoldInNow). Only a deep (Background) ask meant to be spoken
@@ -1533,19 +1567,32 @@ public sealed partial class ServiceApplication : Application
                         .ToList();
                     var floorId = CircleAI.Inference.Residency.CapabilityLadder.BestKnownGood(installedChat, floorTrials);
 
+                    // AND NEVER A BRAIN EITHER SLOT WOULD PICK (the owner, 2026-12-22: "Housekeeping needs to follow model
+                    // selector rules too"). On AngelDust this tidy removed the floor's 4B because the deep slot's 9B had
+                    // loaded there, and setup, which follows the selector, fetched the 4B straight back. Picks that cannot
+                    // be read keep every model (Droid/HousekeepingPass.cs, SlotPicks).
+                    var picks = SlotPicks();
+
                     var result = CircleAI.Inference.CatalogueBootstrap.Run(
                         catalogue,
                         CircleAI.Inference.DeviceModelAssessor.ForThisBuild(catalogue),
                         CircleAI.Core.DeviceProbe.Snapshot(),
                         modelsDirectory: ModelStore.Path,
                         reclaimInferior: true,
-                        keep: id => string.Equals(
+                        keep: id => picks is null || picks.Contains(id, StringComparer.Ordinal)
+                                    || string.Equals(
                                         id, CircleAI.Device.CircleNeuronService.RunningModel, StringComparison.Ordinal)
                                     || (floorId is not null
                                         && string.Equals(id, floorId, StringComparison.Ordinal)));
 
                     global::Android.Util.Log.Info("CircleAI.Setup",
                         $"catalogue: {result.Assessed} assessed, {result.Compatible} run on this device");
+
+                    // AND THE BRAIN'S WORKING FILES (the owner, 2026-12-22: "housekeeping should be doing its job - the full
+                    // phone means it has been failing"). 5.1 GB of the P30's sat in the engine's folder, which no tidy looked
+                    // at: what was made of a model no brain here runs goes, and so does a copy a load began and stopped
+                    // writing. The brains the two slots run, or are about to, keep theirs (Droid/HousekeepingPass.cs).
+                    SweepWorkingFiles(floorId, line => Console.WriteLine("CIRCLEAI-HOUSEKEEPING " + line), picks);
 
                     // AND IF ANY OF IT IS DEAD WEIGHT, SAY SO. This is the first moment
                     // the device knows: the assessment has just run, so it can tell "a
@@ -1698,6 +1745,11 @@ public sealed partial class ServiceApplication : Application
                          ?? System.Threading.Tasks.Task.CompletedTask;
         CircleAI.Device.CircleNeuronService.HousekeepingDone = System.Threading.Tasks.Task.WhenAll(
             sweep, CircleAI.Device.CircleNeuronService.CatalogueReady ?? System.Threading.Tasks.Task.CompletedTask, selfLoaded);
+
+        // AND AGAIN WHILE THE SERVICE LIVES, NOT ONLY NOW (the owner, 2026-12-22: "housekeeping should be doing its job").
+        // A minute after a model lands, at every hourly review before anything is pulled, and hourly on a phone below its
+        // free-space floor: the same work as above, one pass at a time (Droid/HousekeepingPass.cs).
+        InstallHousekeepingPass();
 
         System.Threading.Tasks.Task.Run(async () =>
         {

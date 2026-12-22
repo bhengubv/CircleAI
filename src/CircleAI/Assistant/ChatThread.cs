@@ -48,4 +48,13 @@ public sealed class ChatThread
 
     /// <summary>Says that something here changed, so whichever page is open draws it.</summary>
     public void Touch() => Changed?.Invoke();
+
+    /// <summary>Forgets the conversation and the draft beside it.</summary>
+    public void Clear()
+    {
+        Turns.Clear();
+        Busy = Drafting = false;
+        DraftText = DraftOf = string.Empty;
+        Touch();
+    }
 }

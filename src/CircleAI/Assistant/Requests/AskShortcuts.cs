@@ -125,6 +125,13 @@ public sealed partial class QuestionOpenerShortcut(Func<string?>? wakePhrase = n
                     RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex HelpWith();
 
+    // "Help me plan a trip", "Plan a family holiday". THE TRAVEL TILE, WITH NO PLACE AND NO DAYS IN IT: on the P30 on
+    // 2026-12-16 the brain read the subject's paragraph, thought for sixty-five seconds about a trip nobody had described,
+    // and after a hundred and one asked where to. One that says where ("Plan a trip to Durban") is the brain's.
+    [GeneratedRegex(@"^(?:please\s+)?(?:(?:can|could)\s+you\s+)?(?:help\s+me\s+)?(?:to\s+)?plan\s+(?:me\s+)?(?:a|an|my|our)\s+(?:(?:road|short|long|quick|cheap|family|school|work|business|weekend|day|summer|winter)\s+)?(?:trip|journey|holiday|vacation|getaway)[\s.!?]*$",
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex TripWithNowhereToGo();
+
     // "something at home", "something in your community".
     [GeneratedRegex(@"^something(?:\s+(?<where>(?:at|in|on|around|for)\s+.+))?$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SomethingSomewhere();
@@ -143,6 +150,8 @@ public sealed partial class QuestionOpenerShortcut(Func<string?>? wakePhrase = n
             var about = m.Groups["about"].Success ? Said.Lead(Said.ToSecondPerson(m.Groups["about"].Value)) : null;
             return ValueTask.FromResult<string?>(AssistantPersona.AskForIt(kind, about));
         }
+
+        if (TripWithNowhereToGo().IsMatch(said)) return ValueTask.FromResult<string?>(AssistantPersona.AskWhereAndWhen);
 
         var help = HelpWith().Match(said);
         if (help.Success)

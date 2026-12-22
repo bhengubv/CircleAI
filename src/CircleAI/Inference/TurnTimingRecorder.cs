@@ -76,7 +76,7 @@ public sealed class TurnTimingRecorder
     private int _read;
     private int _written;
 
-    /// <summary>What the turn is doing - preparing, reading, thinking, writing, tool - or null before anything has said.</summary>
+    /// <summary>What the turn is doing - preparing, looking, reading, thinking, writing, tool - or null before anything has said.</summary>
     public string? Phase => Volatile.Read(ref _phase);
 
     /// <summary>The tokens this turn reads: its prompt less what the brain already held; -1 until it is known.</summary>
@@ -107,6 +107,18 @@ public sealed class TurnTimingRecorder
         Volatile.Write(ref _toRead, toRead);
         Volatile.Write(ref _read, read);
         Volatile.Write(ref _phase, "reading");
+        Tell();
+    }
+
+    /// <summary>
+    /// The turn is looking at a picture before it reads it: <paramref name="done"/> of <paramref name="steps"/> steps. They
+    /// are steps of the work, not tokens; <see cref="Reading"/> gives the tokens again when the picture's go in.
+    /// </summary>
+    public void Looking(int steps, int done)
+    {
+        Volatile.Write(ref _toRead, steps);
+        Volatile.Write(ref _read, done);
+        Volatile.Write(ref _phase, "looking");
         Tell();
     }
 

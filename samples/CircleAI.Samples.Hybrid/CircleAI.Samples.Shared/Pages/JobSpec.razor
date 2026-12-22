@@ -13,6 +13,7 @@
 @inject IJobSpecTailor Tailor
 @inject IShareTarget Share
 @inject IFormFactor Host
+@implements IDisposable
 
 @*
     THE WHATSAPP SENTENCE ONLY WHERE IT IS TRUE. This screen promised "share it
@@ -48,11 +49,73 @@
     <div class="out">@_out</div>
 }
 
+@if (_reading && _ready)
+{
+    <div class="lead">Circle AI is still reading the advert itself, and will say so here if it would put it better. You do not have to wait.</div>
+}
+
+@* THE CV ITSELF. It said what it had rearranged and then left somebody with a paragraph about a CV: the one it had
+   rearranged was never written. *@
+@if (_ready)
+{
+    <div class="pair">
+        <button class="go" @onclick="Save" disabled="@_saving">Save this CV</button>
+        @if (_letter is null)
+        {
+            <button class="go go-soft" @onclick="WriteLetter" disabled="@_saving">Write a cover letter</button>
+        }
+    </div>
+}
+
+@*
+    THE LETTER, THERE AT ONCE AND THEIRS TO CHANGE. Every sentence in it is something they said, put in the order a letter
+    wants; their name goes under it, so every word of it can be edited here before it goes. On white, because it is a page.
+*@
+@if (_letter is not null)
+{
+    <label class="letter-label" for="letter">Your cover letter. Change anything you like.</label>
+    <textarea id="letter" class="letter" rows="18"
+              @bind="_letter" @bind:event="oninput"></textarea>
+
+    @if (_worded is not null)
+    {
+        <ClearerWay Better="@_worded" Busy="@_saving" OnKeep="() => _worded = null" OnUse="UseWorded" />
+    }
+    else if (_wording)
+    {
+        <div class="lead">Looking for a clearer way to say it. You can go on.</div>
+    }
+
+    <div class="pair">
+        <button class="go" @onclick="SendBoth" disabled="@_saving">Send CV and letter</button>
+        <button class="go go-soft" @onclick="WordLetter" disabled="@(_saving || _wording)">Word it better</button>
+    </div>
+}
+
+@if (_saved.Length > 0)
+{
+    <div class="out">@_saved</div>
+}
+
 @code {
     string _advert = "";
     string _out = "";
     string _action = "Aim my CV at this job";
+    string _saved = "";
+    string _read = "";
     bool _busy;
+    bool _ready;
+    bool _reading;
+    bool _saving;
+
+    // The letter as it stands, the brain's wording of it when there is one, and whether it is being looked for.
+    string? _letter;
+    string? _worded;
+    bool _wording;
+    readonly CancellationTokenSource _leaving = new();
+
+    // A brain is not left reading for minutes about a screen nobody is on.
+    public void Dispose() => _leaving.Cancel();
 
     /// <summary>Take an advert somebody shared in from another app.</summary>
     /// <remarks>
@@ -72,7 +135,23 @@
     async Task Run()
     {
         if (_busy) return;
+
+        // "AIM AT ANOTHER JOB" MEANS ANOTHER ONE. It read the same advert again; the box is cleared for the next, unless
+        // somebody has put another in it already.
+        if (_ready && _advert == _read)
+        {
+            _advert = _out = _saved = "";
+            _letter = _worded = null;
+            _ready = false;
+            _action = "Aim my CV at this job";
+            return;
+        }
+
+        _read = _advert;
         _busy = true;
+        _ready = false;
+        _saved = "";
+        _letter = _worded = null;
         _action = "Reading the advert…";
 
         var progress = new Progress<string>(line =>
@@ -83,18 +162,78 @@
 
         try
         {
-            var result = await Tailor.TailorAsync(_advert, progress);
-            _out = result.Text;
-            _action = result.Ok ? "Aim at another job" : "Try again";
+            // SOMETHING TO SEND AT ONCE, by the advert's own words, and the brain's reading of it when that is done.
+            if (await Tailor.FirstLookAsync(_advert, _leaving.Token) is { Ok: true } first)
+            {
+                _out = first.Text;
+                _ready = _reading = true;
+                StateHasChanged();
+            }
+
+            var result = await Tailor.TailorAsync(_advert, progress, _leaving.Token);
+            if (result.Ok || !_ready) _out = result.Text;      // a brain that could not does not take the first look away
+            _ready = result.Ok || _ready;
+            _action = _ready ? "Aim at another job" : "Try again";
+        }
+        catch (OperationCanceledException) when (_leaving.IsCancellationRequested)
+        {
+            // Somebody went elsewhere.
         }
         catch (Exception ex)
         {
-            _out = $"Could not read that advert. {Trouble.Say(ex)}";
-            _action = "Try again";
+            if (!_ready) _out = $"Could not read that advert. {Trouble.Say(ex)}";
+            _action = _ready ? "Aim at another job" : "Try again";
         }
         finally
         {
-            _busy = false;
+            _busy = _reading = false;
         }
+    }
+
+    Task Save() => SaveWith(() => Tailor.SaveAsync());
+
+    Task SendBoth() => SaveWith(() => Tailor.SaveWithLetterAsync(_letter ?? ""));
+
+    async Task SaveWith(Func<Task<string>> save)
+    {
+        if (_saving) return;
+        _saving = true;
+        try { _saved = await save(); }
+        catch (Exception ex) { _saved = $"It could not be saved. {Trouble.Say(ex)}"; }
+        finally { _saving = false; }
+    }
+
+    async Task WriteLetter()
+    {
+        try { _letter = await Tailor.LetterAsync(_leaving.Token); }
+        catch (OperationCanceledException) { return; }
+        catch (Exception ex) { _saved = $"The letter could not be written. {Trouble.Say(ex)}"; }
+    }
+
+    /// <summary>Asks the brain for other words, and offers them; the letter stays as it is until somebody takes them.</summary>
+    async Task WordLetter()
+    {
+        if (_wording || _letter is not { } asked) return;
+        _wording = true;
+        _worded = null;
+        try
+        {
+            var better = await Tailor.WordLetterAsync(asked, _leaving.Token);
+            if (_leaving.IsCancellationRequested) return;
+            if (better is null) _saved = "Circle AI has no better words for it. It is good as it is.";
+            else if (_letter == asked) _worded = better;
+
+            // THEIR CHANGES WIN. Taken after they had gone on editing, the offer would have put the old letter back in new words.
+            else if (_letter is not null) _saved = "You changed the letter meanwhile, so it stays as you have it.";
+        }
+        catch (OperationCanceledException) when (_leaving.IsCancellationRequested) { /* somebody went elsewhere */ }
+        catch (Exception ex) { _saved = Trouble.Say(ex); }
+        finally { _wording = false; }
+    }
+
+    void UseWorded()
+    {
+        _letter = _worded;
+        _worded = null;
     }
 }

@@ -653,9 +653,12 @@ public sealed class ServiceMicrophoneTests
         // who had switched listening off.
         Assert.Contains("MicrophoneAsk.TourFor(", setup, StringComparison.Ordinal);
 
-        // Asked on the person's behalf, quietly, and ONCE IN AN INSTALLATION'S LIFE.
-        var offer = setup.IndexOf("public Task<bool?> OfferMicrophoneAsync(", StringComparison.Ordinal);
-        Assert.True(offer >= 0, "the first-run ask is gone from the head");
+        // Asked on the person's behalf, quietly, and ONCE IN AN INSTALLATION'S LIFE. Async or not: since 2026-12-17 it
+        // waits for the lock's question to be answered before it asks its own, and this looked for the one shape only -
+        // so the ask was there, and the guard said it was gone.
+        var signature = Regex.Match(setup, @"public (?:async )?Task<bool\?> OfferMicrophoneAsync\(");
+        Assert.True(signature.Success, "the first-run ask is gone from the head");
+        var offer = signature.Index;
         var offerBody = setup[offer..setup.IndexOf("\n    }", offer, StringComparison.Ordinal)];
         Assert.Contains("quietly: true", offerBody, StringComparison.Ordinal);
         Assert.Contains("OfferedOnce.Take()", offerBody, StringComparison.Ordinal);

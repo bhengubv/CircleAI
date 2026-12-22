@@ -1,0 +1,39 @@
+@*
+    OTHER WORDS FOR SOMETHING SOMEBODY SAID, FOR THEM TO TAKE OR LEAVE.
+
+    SUGGEST, THEN CONFIRM. The model only proposes; nothing it wrote is on a CV or in a letter until somebody taps "Use this".
+    Their own words stay in sight - the choice is "instead of", never "behind your back". This is the whole reason it is safe
+    to let a model near either of them, so it is one card, here, for both.
+*@
+<div class="offer">
+    <div class="suggestion">
+        <div class="suggestion-label">A clearer way to say it</div>
+        <div class="suggestion-text">@Better</div>
+        @if (!string.IsNullOrWhiteSpace(Said))
+        {
+            <div class="suggestion-note">You said: @Said</div>
+        }
+    </div>
+
+    <div class="choices">
+        <button class="choice" @onclick="OnKeep" disabled="@Busy">Keep mine</button>
+        <button class="choice" @onclick="OnUse" disabled="@Busy">Use this</button>
+    </div>
+</div>
+
+@code {
+    /// <summary>The model's wording.</summary>
+    [Parameter, EditorRequired] public string Better { get; set; } = "";
+
+    /// <summary>What they said, shown under it; left out where it is on the screen already.</summary>
+    [Parameter] public string? Said { get; set; }
+
+    /// <summary>They keep their own words.</summary>
+    [Parameter] public EventCallback OnKeep { get; set; }
+
+    /// <summary>They take these.</summary>
+    [Parameter] public EventCallback OnUse { get; set; }
+
+    /// <summary>Neither can be pressed just now.</summary>
+    [Parameter] public bool Busy { get; set; }
+}

@@ -57,6 +57,7 @@ builder.Services.AddSingleton<ISettings, BrowserSettings>();
 builder.Services.AddSingleton<ISetup, BrowserSetup>();
 builder.Services.AddSingleton<IConversation, BrowserConversation>();
 builder.Services.AddSingleton<IProfile, BrowserProfile>();
+builder.Services.AddForgetMe();
 
 // SETTINGS INJECTS THIS AND THIS HEAD NEVER REGISTERED IT, so opening Settings
 // on the server head threw rather than rendered. The browser cannot hold a

@@ -41,9 +41,24 @@ namespace CircleAI.Samples.App.Services;
 /// <param name="memory">The person's memory, which is the service's.</param>
 /// <param name="spoken">The language the person speaks, for what each turn should expect.</param>
 /// <param name="settings">Whether they fixed the answering language.</param>
+/// <param name="microphone">Whether this app may listen - asking Android's own question when nobody has answered it.</param>
 public sealed class ServiceConversation(
-    LinkedBrain brain, IRemembers memory, ISpokenLanguage spoken, ISettings settings) : IConversation
+    LinkedBrain brain, IRemembers memory, ISpokenLanguage spoken, ISettings settings, IMicrophoneAccess microphone) : IConversation
 {
+    /// <summary>Whether this app may listen, asked before anything says it is listening; says so when it may not.</summary>
+    /// <remarks>
+    /// NOBODY ASKED (2026-12-17). The in-process conversation asks before each turn; this one, which took its place, never did.
+    /// A microphone Android has not allowed does not fail - it records nothing - so on a phone the app was new to, every press
+    /// of "Tap and talk" and "Say it" ended in a tenth of a second with "I did not catch that.", as though the person had
+    /// mumbled. It was not seen before because the P30 had said yes months ago. The owner found it on AngelDust, on the CV.
+    /// </remarks>
+    private async Task<bool> MayListenAsync(IProgress<TurnState> updates, CancellationToken ct)
+    {
+        if (await microphone.GrantedAsync(ct).ConfigureAwait(false)) return true;
+        updates.Report(new TurnState(TurnPhase.Idle, Detail: MicrophoneAsk.NotAllowed));
+        return false;
+    }
+
     /// <inheritdoc />
     public Task<BrainState> StateAsync(CancellationToken ct = default) => brain.StateAsync(ct);
 
@@ -66,6 +81,7 @@ public sealed class ServiceConversation(
         // TOLD WHAT TO EXPECT, as the in-process turn is (TurnLanguage.Expect): the language the
         // person fixed, or the one they speak. The service's own guess is a small model's, and it
         // leans English.
+        if (!await MayListenAsync(updates, ct).ConfigureAwait(false)) return;
         var now = await settings.LoadAsync(ct).ConfigureAwait(false);
         var heard = await ListenOnceAsync(updates, ct, TurnLanguage.Expect(now, spoken)).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(heard))
@@ -133,6 +149,7 @@ public sealed class ServiceConversation(
     public async Task<string?> DictateAsync(IProgress<TurnState> updates, CancellationToken ct = default,
                                             string? language = null)
     {
+        if (!await MayListenAsync(updates, ct).ConfigureAwait(false)) return null;
         var heard = await ListenOnceAsync(updates, ct, language).ConfigureAwait(false);
         updates.Report(heard is null
             ? new TurnState(TurnPhase.Idle, Detail: "I did not catch that.")
@@ -161,6 +178,7 @@ public sealed class ServiceConversation(
         var tag = string.IsNullOrWhiteSpace(language) ? spoken.Current : language;
         try
         {
+            if (!await MayListenAsync(updates, ct).ConfigureAwait(false)) return string.Empty;
             await using var mic = new AndroidAudioCapture();
             await using var session = new CircleAI.Voice.SpokenSession(mic, new LinkedTranscriber(brain), tag)
             {

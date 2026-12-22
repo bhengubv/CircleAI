@@ -33,6 +33,21 @@ public class SpokenVocabularyTests
         Assert.Contains("Sipho", primed);
     }
 
+    // A COMMAND IS NOT A MEETING. Primed with the meeting's list of names, "Open my CV" was heard as "Open My Sipho" and "Search
+    // my memory" as "Such, Mai, Nemori." (2026-12-16). What is said to the assistant is primed with what people say to it.
+    [Fact]
+    public void Something_said_to_the_assistant_is_not_primed_as_a_meeting()
+    {
+        var turn = SpokenVocabulary.ForATurn("en-ZA");
+        Assert.NotNull(turn);
+        Assert.DoesNotContain("meeting", turn!, System.StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("search my memory", turn, System.StringComparison.Ordinal);
+        Assert.Contains("rand", turn, System.StringComparison.Ordinal);       // the two things a small model gets wrong, kept
+        Assert.Contains("Thandi", turn, System.StringComparison.Ordinal);
+        Assert.Null(SpokenVocabulary.ForATurn("ja"));
+        Assert.Contains("meeting", SpokenVocabulary.For("en")!, System.StringComparison.OrdinalIgnoreCase);   // a recording still is
+    }
+
     [Fact]
     public void A_regional_tag_finds_its_language()
     {

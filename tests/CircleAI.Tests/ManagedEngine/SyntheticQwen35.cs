@@ -202,14 +202,17 @@ internal static class SyntheticQwen35
     public const int SpeakingVocabulary = 256 + 16;
 
     private static readonly string[] Markers =
-        ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", .. Enumerable.Range(0, 11).Select(i => $"<|unused_{i}|>")];
+        ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", .. Enumerable.Range(0, 10).Select(i => $"<|unused_{i}|>"), "<|image_pad|>"];
 
     private static string[] SpokenTokens() =>
         [.. Enumerable.Range(0, 256).Select(b => CircleAI.Inference.Managed.Text.ByteLevel.Symbol((byte)b).ToString()), .. Markers];
 
-    // ChatML, as the fleet's templates write a plain turn.
+    // ChatML, as the fleet's templates write a plain turn - and one with a picture, whose content is a list: the picture, then the words.
     private const string ChatMl =
-        "{%- for message in messages %}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>' + '\\n' }}{%- endfor %}" +
+        "{%- for message in messages %}{{- '<|im_start|>' + message.role + '\\n' }}" +
+        "{%- if message.content is string %}{{- message.content }}" +
+        "{%- else %}{%- for part in message.content %}{%- if part.type == 'image' %}{{- '<|image_pad|>' }}{%- else %}{{- part.text }}{%- endif %}{%- endfor %}{%- endif %}" +
+        "{{- '<|im_end|>' + '\\n' }}{%- endfor %}" +
         "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}";
 
     /// <summary>The output head of a synthetic model.</summary>

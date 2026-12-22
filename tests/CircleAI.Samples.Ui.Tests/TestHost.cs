@@ -60,6 +60,12 @@ internal sealed class FakeCareer : ICareerInterview
     public Task<CareerStep> StepAsync(CancellationToken ct = default)
         => Task.FromResult(new CareerStep("What do you do?", "so it can help", false, false));
     public Task AnswerAsync(string text, CancellationToken ct = default) { Stored = text; return Task.CompletedTask; }
+    public Task<KeptAnswer?> KeepAsync(string text, CancellationToken ct = default)
+    {
+        Stored = text;
+        return Task.FromResult<KeptAnswer?>(new KeptAnswer("What do you do?", text, "Headline"));
+    }
+    public Task RewordAsync(KeptAnswer kept, string better, CancellationToken ct = default) { Stored = better; return Task.CompletedTask; }
     public Task<IReadOnlyList<CvLine>> PreviewAsync(CancellationToken ct = default)
         => Task.FromResult<IReadOnlyList<CvLine>>([]);
     public Task<string> ProgressAsync(CancellationToken ct = default) => Task.FromResult("");
@@ -182,6 +188,7 @@ internal static class TestHost
         s.AddSingleton<IJobSpecTailor>(new FakeTailor());
         s.AddSingleton<ICareerArticulator>(new FakeArticulator());
         s.AddSingleton<IProfile>(new FakeProfile());
+        s.AddForgetMe();
         s.AddSingleton<IDeviceFacts>(new FakeDeviceFacts());
         s.AddSingleton<IWakePhrases>(new FakeWakePhrases());
         s.AddSingleton<IWakeWord>(new FakeWakeWord());

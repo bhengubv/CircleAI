@@ -368,6 +368,20 @@ public sealed class LinkRecordingJobs
         }
     }
 
+    /// <summary>Stops what is being written down and forgets every recording's words held here.</summary>
+    public void ForgetEverything()
+    {
+        lock (_gate)
+        {
+            foreach (var job in _jobs.Values)
+            {
+                job.Result = null;
+                try { job.Stop.Cancel(); } catch (ObjectDisposedException) { }
+            }
+            _jobs.Clear();
+        }
+    }
+
     private async Task RunAsync(Job job, Func<IProgress<double>, CancellationToken, Task<TranscriptionResult?>> work)
     {
         try

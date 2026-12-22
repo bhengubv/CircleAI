@@ -120,6 +120,18 @@ public sealed record ProfileCertification(
 /// </remarks>
 public sealed record ProfileLanguage(string Name, string? Level = null, long Id = 0);
 
+/// <summary>Somebody an employer can ask about the person.</summary>
+/// <param name="Name">"Thandi Mokoena".</param>
+/// <param name="Relation">"Manager at Bluegum Distributors", as the person put it.</param>
+/// <param name="Phone">The number to call them on.</param>
+/// <param name="Email">Optional.</param>
+/// <param name="Id">Its row in the store.</param>
+/// <remarks>
+/// SOMEBODY ELSE'S NAME AND NUMBER, which is why the question that asks for it says to ask them first, and why, like all of
+/// this, it never leaves the phone except on a CV its owner sends.
+/// </remarks>
+public sealed record ProfileReference(string Name, string? Relation = null, string? Phone = null, string? Email = null, long Id = 0);
+
 /// <summary>Everything known about somebody, at one moment.</summary>
 public sealed record CareerProfile(
     ProfileIdentity                     Identity,
@@ -129,6 +141,12 @@ public sealed record CareerProfile(
     IReadOnlyList<ProfileCertification> Certifications,
     IReadOnlyList<ProfileLanguage>      Languages)
 {
+    /// <summary>People an employer can ask.</summary>
+    public IReadOnlyList<ProfileReference> References { get; init; } = Array.Empty<ProfileReference>();
+
+    /// <summary>What somebody was asked and has none of, so that it is asked once and never held against them.</summary>
+    public IReadOnlySet<string> Passed { get; init; } = new HashSet<string>();
+
     /// <summary>An empty profile, before anybody has answered anything.</summary>
     public static CareerProfile Empty { get; } = new(
         new ProfileIdentity(),
@@ -157,9 +175,12 @@ public sealed record CareerProfile(
         Weigh(!string.IsNullOrWhiteSpace(Identity.Location), 1);
         Weigh(History.Count > 0,        4);
         Weigh(Skills.Count > 0,         2);
-        Weigh(Education.Count > 0,      1);
-        Weigh(Certifications.Count > 0, 1);
-        Weigh(Languages.Count > 0,      1);
+
+        // HAVING NO CERTIFICATE IS NOT A GAP. Somebody who was asked and has none could never reach 100%.
+        Weigh(Education.Count > 0      || Passed.Contains(nameof(ProfileField.Education)),     1);
+        Weigh(Certifications.Count > 0 || Passed.Contains(nameof(ProfileField.Certification)), 1);
+        Weigh(Languages.Count > 0      || Passed.Contains(nameof(ProfileField.Languages)),     1);
+        Weigh(References.Count > 0     || Passed.Contains(nameof(ProfileField.Reference)),     1);
 
         return total <= 0 ? 0 : score / total;
     }

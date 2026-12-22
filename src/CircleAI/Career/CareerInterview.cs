@@ -40,6 +40,16 @@ public enum ProfileField
     FullName, Phone, Headline, Location,
     WorkRole, WorkOrganisation, WorkWhen, WorkDid,
     Skills, Education, Certification, Languages, Summary,
+    Email,
+
+    /// <summary>The job before the ones already told.</summary>
+    WorkBefore,
+
+    /// <summary>Somebody an employer can ask about the person.</summary>
+    Reference,
+
+    /// <summary>One more of them.</summary>
+    AnotherReference,
 }
 
 /// <summary>One thing to ask.</summary>
@@ -55,7 +65,11 @@ public enum ProfileField
 /// </param>
 /// <param name="Seconds">Rough time to answer, for fitting the script to the wait.</param>
 public sealed record InterviewQuestion(
-    ProfileField Field, string Ask, string Why, bool Verify = false, int Seconds = 30);
+    ProfileField Field, string Ask, string Why, bool Verify = false, int Seconds = 30)
+{
+    /// <summary>Whether it takes more than a line to answer, so the box for it has room to read what was written.</summary>
+    public bool Long => Field is ProfileField.WorkDid or ProfileField.Skills or ProfileField.Summary;
+}
 
 /// <summary>The script, and where somebody has got to in it.</summary>
 public static class CareerInterview
@@ -71,6 +85,11 @@ public static class CareerInterview
         new InterviewQuestion(ProfileField.Phone,
             "What number should an employer call?",
             "Without this nobody can offer you the job.",
+            Verify: true, Seconds: 25),
+
+        new InterviewQuestion(ProfileField.Email,
+            "What is your email address? Say skip if you have none.",
+            "Most employers answer by email, and many adverts only take a CV that way.",
             Verify: true, Seconds: 25),
 
         new InterviewQuestion(ProfileField.Headline,
@@ -104,6 +123,13 @@ public static class CareerInterview
             "This is the part that gets read. What you did beats what you were called.",
             Seconds: 70),
 
+        // ASKED AFTER EVERY JOB UNTIL THERE ARE NO MORE (2026-12-17). It asked about one job and never about another, so
+        // somebody with four years as a manager had a CV that began the day they became one.
+        new InterviewQuestion(ProfileField.WorkBefore,
+            "What did you do before that? Say no if that is all.",
+            "An employer reads your last two or three jobs, and how you moved up.",
+            Seconds: 40),
+
         new InterviewQuestion(ProfileField.Skills,
             "What are you good at? Machines, tools, systems, dealing with people.",
             "These are what a job advert matches against.",
@@ -124,6 +150,16 @@ public static class CareerInterview
             "In this country that is a qualification, not a detail.",
             Seconds: 30),
 
+        new InterviewQuestion(ProfileField.Reference,
+            "Who can an employer ask about you? Their name, how they know you, and their number.",
+            "Somebody you worked for counts most. Ask them before you give their number. Say skip if you have nobody yet.",
+            Verify: true, Seconds: 40),
+
+        new InterviewQuestion(ProfileField.AnotherReference,
+            "Is there somebody else they can ask? Say no if that is all.",
+            "Two people is what most employers want, and three is plenty.",
+            Verify: true, Seconds: 30),
+
         new InterviewQuestion(ProfileField.Summary,
             "Anything else an employer should know about you?",
             "One or two sentences in your own words.",
@@ -134,6 +170,12 @@ public static class CareerInterview
     public static TimeSpan Length =>
         TimeSpan.FromSeconds(Script.Sum(q => q.Seconds));
 
+    /// <summary>How many jobs it asks about. An employer reads three; a CV with ten is put down.</summary>
+    internal const int MostJobs = 5;
+
+    /// <summary>How many people it asks for: an employer calls two.</summary>
+    internal const int MostReferences = 3;
+
     /// <summary>
     /// The next question worth asking, given what is already known.
     /// </summary>
@@ -141,11 +183,63 @@ public static class CareerInterview
     /// Skips what the profile already answers, so the interview is resumable —
     /// somebody who stopped halfway through yesterday is not asked their name
     /// again today. Returns null when there is nothing left worth asking.
+    /// <para>
+    /// AND WHAT WAS PASSED OVER (<see cref="CareerProfile.Passed"/>). "Skip" used to store nothing, so the very question
+    /// that says "Say skip if you worked for yourself" was asked again, for ever. A job is finished before the one before
+    /// it is asked about.
+    /// </para>
     /// </remarks>
     public static InterviewQuestion? Next(CareerProfile profile)
     {
         ArgumentNullException.ThrowIfNull(profile);
-        return Script.FirstOrDefault(q => !Answered(profile, q.Field));
+        var job = Unfinished(profile);
+        return Script.FirstOrDefault(q => q.Field switch
+        {
+            ProfileField.WorkOrganisation or ProfileField.WorkWhen or ProfileField.WorkDid =>
+                job is not null && Open(profile, job, q.Field),
+            ProfileField.WorkBefore =>
+                profile.History.Count is > 0 and < MostJobs && !profile.Passed.Contains(nameof(ProfileField.WorkBefore)),
+            ProfileField.AnotherReference =>
+                profile.References.Count is > 0 and < MostReferences && !profile.Passed.Contains(nameof(ProfileField.AnotherReference)),
+            _ => !Answered(profile, q.Field) && !profile.Passed.Contains(q.Field.ToString()),
+        });
+    }
+
+    /// <summary>The job that is being told: the newest with something still to ask about it.</summary>
+    internal static ProfileHistory? Unfinished(CareerProfile p) => p.History.FirstOrDefault(h =>
+        Open(p, h, ProfileField.WorkOrganisation) || Open(p, h, ProfileField.WorkWhen) || Open(p, h, ProfileField.WorkDid));
+
+    private static bool Open(CareerProfile p, ProfileHistory h, ProfileField part) => !p.Passed.Contains(Key(part, h)) && part switch
+    {
+        ProfileField.WorkOrganisation => h.Organisation is null,
+        ProfileField.WorkWhen         => h.Start is null && h.End is null,
+        _                             => (h.Achievements?.Count ?? 0) == 0,
+    };
+
+    /// <summary>The name a passed-over question is remembered by; a job's question carries which job.</summary>
+    internal static string Key(ProfileField field, ProfileHistory? job) => job is null ? field.ToString() : $"{field}:{job.Id}";
+
+    /// <summary>
+    /// The question that adds one more to a section, whether or not it was answered or passed over before:
+    /// "history", "skill", "education", "certification", "language", "referee". Null for any other name.
+    /// </summary>
+    public static InterviewQuestion? About(string? section, CareerProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        InterviewQuestion Asked(ProfileField f) => Script.First(q => q.Field == f);
+        return section switch
+        {
+            "history" => profile.History.Count == 0
+                ? Asked(ProfileField.WorkRole)
+                : new InterviewQuestion(ProfileField.WorkRole, "What other work have you done?",
+                    "Each job gets its own place on your CV, the newest first."),
+            "skill"         => Asked(ProfileField.Skills) with { Ask = "What else are you good at?" },
+            "education"     => Asked(ProfileField.Education),
+            "certification" => Asked(ProfileField.Certification),
+            "language"      => Asked(ProfileField.Languages),
+            "referee"       => Asked(ProfileField.Reference),
+            _ => null,
+        };
     }
 
     /// <summary>Whether the profile already holds an answer for this field.</summary>
@@ -156,6 +250,10 @@ public static class CareerInterview
         ProfileField.Headline  => !string.IsNullOrWhiteSpace(p.Identity.Headline),
         ProfileField.Location  => !string.IsNullOrWhiteSpace(p.Identity.Location),
         ProfileField.Summary   => !string.IsNullOrWhiteSpace(p.Identity.Summary),
+        ProfileField.Email     => !string.IsNullOrWhiteSpace(p.Identity.Email),
+        ProfileField.WorkBefore => p.History.Count > 1,
+        ProfileField.Reference  => p.References.Count > 0,
+        ProfileField.AnotherReference => p.References.Count > 1,
 
         // The work questions are answered as a group: once there is a job with
         // something in it, the script moves on rather than interrogating one
@@ -180,13 +278,19 @@ public static class CareerInterview
     /// answer — no certificate, no formal employer, no schooling finished — and a
     /// script that will not accept "no" traps somebody on a question they cannot
     /// answer. Recognised in the languages people actually say it in.
+    /// <para>
+    /// WITH ITS FULL STOP, because dictation writes one after everything: "Skip." was kept as the name of an employer.
+    /// </para>
     /// </remarks>
     public static bool IsDecline(string? answer)
     {
         if (string.IsNullOrWhiteSpace(answer)) return true;
 
-        var a = answer.Trim().ToLowerInvariant();
-        return a is "skip" or "none" or "no" or "nothing" or "next" or "pass"
+        var a = string.Join(' ', answer.ToLowerInvariant().Replace('’', '\'')
+                      .Split([' ', ',', '.', '!', '-', '\t', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries));
+        return a is "" or "skip" or "skip it" or "skip this" or "none" or "no" or "nope" or "nothing" or "nothing else" or "next"
+                 or "pass" or "no thanks" or "no thank you" or "that's all" or "that is all" or "no that's all" or "no that is all"
+                 or "n/a" or "not applicable" or "i don't have one" or "i don't have any" or "nobody" or "no one" or "i have none" or "no i don't"
                  or "cha" or "hayi"          // isiZulu / isiXhosa
                  or "nee"                    // Afrikaans
                  or "aowa" or "tjhe";        // Sesotho / Setswana

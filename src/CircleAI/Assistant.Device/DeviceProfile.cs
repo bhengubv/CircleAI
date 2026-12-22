@@ -14,8 +14,7 @@ namespace CircleAI.Assistant.Device;
 /// <inheritdoc />
 public sealed class DeviceProfile : IProfile
 {
-    private static string StorePath
-        => Path.Combine(AppPaths.Data, "CircleAI", "career.db");
+    private static string StorePath => CareerInterviewHost.StorePath;
 
     private static SqliteCareerStore Store()
     {
@@ -42,6 +41,7 @@ public sealed class DeviceProfile : IProfile
                 new("headline", "What you do", id.Headline ?? "", "Driver, teacher, looking"),
                 new("location", "Where you live", id.Location ?? "", "Your town"),
                 new("phone", "Phone number", id.Phone ?? "", "For documents only"),
+                new("email", "Email", id.Email ?? "", "For documents only"),
                 new("summary", "About you", id.Summary ?? "",
                     "In your own words", Multiline: true),
             };
@@ -96,6 +96,12 @@ public sealed class DeviceProfile : IProfile
             .ToList(),
             "Serving customers in isiZulu or Sesotho is a qualification, not a "
             + "footnote."),
+
+        new("referee", "References", p.References
+            .Select(r => new ProfileEntry(r.Id, r.Name, Join(r.Relation, r.Phone, r.Email)))
+            .ToList(),
+            "Somebody an employer can ask about you. A manager you worked for "
+            + "counts most - ask them before you give their number."),
     ];
 
     /// <summary>The absent thing worth most, in plain words.</summary>
@@ -113,18 +119,18 @@ public sealed class DeviceProfile : IProfile
         if (string.IsNullOrWhiteSpace(id.Headline)) return "Say what you do, in a few words.";
         if (p.Skills.Count == 0) return "Add what you can do.";
         if (string.IsNullOrWhiteSpace(id.Location)) return "Where you live — the town is enough.";
-        if (p.Education.Count == 0) return "Add school or a course.";
-        if (p.Certifications.Count == 0) return "A licence or a certificate, if you have one.";
-        if (p.Languages.Count == 0) return "Add the languages you speak.";
+        // Unless they were asked, and said they have none.
+        if (p.Education.Count == 0 && !p.Passed.Contains(nameof(ProfileField.Education))) return "Add school or a course.";
+        if (p.Certifications.Count == 0 && !p.Passed.Contains(nameof(ProfileField.Certification))) return "A licence or a certificate, if you have one.";
+        if (p.Languages.Count == 0 && !p.Passed.Contains(nameof(ProfileField.Languages))) return "Add the languages you speak.";
+        if (p.References.Count == 0 && !p.Passed.Contains(nameof(ProfileField.Reference))) return "Somebody an employer can ask about you.";
         return "";
     }
 
     /// <summary>Where and when a job was, on one line.</summary>
     private static string Where(ProfileHistory h)
     {
-        var when = h.Start is null && h.End is null
-            ? null
-            : $"{h.Start}{(h.End is null ? " – now" : $" – {h.End}")}".Trim();
+        var when = new Documents.CvExperience(h.Role, "", null, h.Start ?? "", h.End, []).Period;
 
         // "Informal" is recorded because it changes how a CV should be written,
         // not because it counts for less - so it is stated plainly rather than
@@ -149,6 +155,7 @@ public sealed class DeviceProfile : IProfile
                 "headline" => id with { Headline = value },
                 "location" => id with { Location = value },
                 "phone" => id with { Phone = value },
+                "email" => id with { Email = value },
                 "summary" => id with { Summary = value },
                 _ => id,
             });
@@ -173,8 +180,12 @@ public sealed class DeviceProfile : IProfile
         {
             // The whole database, not the identity row. Work history, skills and
             // education are as personal as a name, and a "forget me" that leaves
-            // somebody's employment record behind is not one.
-            try { if (File.Exists(StorePath)) File.Delete(StorePath); }
-            catch { /* a file that will not delete is not worth a crash */ }
+            // somebody's employment record behind is not one. With the journals
+            // SQLite keeps beside it, and every CV made from it - a name, a phone
+            // number and a history in one file (CareerInterviewHost.SaveAsync).
+            // WHAT WILL NOT GO IS FOUND BY LOOKING AGAIN: ForgetMe reads the
+            // profile once more before anybody is told it is gone.
+            Erase.File(StorePath);
+            Erase.Files(CvFile.Folder, CvFile.IsOne);
         }, ct);
 }

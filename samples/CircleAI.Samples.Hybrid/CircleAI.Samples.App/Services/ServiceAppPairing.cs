@@ -10,6 +10,7 @@
 
 using CircleAI.Assistant;
 using CircleAI.Client;
+using CircleAI.Linking;
 
 namespace CircleAI.Samples.App.Services;
 
@@ -79,6 +80,42 @@ public sealed class ServiceAppPairing : IAppPairing
         return false;
 #endif
     }
+
+#if ANDROID
+    // FOUND AND FETCHED IN THE LIBRARY (ServiceRelease, ServiceArrival). What is here is the folder, and handing the file to
+    // Android: through this app's own FileProvider, because a path in its private storage is one no other app may open, and
+    // from the screen the person is on, so that the installer opens over it and comes back to it.
+    private readonly ServiceArrival _arrival = new(new ServiceRelease(), Path.Combine(FileSystem.CacheDirectory, "service"), apk =>
+    {
+        if (!ServicePairing.IsOurs(Context, apk)) return InstallStep.NotOurs;
+        var uri = AndroidX.Core.Content.FileProvider.GetUriForFile(Context, Context.PackageName + ".fileProvider", new Java.IO.File(apk));
+        var screen = Platform.CurrentActivity;
+        var from = screen ?? Context;
+        from.StartActivity(ServicePairing.InstallIntent(from, uri!));
+        if (screen is not null) _ = ServicePairing.ComeBackAsync(screen, TimeSpan.FromMinutes(10));
+        return InstallStep.AskingThePhone;
+    });
+
+    /// <inheritdoc />
+    public Task<ServiceOffer?> FindServiceAsync(CancellationToken ct = default)
+    {
+        var abis = global::Android.OS.Build.SupportedAbis ?? [];
+        var wide = abis.Contains("arm64-v8a");
+        return wide || abis.Contains("armeabi-v7a")
+            ? _arrival.FindAsync(wide, ct)
+            : Task.FromResult<ServiceOffer?>(null);   // neither installer runs here: an emulator on a PC's processor
+    }
+
+    /// <inheritdoc />
+    public bool Installing => _arrival.Running;
+
+    /// <inheritdoc />
+    public Task<InstallStep> InstallServiceAsync(IProgress<double>? progress = null, CancellationToken ct = default) =>
+        _arrival.RunAsync(progress, ct);
+
+    /// <inheritdoc />
+    public void StopInstalling() => _arrival.Stop();
+#endif
 
     /// <inheritdoc />
     public bool OpenInstallPermission()

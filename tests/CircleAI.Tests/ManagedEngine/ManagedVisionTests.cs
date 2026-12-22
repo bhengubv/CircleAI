@@ -25,6 +25,7 @@ using System.Text.Json;
 using CircleAI.Inference;
 using CircleAI.Inference.Managed;
 using CircleAI.Inference.Managed.Gguf;
+using CircleAI.Inference.Managed.Kernels;
 using CircleAI.Inference.Managed.Model;
 using CircleAI.Inference.Managed.Runtime;
 using CircleAI.Inference.Managed.Vision;
@@ -99,8 +100,10 @@ public sealed class ManagedVisionTests(VisionGeneratorFixture fixture, ITestOutp
 
     // ---- the tower ----
 
-    [Fact]
-    public void The_tower_makes_the_forks_tokens_from_the_same_picture()
+    [Theory]
+    [InlineData(null)]                   // what this PC runs
+    [InlineData(KernelPath.Vector128)]   // what a phone does
+    public void The_tower_makes_the_forks_tokens_from_the_same_picture(KernelPath? path)
     {
         var towerPath = Bonsai2Model.Tower();
         if (towerPath is null)
@@ -112,7 +115,8 @@ public sealed class ManagedVisionTests(VisionGeneratorFixture fixture, ITestOutp
         using var reference = Load();
         using var file = GgufFile.Open(towerPath);
         using var pool = new WorkerPool(Math.Max(1, Environment.ProcessorCount));
-        var tower = VisionTower.Load(file, pool);
+        var tower = VisionTower.Load(file, pool, path);
+        Assert.Equal(path ?? WeightMatrix.Best, tower.Kernel);
         Assert.Equal((24, 1024, 16, 16, 2048, 48), (tower.Config.Layers, tower.Config.Embedding, tower.Config.Heads, tower.Config.PatchSize, tower.Config.Projection, tower.Config.PositionGrid));
 
         var picture = ImageDecoder.Decode(Shapes());

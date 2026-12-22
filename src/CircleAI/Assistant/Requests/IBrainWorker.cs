@@ -99,7 +99,7 @@ public sealed record BrainChunk(string Text, bool Final = false, TurnTiming? Tim
 /// every two and a half seconds was 48 tokens into a 618-token prompt when the two minutes ran out, working all the while,
 /// and nothing anywhere said how far it had got. Each of these counts now, and says so.
 /// </remarks>
-/// <param name="Phase">What the turn is doing: <see cref="Preparing"/>, <see cref="Reading"/>, <see cref="Thinking"/>, <see cref="Writing"/> or <see cref="Tool"/>.</param>
+/// <param name="Phase">What the turn is doing: <see cref="Preparing"/>, <see cref="Looking"/>, <see cref="Reading"/>, <see cref="Thinking"/>, <see cref="Writing"/> or <see cref="Tool"/>.</param>
 /// <param name="ToRead">The tokens this turn reads - its prompt less what the brain already held; -1 until it is known.</param>
 /// <param name="Read">How many of them it has read.</param>
 /// <param name="Written">The tokens it has written, thought and answer together.</param>
@@ -110,6 +110,13 @@ public sealed record TurnProgress(string Phase, int ToRead = -1, int Read = 0, i
 
     /// <summary>Reading the prompt.</summary>
     public const string Reading = "reading";
+
+    /// <summary>
+    /// Looking at a picture before its tokens are read: <see cref="ToRead"/> and <see cref="Read"/> count the steps of that
+    /// work, not tokens. On the P30 on 2026-12-17 a photo was stopped two minutes in, worked on all along, because nothing
+    /// said it was getting anywhere.
+    /// </summary>
+    public const string Looking = "looking";
 
     /// <summary>Thinking before it answers.</summary>
     public const string Thinking = "thinking";

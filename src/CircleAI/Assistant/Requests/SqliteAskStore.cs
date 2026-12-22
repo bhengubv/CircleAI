@@ -33,7 +33,7 @@ public sealed class SqliteAskStore : IAskStore
     private const string Columns =
         "id, caller_key, client_request_id, session_id, lane, message, question, spoken, agentic, side_effect_free, "
         + "state, seq, text, kind, sentence, needs_permission, model_id, attempts, created_ms, updated_ms, started_ms, finished_ms, "
-        + "t_queue, t_wait, t_enrich, t_prefill, t_ptok, t_decode, t_otok, t_ttft, t_total, t_model, t_kv, t_finish, plain";
+        + "t_queue, t_wait, t_enrich, t_prefill, t_ptok, t_decode, t_otok, t_ttft, t_total, t_model, t_kv, t_finish, plain, work";
 
     /// <summary>Opens (creating when needed) the store at <paramref name="databasePath"/>.</summary>
     public SqliteAskStore(string databasePath)
@@ -54,7 +54,7 @@ public sealed class SqliteAskStore : IAskStore
                  started_ms INTEGER, finished_ms INTEGER,
                  t_queue INTEGER, t_wait INTEGER, t_enrich INTEGER, t_prefill INTEGER, t_ptok INTEGER,
                  t_decode INTEGER, t_otok INTEGER, t_ttft INTEGER, t_total INTEGER, t_model TEXT, t_kv TEXT, t_finish TEXT,
-                 plain INTEGER NOT NULL DEFAULT 0);
+                 plain INTEGER NOT NULL DEFAULT 0, work INTEGER NOT NULL DEFAULT 0);
                CREATE UNIQUE INDEX IF NOT EXISTS ix_asks_rid ON asks(caller_key, client_request_id) WHERE client_request_id IS NOT NULL;
                CREATE INDEX IF NOT EXISTS ix_asks_caller ON asks(caller_key, created_ms);
                CREATE INDEX IF NOT EXISTS ix_asks_state ON asks(state);
@@ -64,6 +64,9 @@ public sealed class SqliteAskStore : IAskStore
         // phone's asks.db outlives an update; a column the reads expect and the file lacks
         // would fail every read of it.
         if (!HasColumn("asks", "plain")) Exec("ALTER TABLE asks ADD COLUMN plain INTEGER NOT NULL DEFAULT 0;");
+
+        // AND ONE FROM BEFORE WORK (AskSubmission.Work) GETS ITS COLUMN, every ask in it a question as it was.
+        if (!HasColumn("asks", "work")) Exec("ALTER TABLE asks ADD COLUMN work INTEGER NOT NULL DEFAULT 0;");
 
         using var max = _db.CreateCommand();
         max.CommandText = "SELECT COALESCE(MAX(seq), 0) FROM asks;";
@@ -181,6 +184,25 @@ public sealed class SqliteAskStore : IAskStore
     }
 
     /// <inheritdoc />
+    public bool ForgetEverything()
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+
+            // AND OUT OF THE FILE. A deleted row's words stay in the pages it leaves behind, and in the journal beside the
+            // database, until both are written again.
+            Exec("PRAGMA secure_delete = ON; DELETE FROM asks;");
+            Exec("VACUUM;");
+            Exec("PRAGMA wal_checkpoint(TRUNCATE);");
+
+            using var left = _db.CreateCommand();
+            left.CommandText = "SELECT COUNT(*) FROM asks;";
+            return Convert.ToInt64(left.ExecuteScalar(), CultureInfo.InvariantCulture) == 0;
+        }
+    }
+
+    /// <inheritdoc />
     public void Dispose()
     {
         lock (_gate)
@@ -237,6 +259,7 @@ public sealed class SqliteAskStore : IAskStore
         P("t_ptok", t?.PromptTokens); P("t_decode", t?.DecodeMs); P("t_otok", t?.OutputTokens); P("t_ttft", t?.TtftMs);
         P("t_total", t?.TotalMs); P("t_model", t?.ModelId); P("t_kv", t?.KvPath); P("t_finish", t?.Finish);
         P("plain", r.Plain ? 1 : 0);
+        P("work", r.Work ? 1 : 0);
         cmd.ExecuteNonQuery();
     }
 
@@ -289,6 +312,7 @@ public sealed class SqliteAskStore : IAskStore
             StartedAt: T(r, 20), FinishedAt: T(r, 21), Timing: timing)
         {
             Plain = !r.IsDBNull(34) && r.GetInt32(34) != 0,
+            Work = !r.IsDBNull(35) && r.GetInt32(35) != 0,
         };
     }
 }

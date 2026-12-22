@@ -3,9 +3,11 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
              xmlns:shared="clr-namespace:CircleAI.Samples.Shared;assembly=CircleAI.Samples.Shared"
              x:Class="CircleAI.Samples.App.MainPage"
+             SafeAreaEdges="None,None,None,SoftInput"
              BackgroundColor="{StaticResource PageBackgroundColor}">
 
-    <!-- The shared Routes component: the same router the web heads mount. -->
+    <!-- The shared Routes component: the same router the web heads mount. It clears the bars itself (env(safe-area-inset-*)), and
+         the page only gives way to the keyboard: left, top, right, bottom. -->
     <BlazorWebView x:Name="blazorWebView" HostPage="wwwroot/index.html">
         <BlazorWebView.RootComponents>
             <RootComponent Selector="#app" ComponentType="{x:Type shared:Routes}" />

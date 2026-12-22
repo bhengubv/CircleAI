@@ -29,11 +29,14 @@
 // is not an error - it is the honest default.
 
 using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace CircleAI.Career;
 
 /// <summary>Proposes a CV-ready wording of a spoken answer, for the person to confirm.</summary>
-public static class SkillArticulation
+public static partial class SkillArticulation
 {
     /// <summary>Whether this field is one where wording - not fact - is the work.</summary>
     /// <remarks>
@@ -80,6 +83,7 @@ public static class SkillArticulation
             "\n" +
             "Rules:\n" +
             "- Use only what they said. Do not add skills, jobs, places, numbers or results they did not mention.\n" +
+            "- Keep every number exactly as they said it.\n" +
             "- Keep it plain. No long words they would not use in an interview.\n" +
             "- Write in the same language they used.\n" +
             "- Answer with the rewritten version only. No preamble, no quotes, no explanation.\n" +
@@ -114,9 +118,33 @@ public static class SkillArticulation
         var ceiling = Math.Max(240, raw.Length * 4);
         if (s.Length > ceiling) return null;
 
-        // Nothing gained is not worth a tap.
-        if (string.Equals(s, raw, StringComparison.OrdinalIgnoreCase)) return null;
+        // Nothing gained is not worth a tap: the same words with a "the" less, or another comma, are the same words.
+        if (SameWords(s, raw)) return null;
+
+        // THE SAME FIGURES, ALL OF THEM AND NO OTHERS (2026-12-17). "Cut losses from R1,200,000 to R480,000" is the line that
+        // gets a manager the interview, and the one they are asked to prove there. A wording that loses a figure is worse than
+        // what they said, and one that brings a new figure is a lie with their name on it.
+        if (!SameFigures(s, raw)) return null;
 
         return s;
     }
+
+    /// <summary>Whether two texts hold the same figures, all of them and no others.</summary>
+    internal static bool SameFigures(string a, string b) => Figures(a).SetEquals(Figures(b));
+
+    /// <summary>Whether two texts are the same words, give or take a "the" and the commas.</summary>
+    internal static bool SameWords(string a, string b) => Words(a).SequenceEqual(Words(b));
+
+    private static IEnumerable<string> Words(string text) =>
+        Word().Matches(text.ToLowerInvariant()).Select(m => m.Value).Where(w => w is not ("the" or "a" or "an"));
+
+    [GeneratedRegex(@"[\p{L}\p{N}]+")]
+    private static partial Regex Word();
+
+    private static HashSet<string> Figures(string text) =>
+        Figure().Matches(text).Select(m => string.Concat(m.Value.Where(char.IsDigit))).ToHashSet();
+
+    // 12, 1.2, 1,200,000 and 1 200 000: one figure each, however it is spaced.
+    [GeneratedRegex(@"\d+(?:[.,\s]\d{3})*(?:[.,]\d+)?")]
+    private static partial Regex Figure();
 }

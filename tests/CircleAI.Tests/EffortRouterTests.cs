@@ -55,6 +55,8 @@ public sealed class EffortRouterTests : IDisposable
     [InlineData("Hello")]
     [InlineData("Set a timer for five minutes")]
     [InlineData("What is the capital of Kenya?")]
+    [InlineData("Help me plan meals")]                             // a tile's words: nothing to plan with yet
+    [InlineData("How do you say good morning in French?")]         // asks for words, not for reasoning
     public void A_fact_a_greeting_or_an_instruction_is_quick(string question) =>
         Assert.Equal(TurnWeight.Quick, EffortRouter.Weigh(question));
 
@@ -63,6 +65,8 @@ public sealed class EffortRouterTests : IDisposable
     [InlineData("Explain how a vaccine trains the body")]
     [InlineData("Solve 3x + 5 = 20")]                              // the concierge's own reasoning cue
     [InlineData("Compare renting with buying a house")]
+    [InlineData("Plan a three-day trip to Durban for a family of four")]
+    [InlineData("How do you say good morning in French, and why is it one word?")]
     [InlineData("Is it going to rain? Should I take the bus?")]   // two questions at once
     public void A_why_a_problem_or_a_comparison_is_hard(string question) =>
         Assert.Equal(TurnWeight.Hard, EffortRouter.Weigh(question));

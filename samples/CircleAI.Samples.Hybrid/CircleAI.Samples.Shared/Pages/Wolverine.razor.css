@@ -39,6 +39,7 @@
 }
 
 .pill {
+    flex: none;            /* a tab's long name gives way to its count, never the other way round */
     min-width: 1.15rem;
     padding: 0 0.35rem;
     border-radius: 999px;

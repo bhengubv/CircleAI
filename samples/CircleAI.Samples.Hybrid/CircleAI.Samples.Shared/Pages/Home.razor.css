@@ -35,16 +35,17 @@
 }
 
 /*
-    MarkView at 200dp square, top margin 40, centred.
-
-    Fixed at 200 rather than a viewport fraction, because that is what the phone
-    screen does. min() with the available width keeps it whole on a 344px device
-    without changing it anywhere else.
+    THE CIRCLE IS THE CENTREPIECE, SIZED BY THE SCREEN (2026-12-18). The owner: "We are audiofirst so the audiogram is
+    the centre piece and therefore cannot be small". It was a fixed 200 points, taken from the old native screen: 508
+    pixels on AngelDust (47% of its width) and 581 on the P30 (54%) - smaller on the one whose screen is set to fewer
+    pixels a point, and small on both. Now four fifths of the width on every phone (864 pixels on both), and never
+    more than two fifths of the height, so a short or turned screen keeps the words under it. A size of its own: it
+    does not change with the text beneath it. Less margin above, because the spacer above it gives what room is left.
 */
 .hero {
-    width: min(200px, 62vw);
+    width: min(80vw, 40vh);
     aspect-ratio: 1;
-    margin-top: 40px;
+    margin-top: 16px;
     padding: 0;
     background: none;
     border: 0;

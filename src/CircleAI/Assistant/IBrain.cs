@@ -65,6 +65,24 @@ public interface IBrain
     Task<string> AskAsync(string prompt, string? question, Action<string>? token = null, CancellationToken ct = default)
         => AskAsync(prompt, token, ct);
 
+    /// <summary>
+    /// A piece of work with words that this app needs done - a line worded better, a choice from a list - and that is no part
+    /// of the conversation. Throws when it could not be done.
+    /// </summary>
+    /// <param name="prompt">The whole request, as the model reads it.</param>
+    /// <param name="about">What it is about, in a few words, for how hard it is to be judged by. Never shown to anybody.</param>
+    /// <param name="ct">Takes it back.</param>
+    /// <remarks>
+    /// NOBODY SAID IT, SO IT IS NOT IN THE CHAT (2026-12-17). The CV's requests went the way a typed question goes: in the same
+    /// conversation, and remembered as something the person was still owed an answer to. On AngelDust the next thing the chat
+    /// showed was "You help someone put THEIR OWN words onto a CV. Rules: ...", in the person's own bubble. And a refusal is
+    /// thrown, not returned: "CircleAI could not answer." is not a clearer way to say what somebody did for a living.
+    /// <para>
+    /// A DEFAULT that asks as any question is asked, for a head with no conversation to keep it out of, and every test fake.
+    /// </para>
+    /// </remarks>
+    Task<string> WorkAsync(string prompt, string about, CancellationToken ct = default) => AskAsync(prompt, about, token: null, ct);
+
     /// <summary>Answer a question about an image.</summary>
     /// <remarks>
     /// Its own method rather than a flag on <see cref="AskAsync(string, Action{string}?, CancellationToken)"/>, because

@@ -73,6 +73,13 @@ public enum FailureKind
     /// which is the one thing the fault exists to prove.
     /// </remarks>
     FaultInjected = 12,
+
+    /// <summary>The picture model here could not read the picture it was given. Asking again changes nothing.</summary>
+    /// <remarks>
+    /// IT WAS A <see cref="ManagedError"/>, and the person was told "Could you ask me again?" On 2026-12-16 the owner did,
+    /// three times, on a P30 whose picture model fails every picture (OPEN-GAPS E32).
+    /// </remarks>
+    PictureNotRead = 13,
 }
 
 /// <summary>Which part of the work was running when it stopped.</summary>
@@ -186,11 +193,20 @@ public static class FailurePolicy
     /// waiting longer than the last - so a model that crashes every time costs the phone a load an hour at most, and
     /// one that crashed for a reason that has gone is back.
     /// </para>
+    /// <para>
+    /// AND A LOAD OUR OWN WATCHDOG ENDED (the owner, 2026-12-22: "housekeeping should be doing its job - the full phone means
+    /// it has been failing", then "Yes, fix it" to stopping the 27B being loaded again and again). On the P30 the 27B, the
+    /// deep slot's brain, was ended by the watchdog inside its load ("killed-by-watchdog") and loaded again by the supervisor's
+    /// own back-off - five seconds, then at most five minutes - load after load, day and night; the phone read a load average
+    /// of 43.8 that night. A load that ran out of time on a phone runs out again on the same phone, so it waits like any
+    /// setback, up to an hour. It is still never held against the model and never refuses it, and a clean load clears the count.
+    /// </para>
     /// </remarks>
     public static bool HoldsOff(FailureKind kind, WorkPhase phase) => kind switch
     {
         FailureKind.Unknown or FailureKind.OutOfMemory => phase is WorkPhase.Load or WorkPhase.Warm,
         FailureKind.NativeWorkerCrashed => phase is WorkPhase.Load or WorkPhase.Warm or WorkPhase.Prefill or WorkPhase.Decode,
+        FailureKind.TimedOut => phase is WorkPhase.Load or WorkPhase.Warm,
         _ => false,
     };
 

@@ -25,6 +25,25 @@ using System.Threading.Tasks;
 
 namespace CircleAI.Assistant;
 
+/// <summary>How a draft is asked for.</summary>
+public static class Drafting
+{
+    /// <summary>What the brain is asked for, so that it writes the thing and does not talk about it.</summary>
+    /// <param name="instruction">What to draft, in the person's own words.</param>
+    /// <remarks>
+    /// THE BUTTON KNOWS A DOCUMENT IS WANTED; THE BRAIN WAS NOT TOLD. Given only what was typed, the 2B on the P30 on
+    /// 2026-12-16 answered "A short letter to my landlord about a broken tap" with an offer to help with one, and on a PC
+    /// "letter to the school, my son is sick tomorrow" with "I am an AI assistant and cannot send letters": five of eight
+    /// everyday requests were not written. With this after them, all eight were, sixteen times out of sixteen. Put in front
+    /// it wrote worse letters, and asked to leave blanks it wrote "[Blank]".
+    /// </remarks>
+    public static string WrittenOut(string instruction)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(instruction);
+        return $"{instruction.Trim()}\n\nWrite it out in full now. Reply with the finished text only.";
+    }
+}
+
 /// <summary>Asks the DEEP brain for a deliverable, beside the live floor conversation.</summary>
 /// <remarks>
 /// OPTIONAL ON A HEAD, on purpose. A browser has no second slot and registers no

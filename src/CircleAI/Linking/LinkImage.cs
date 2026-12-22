@@ -210,6 +210,9 @@ public sealed class LinkImageStore
         }
     }
 
+    /// <summary>Removes every picture held, whole or half written. True when none is left.</summary>
+    public bool ForgetEverything() => CircleAI.Assistant.Erase.Files(_directory);
+
     /// <summary>Removes pictures older than <paramref name="age"/>; returns how many went.</summary>
     public int Sweep(TimeSpan age)
     {

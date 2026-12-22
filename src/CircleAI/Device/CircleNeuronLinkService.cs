@@ -71,6 +71,15 @@ public sealed class CircleNeuronLinkService : Service
     /// </summary>
     public static IMemoryService? Memory { get; set; }
 
+    /// <summary>
+    /// Empties every place the service holds something about the person, for the forget verb; what could not be emptied comes
+    /// back by name. Set by the host, which knows its own places; null answers "forgetting not available".
+    /// </summary>
+    public static Func<Task<IReadOnlyList<string>>>? Forgetting { get; set; }
+
+    /// <summary>Forgets the words of every recording an app has sent to be written down.</summary>
+    public static void ForgetRecordings() => Recordings.ForgetEverything();
+
     // What decides whether something a person said long ago still counts, and how many times
     // over the limit a recall looks, for those that do not (LinkVerb.Recall).
     private static readonly AtomLearner Judge = new();
@@ -1207,6 +1216,14 @@ public sealed class CircleNeuronLinkService : Service
                 return LinkRowsReply.Success(Array.Empty<IReadOnlyList<string>>());
             }
 
+            case LinkVerb.Forget:
+            {
+                if (Forgetting is not { } forget) return LinkRowsReply.Failure("forgetting not available");
+                var left = await forget().ConfigureAwait(false);
+                Log.Info(Tag, left.Count == 0 ? "forget: nothing is left" : $"forget: still held: {string.Join(", ", left)}");
+                return LinkRowsReply.Success(left.Select(l => (IReadOnlyList<string>)new[] { l }).ToList());
+            }
+
             case LinkVerb.Embed:
             {
                 if (string.IsNullOrWhiteSpace(req.Text)) return LinkRowsReply.Failure("nothing to embed");
@@ -1719,7 +1736,8 @@ public sealed class CircleNeuronLinkService : Service
                     Question: req.Arg(LinkAskRows.ArgQuestion),
                     Spoken: req.Arg(LinkAskRows.ArgSpoken) == "1",
                     Agentic: req.Arg(LinkAskRows.ArgAgentic) == "1",
-                    SideEffectFree: req.Arg(LinkAskRows.ArgSideEffectFree) != "0"));
+                    SideEffectFree: req.Arg(LinkAskRows.ArgSideEffectFree) != "0",
+                    Work: req.Arg(LinkAskRows.ArgWork) == "1"));
 
                 if (!admission.Accepted || admission.Record is null)
                     return LinkRowsReply.Failure(admission.Refusal ?? CircleAI.Assistant.Requests.AskSentences.Busy);

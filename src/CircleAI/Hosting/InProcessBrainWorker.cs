@@ -515,6 +515,7 @@ public sealed class InProcessBrainWorker : IBrainWorker
             OperationCanceledException => F(FailureKind.Cancelled, Certainty.Certain, "the work was cancelled"),
             TimeoutException => F(FailureKind.TimedOut, Certainty.Certain, "the work ran out of time"),
             OutOfMemoryException => F(FailureKind.OutOfMemory, Certainty.Certain, "the phone ran out of memory"),
+            PictureNotReadException => F(FailureKind.PictureNotRead, Certainty.Certain, "the picture model here could not read the picture"),
             FileNotFoundException or DirectoryNotFoundException or InvalidDataException
                 => F(FailureKind.ModelFilesDamaged, Certainty.Inferred, "a model file is missing or unreadable"),
             InvalidOperationException when inner.Message.Contains("available RAM", StringComparison.OrdinalIgnoreCase)

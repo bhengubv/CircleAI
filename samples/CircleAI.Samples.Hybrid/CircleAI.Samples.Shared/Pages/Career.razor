@@ -17,6 +17,7 @@
 @inject ISpokenLanguage Spoken
 @inject IConversation Talk
 @inject NavigationManager Nav
+@implements IDisposable
 
 @*
     THE CV HAS ITS OWN LANGUAGE, which is not the app's. Somebody can use the
@@ -39,7 +40,7 @@
     <div class="question">@_step.Question</div>
     <div class="why">@_step.Why</div>
 
-    @if (!_step.Done && _suggestion is null)
+    @if (!_step.Done)
     {
 @*
             @bind:event="oninput", NOT value= with @oninput.
@@ -57,51 +58,57 @@
             @bind owns the element, so the framework does not fight the keystrokes
             it is receiving.
         *@
-        <input class="answer" placeholder="Say it or type it"
-               aria-label="Your answer"
-               @bind="_answer" @bind:event="oninput"
-               @onkeydown="OnKey" />
+        @if (_step.Long)
+        {
+            @* ROOM TO READ WHAT YOU WROTE. "Tell me two or three things" was answered in a box one line high, so a
+               person saw the last six words of what an employer reads first. Enter is a new line here, and each line
+               is a point on the CV. *@
+            <textarea class="answer" rows="5" placeholder="Say it or type it"
+                      aria-label="Your answer"
+                      @bind="_answer" @bind:event="oninput"></textarea>
+        }
+        else
+        {
+            <input class="answer" placeholder="Say it or type it"
+                   aria-label="Your answer"
+                   @bind="_answer" @bind:event="oninput"
+                   @onkeydown="OnKey" />
+        }
     }
 
-    @if (_wording)
-    {
-        <div class="wording">Wording it better…</div>
-    }
+    <div class="buttons">
+        @* Two, side by side and equal. The left is the softer option in both
+           states, so the position keeps its meaning as the screen changes. *@
+        <button class="btn-soft" @onclick="Secondary" disabled="@_busy">
+            @(_step.Done ? "Aim it at a job" : Verify)
+        </button>
+        <button class="btn-primary" @onclick="Primary" disabled="@_busy">
+            @(_step.Done ? "Save my CV" : "Next")
+        </button>
+    </div>
 
-    @if (_suggestion is { Length: > 0 })
+    @* WHERE THE EYES ARE (2026-12-17). It stood under the whole CV: on AngelDust the microphone opened, listened for six
+       seconds and closed again, and nothing in view said that it was the person's turn to speak. *@
+    @if (_saved is { Length: > 0 })
     {
-        @*
-            SUGGEST, THEN CONFIRM. The model only proposes; the person taps "Use
-            this" or "Keep mine", so every word on the CV is one they chose. Their
-            own answer stays visible under it - the choice is "instead of", never
-            "behind your back". This is the whole reason it is safe to let a model
-            near a CV at all.
-        *@
-        <div class="suggestion">
-            <div class="suggestion-label">A clearer way to say it</div>
-            <div class="suggestion-text">@_suggestion</div>
-            <div class="suggestion-note">You said: @_answer</div>
-        </div>
-
-        <div class="buttons">
-            <button class="btn-soft" @onclick="KeepMine" disabled="@_busy">Keep mine</button>
-            <button class="btn-primary" @onclick="UseSuggestion" disabled="@_busy">Use this</button>
-        </div>
-    }
-    else
-    {
-        <div class="buttons">
-            @* Two, side by side and equal. The left is the softer option in both
-               states, so the position keeps its meaning as the screen changes. *@
-            <button class="btn-soft" @onclick="Secondary" disabled="@_busy">
-                @(_step.Done ? "Aim it at a job" : Verify)
-            </button>
-            <button class="btn-primary" @onclick="Primary" disabled="@_busy">
-                @(_step.Done ? "Save my CV" : "Next")
-            </button>
-        </div>
+        <div class="saved" role="status">@_saved</div>
     }
 </div>
+
+@*
+    THE QUESTIONS NEVER WAIT FOR THE BRAIN (2026-12-17). The offer used to stand between an answer and the next question, and
+    on AngelDust one line of a manager's CV was still being "worded better" after five minutes. What somebody says is kept
+    at once, in their words, and the next question is there; a clearer way to say it is offered here when there is one.
+*@
+@if (_offers.TryPeek(out var offer))
+{
+    <ClearerWay Better="@offer.Better" Said="@offer.Kept.Said" Busy="@_busy"
+                OnKeep="() => _offers.TryDequeue(out _)" OnUse="UseSuggestion" />
+}
+else if (_looking)
+{
+    <div class="wording">Looking for a clearer way to say it. You can go on.</div>
+}
 
 <div class="progress">@_progress</div>
 
@@ -134,17 +141,21 @@
             case CvLineKind.Small:
                 <div class="cv-small">@line.Text</div>
                 break;
+            case CvLineKind.Cloud:
+                @* As it is printed: the skills that count most are the largest. *@
+                <div class="cv-cloud">
+                    @foreach (var word in line.Words)
+                    {
+                        <span class="cv-word @Size(word.Weight)">@word.Text</span>
+                    }
+                </div>
+                break;
             default:
                 <div class="cv-body">@line.Text</div>
                 break;
         }
     }
 </div>
-
-@if (_saved is not null)
-{
-    <div class="saved">@_saved</div>
-}
 
 @code {
     const string Service = "cv";
@@ -162,12 +173,15 @@
     string? _saved;
     bool _busy;
 
-    // The model's proposed wording for the current answer, shown for the person to
-    // accept or reject, and whether it is being fetched. Null means no offer on the
-    // table - the honest default when the field is a fact, the model is busy, or it
-    // had nothing better to say than what they already said.
-    string? _suggestion;
-    bool _wording;
+    // What has been kept and may be said more clearly, and what the model has proposed so far - each shown for the person to
+    // accept or reject. No offer is the honest default: the model is busy, or had nothing better to say than they had.
+    readonly Queue<KeptAnswer> _toWord = new();
+    readonly Queue<(KeptAnswer Kept, string Better)> _offers = new();
+    bool _looking;
+    readonly CancellationTokenSource _leaving = new();
+
+    // A brain is not left wording a CV nobody is looking at.
+    public void Dispose() => _leaving.Cancel();
 
     /// <summary>
     /// The script says which answers must be read back before they are kept.
@@ -175,12 +189,19 @@
     /// <remarks>A mis-heard surname is worse than a blank one.</remarks>
     string Verify => _step.Verify ? "Say it (I will check)" : "Say it";
 
+    /// <summary>The style for how large a word of the skills cloud is drawn.</summary>
+    static string Size(int weight) => weight switch { >= 3 => "cv-word-3", 2 => "cv-word-2", _ => "cv-word-1" };
+
     protected override async Task OnInitializedAsync()
     {
         // THE PHONE'S ANSWER, NOT ENGLISH. Somebody writing their CV is
         // writing it in their language until they say otherwise.
         var mine = Spoken.Current;
         _language = await Settings.ServiceSettingAsync(Service, "language", mine) ?? mine;
+
+        // A SECTION SOMEBODY CAME TO ADD TO, from the You screen ("career?about=skill"). Read by hand, the way Chat reads its own.
+        var query = new Uri(Nav.Uri).Query;
+        await Interview.AboutAsync(query.StartsWith("?about=", StringComparison.Ordinal) ? Uri.UnescapeDataString(query[7..]) : null);
         await Refresh();
     }
 
@@ -205,6 +226,7 @@
     async Task Primary()
     {
         if (_busy) return;
+        _saved = null;
 
         if (_step.Done)
         {
@@ -214,62 +236,61 @@
             return;
         }
 
-        var text = _answer;
-
-        // A blank Next re-asks; "skip" and the like pass straight through to the
-        // host, which advances without storing. Neither is worth a wording round,
-        // so the articulator is only asked about a real descriptive answer.
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            await Commit(text);
-            return;
-        }
-
-        // OFFER A SHARPER WORDING FIRST. If the model has one worth showing, the
-        // card turns into "use this, or keep mine?" and nothing is stored until the
-        // person says which. If it has nothing - a fact field, a busy model, the
-        // same words back - we keep theirs and move on, exactly as before.
+        // KEPT AS IT WAS SAID, AND ON TO THE NEXT QUESTION. A blank Next re-asks; "skip" and the like pass straight through to
+        // the host, which advances without storing. What comes back is an answer whose wording is worth helping with.
         _busy = true;
-        _wording = true;
+        KeptAnswer? kept = null;
         try
         {
-            var better = await Articulate.SuggestAsync(text);
-            if (better is { Length: > 0 }
-                && !string.Equals(better.Trim(), text.Trim(), StringComparison.OrdinalIgnoreCase))
-            {
-                _suggestion = better;
-                return;
-            }
+            if (!string.IsNullOrWhiteSpace(_answer)) kept = await Interview.KeepAsync(_answer);
+            _answer = "";
+            await Refresh();
         }
         finally
         {
-            _wording = false;
             _busy = false;
         }
 
-        await Commit(text);
+        if (kept is null) return;
+        _toWord.Enqueue(kept);
+        if (!_looking) _ = LookForWordsAsync();
     }
 
-    /// <summary>Take the model's wording.</summary>
-    Task UseSuggestion() => Commit(_suggestion ?? _answer);
-
-    /// <summary>Keep the person's own words.</summary>
-    Task KeepMine() => Commit(_answer);
-
-    /// <summary>
-    /// Stores an answer, clears the box and any offer, and asks the next question.
-    /// </summary>
-    async Task Commit(string text)
+    /// <summary>Asks for a clearer wording of each kept answer, one at a time, while the interview goes on.</summary>
+    async Task LookForWordsAsync()
     {
-        if (_busy) return;
+        _looking = true;
+        try
+        {
+            while (_toWord.TryDequeue(out var kept))
+            {
+                var better = await Articulate.SuggestAsync(kept, _leaving.Token);
+                if (_leaving.IsCancellationRequested) return;
+                if (better is { Length: > 0 } && !string.Equals(better.Trim(), kept.Said.Trim(), StringComparison.OrdinalIgnoreCase))
+                    _offers.Enqueue((kept, better.Trim()));
+                StateHasChanged();
+            }
+        }
+        catch (Exception)
+        {
+            // Help that did not come is not a failure of the interview: their own words are on the CV already.
+            _toWord.Clear();
+        }
+        finally
+        {
+            _looking = false;
+            if (!_leaving.IsCancellationRequested) StateHasChanged();
+        }
+    }
+
+    /// <summary>Take the model's wording of what was kept.</summary>
+    async Task UseSuggestion()
+    {
+        if (_busy || !_offers.TryDequeue(out var offer)) return;
         _busy = true;
         try
         {
-            if (!string.IsNullOrWhiteSpace(text))
-                await Interview.AnswerAsync(text);
-
-            _answer = "";
-            _suggestion = null;
+            await Interview.RewordAsync(offer.Kept, offer.Better);
             await Refresh();
         }
         finally
@@ -300,7 +321,12 @@
         var updates = new Progress<TurnState>(t =>
         {
             if (t.Heard is { Length: > 0 } heard) _answer = heard;
-            _saved = t.Detail;
+            _saved = t.Phase switch
+            {
+                TurnPhase.Listening => "Listening… say it now.",
+                TurnPhase.Thinking => "Writing it down…",
+                _ => t.Detail,
+            };
             InvokeAsync(StateHasChanged);
         });
 
@@ -310,7 +336,7 @@
         // Downloading it would not have helped: what this needs is the ears. And
         // a full turn would have taken the name as a question and said something
         // back, when all that was wanted was the words written down.
-        try { await Talk.DictateAsync(updates); }
+        try { await Talk.DictateAsync(updates, _leaving.Token); }
         catch (Exception ex) { _saved = Trouble.Say(ex); }
         finally { _busy = false; }
     }

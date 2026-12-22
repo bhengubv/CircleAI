@@ -1,0 +1,62 @@
+/*
+    ON THE PAGE COLOUR WITH A BLUE EDGE, inside a card, so it reads as a suggestion to weigh, not as something already done.
+    The person's own words sit under it, quieter, because the only choice is "use this instead" - they can always keep what
+    they said. And both buttons are soft: the one thing to do next on the screen it is on is not this.
+*/
+.offer {
+    background: var(--card);
+    box-shadow: var(--shadow);
+    border-radius: 14px;
+    padding: 4px 20px 16px;
+    margin-top: 12px;
+}
+
+.suggestion {
+    margin-top: 14px;
+    padding: 12px 14px;
+    background: var(--page);
+    border-left: 3px solid var(--brand-blue);
+    border-radius: 10px;
+}
+
+.suggestion-label {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--brand-blue);
+}
+
+/* pre-line: "what you did" comes back as two or three lines, and a letter as paragraphs, and they are the point. */
+.suggestion-text {
+    font-size: 16px;
+    color: var(--ink);
+    padding-top: 6px;
+    white-space: pre-line;
+}
+
+.suggestion-note {
+    font-size: 12.5px;
+    color: var(--ink-soft);
+    padding-top: 8px;
+}
+
+.choices {
+    display: flex;
+    gap: 10px;
+    padding-top: 12px;
+}
+
+.choice {
+    font: inherit;
+    font-weight: 600;
+    flex: 1;
+    min-height: 2.75rem;
+    border-radius: 12px;
+    cursor: pointer;
+    padding: 0.6rem 0.5rem;
+    color: var(--brand-blue);
+    background: transparent;
+    border: 1px solid var(--hairline);
+}
+
+.choice:disabled { opacity: 0.45; cursor: default; }

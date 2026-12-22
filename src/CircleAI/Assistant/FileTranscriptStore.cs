@@ -121,6 +121,9 @@ public sealed class FileTranscriptStore : IKeepsTranscripts
         }
     }
 
+    /// <summary>Forgets every recording kept here, whole or half written. True when no file is left in the folder.</summary>
+    public bool ForgetEverything() => Erase.Files(_folder);
+
     /// <summary>The file for an id, or null when the id is not one we would write.</summary>
     /// <remarks>
     /// NO PATH SEPARATORS AND NO DOTS. An id arrives from a caller, and a caller

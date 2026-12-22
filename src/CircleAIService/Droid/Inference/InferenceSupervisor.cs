@@ -797,6 +797,14 @@ public sealed class InferenceSupervisor : IBrainWorker
         if (subject is not null && failure.CountsAgainstModel) ForgetVerified(subject);
         if (model is not null && FailurePolicy.HoldsOff(failure.Kind, failure.Phase)) RecordSetback(model);
 
+        // AND A BRAIN THAT NEVER FINISHES LOADING HERE IS TRIED NO MORE (the owner, 2026-12-22: "Yes, remove it"). On the P30
+        // the 27B stopped in every load for days, by the watchdog or the phone, and never once finished. Once that has
+        // happened CrashVerdict.NeverLoadsAfter times in a row, beside a brain that has loaded here, it is refused: neither
+        // slot loads it, no download brings it back, and the housekeeping pass asked for below removes it.
+        var neverLoads = model is not null && (failure.Phase is WorkPhase.Load or WorkPhase.Warm)
+                         && Setback(model) is { } stopped
+                         && CrashVerdict.RecordNeverLoads(_catalogue(), model, stopped.Count, line => _log(line));
+
         _readiness.Failed(failure);
         var holdOff = model is not null && HeldOff(model) is { } held ? held.Remaining : TimeSpan.Zero;
         TimeSpan retry;
@@ -816,6 +824,15 @@ public sealed class InferenceSupervisor : IBrainWorker
             : paused ? PauseReason.StartNotAllowed : PauseReason.None,
             ReadinessSentences.For(failure.Kind), model, DateTimeOffset.UtcNow, null, retry));
         _log($"brain {phase}: {failure.Kind} ({failure.Certainty}, {failure.Evidence}); next try in {retry.TotalSeconds:0} s");
+
+        // THE REFUSED BRAIN GOES NOW, NOT AT THE NEXT START - and after this slot's status says it stopped, so the pass does
+        // not keep it back as the brain being loaded (Droid/HousekeepingPass.cs).
+        if (neverLoads)
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                CircleAI.Device.CircleNeuronService.Housekeep?.Invoke($"{model} never finishes loading here");
+            });
     }
 
     private void OnWorkerDied(object? sender, WorkerDeath death)
@@ -899,24 +916,47 @@ public sealed class InferenceSupervisor : IBrainWorker
     {
         try
         {
-            var catalogue = _catalogue();
             var probe = DeviceProbe.Snapshot();
-            using var registry = new ModelRegistryService();
-            using var loader = new BundleModelLoader(_store, registry);
-            _ = DeviceAwareModelSelector.Preferring(catalogue, registry);
-            var tuning = BrainTuning.Current();
-            bool UsableNow(string id) => registry.GetLatestModel(id) is { Retired: false, Modality: ModelModality.Chat } e
-                                         && !BrainCompanions.IsCompanion(e) && EngineChoice.CanRun(e) && loader.ModelPresent(id)
-                                         && !CrashVerdict.IsRefused(catalogue, id)
-                                         && !tuning.Avoids(id) && !(KilledAt(id) is { } killed && probe.UsableRamGb < killed);
-            return CircleAI.Assistant.ConcurrentMinds.RunsASecondMind(
-                loader.InstalledIds().Where(UsableNow).Select(id => registry.GetLatestModel(id)!).ToList(),
-                e => ModelFit.CouldKeepInRam(e, probe));
+            return CircleAI.Assistant.ConcurrentMinds.RunsASecondMind(BrainsUsableNow(probe), e => ModelFit.CouldKeepInRam(e, probe));
         }
         catch
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// Whether the best brain here - the one a deep slot runs - has ever answered on this device at a rate worth having: what
+    /// makes it worth waiting for while it loads (ConcurrentMinds.DeepTakesWorkNow). False when that cannot be read: the floor
+    /// does the work, and nobody waits on a brain nothing is known of.
+    /// </summary>
+    public bool SecondMindHasServedHere()
+    {
+        try
+        {
+            var best = BrainsUsableNow(DeviceProbe.Snapshot()).OrderByDescending(m => m.QualityRank).FirstOrDefault();
+            return best is not null && CircleAI.SelfKnowledge.SelfModel.Current?.Trials() is { } trials
+                   && CircleAI.Inference.Residency.CapabilityLadder.HasServed(best.Name, trials);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // The chat brains installed here that this device may use as it is now.
+    private List<ModelEntry> BrainsUsableNow(DeviceProbe probe)
+    {
+        var catalogue = _catalogue();
+        using var registry = new ModelRegistryService();
+        using var loader = new BundleModelLoader(_store, registry);
+        _ = DeviceAwareModelSelector.Preferring(catalogue, registry);
+        var tuning = BrainTuning.Current();
+        bool UsableNow(string id) => registry.GetLatestModel(id) is { Retired: false, Modality: ModelModality.Chat } e
+                                     && !BrainCompanions.IsCompanion(e) && EngineChoice.CanRun(e) && loader.ModelPresent(id)
+                                     && !CrashVerdict.IsRefused(catalogue, id)
+                                     && !tuning.Avoids(id) && !(KilledAt(id) is { } killed && probe.UsableRamGb < killed);
+        return loader.InstalledIds().Where(UsableNow).Select(id => registry.GetLatestModel(id)!).ToList();
     }
 
     /// <summary>

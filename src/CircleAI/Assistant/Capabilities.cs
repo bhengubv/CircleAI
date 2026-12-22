@@ -169,6 +169,8 @@ public static class Capabilities
             new("Read a picture", "📷", "Look at a picture and tell me what it says", "seeing"),
             // src/CircleAI.Search
             new("Look it up", "🔍", "Look something up for me"),
+            // src/CircleAI.Memory
+            new("Find", "🗂", "Find something I told you", "find"),
             // src/CircleAI.Creative
             new("Make something up", "✨", "Help me write something creative", Domain: "Creative"),
         ]),

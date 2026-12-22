@@ -175,6 +175,52 @@ public sealed class HousekeepingBeforePullTests
     }
 
     [Fact]
+    public void The_hourly_review_tidies_before_it_pulls()
+    {
+        // HOUSEKEEPING RAN AT START-UP ALONE (the owner, 2026-12-22: "housekeeping should be doing its job - the full phone
+        // means it has been failing"): the hourly review fetched and never tidied.
+        var review = Source("src", "CircleAI", "Device", "IdleModelReview.cs");
+        var body = review.IndexOf("private static void Review(Context app)", StringComparison.Ordinal);
+        var tidy = review.IndexOf("Housekeep(due ? \"the hourly review\"", body, StringComparison.Ordinal);
+        var pull = review.IndexOf("ModelFetchService.StartIfAnythingIsOwed(", body, StringComparison.Ordinal);
+        Assert.True(body >= 0 && tidy > body && pull > tidy, "the review pulls before it tidies");
+        Assert.Contains("CircleNeuronService.Housekeep is not { } housekeep", review, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_service_tidies_again_after_a_model_lands_and_for_the_review()
+    {
+        var app = Source("src", "CircleAIService", "ServiceApplication.cs");
+        var done = app.IndexOf("CircleAI.Device.CircleNeuronService.HousekeepingDone = System.Threading.Tasks.Task.WhenAll(", StringComparison.Ordinal);
+        var install = app.IndexOf("InstallHousekeepingPass();", StringComparison.Ordinal);
+        Assert.True(done >= 0 && install > done, "the passes after start-up are wired before start-up's own housekeeping");
+
+        var pass = Source("src", "CircleAIService", "Droid", "HousekeepingPass.cs");
+        Assert.Contains("CircleNeuronService.Housekeep = HousekeepNow;", pass, StringComparison.Ordinal);
+        Assert.Contains("BundleModelLoader.ModelLanded += name => HousekeepSoon(", pass, StringComparison.Ordinal);
+
+        // THE PASS IS START-UP'S OWN WORK: the three sweeps, the catalogue's tidy with reclaimInferior on, the working files.
+        foreach (var step in new[] { ".SweepAbandoned(store", ".SweepEmptyFolders(store", ".SweepIncompleteOrphans(store",
+                                     "reclaimInferior: true", "SweepWorkingFiles(floorId" })
+            Assert.Contains(step, pass, StringComparison.Ordinal);
+
+        // AND START-UP SWEEPS THE BRAIN'S WORKING FILES TOO, in the catalogue's task, after its tidy.
+        var ready = app.IndexOf("CircleAI.Device.CircleNeuronService.CatalogueReady = System.Threading.Tasks.Task.Run(", StringComparison.Ordinal);
+        var readyBody = app[ready..app.IndexOf("});", ready, StringComparison.Ordinal)];
+        var run = readyBody.IndexOf("CatalogueBootstrap.Run(", StringComparison.Ordinal);
+        var working = readyBody.IndexOf("SweepWorkingFiles(floorId", StringComparison.Ordinal);
+        Assert.True(run >= 0 && working > run, "start-up never sweeps the brain's working files, or sweeps them before its tidy");
+
+        // HOUSEKEEPING FOLLOWS THE MODEL SELECTOR (the owner, 2026-12-22): both tidies keep back what either slot would pick,
+        // and picks that cannot be read keep every model.
+        var picks = readyBody.IndexOf("var picks = SlotPicks();", StringComparison.Ordinal);
+        Assert.True(picks >= 0 && picks < run, "start-up's tidy does not read the slots' picks before it runs");
+        Assert.Contains("keep: id => picks is null || picks.Contains(id, StringComparer.Ordinal)", readyBody, StringComparison.Ordinal);
+        Assert.Contains("keep: id => picks is null || picks.Contains(id, StringComparer.Ordinal)", pass, StringComparison.Ordinal);
+        Assert.Contains("ConcurrentMinds.Picks(usable, e => ModelFit.CouldKeepInRam(e, probe), bestFit)", pass, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void The_first_plans_wait_for_the_speeds_this_device_measured()
     {
         // OPEN-GAPS E30: the device's memory loads fire-and-forget at start-up, and with no speeds

@@ -99,6 +99,50 @@ public static class ProfileTailoring
     }
 
     /// <summary>
+    /// The skills the advert asks for by name, first and in the order it asks; then the rest. No model involved.
+    /// </summary>
+    /// <remarks>
+    /// SOMETHING TO SEND WHILE THE BRAIN IS STILL READING (2026-12-17). The 9B on AngelDust needs two and a half minutes to
+    /// read an advert, and all that time the screen had nothing but "Reading the advert…". Most of what an advert asks for it
+    /// asks for in so many words - SAP, disciplinary hearings, health and safety - and that much is found at once. It is also
+    /// what is left when a small brain answers with something that cannot be used.
+    /// </remarks>
+    public static TailoringChoice ByWords(CareerProfile profile, JobSpec spec)
+    {
+        var asked = AskedFor(profile, spec);
+        return new TailoringChoice(
+            profile.History.Select(h => h.Id).ToList(),
+            asked.Concat(profile.Skills.Except(asked)).Select(s => s.Id).ToList(),
+            Headline: null,
+            Reasoning: asked.Count == 0
+                ? "The advert names none of your skills in your own words, so they are in your own order."
+                : $"The advert asks for {Listed(asked.Select(s => s.Name).ToList())}: {(asked.Count == 1 ? "that comes" : "those come")} first.");
+    }
+
+    /// <summary>The skills the advert names, in the order it names them.</summary>
+    private static List<ProfileSkill> AskedFor(CareerProfile profile, JobSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        ArgumentNullException.ThrowIfNull(spec);
+
+        var advert = CareerWords.Of(spec.Title + " " + spec.Text);
+        return profile.Skills
+            .Select((skill, i) => (Skill: skill, Order: i, At: CareerWords.Named(skill.Name, advert)))
+            .Where(m => m.At is not null)
+            .OrderBy(m => m.At).ThenBy(m => m.Order).Select(m => m.Skill).ToList();
+    }
+
+    internal static string Listed(IReadOnlyList<string> names) =>
+        names.Count == 1 ? Lower(names[0])
+        : string.Join(", ", names.Take(names.Count - 1).Select(Lower))
+          + (names.Any(n => n.Contains(" and ", StringComparison.Ordinal)) ? ", and " : " and ")      // "SAP and Excel, and hearings"
+          + Lower(names[^1]);
+
+    // "SAP" keeps its capitals in the middle of a sentence; "Health and safety" does not need its own.
+    private static string Lower(string name) =>
+        name.Length > 1 && char.IsUpper(name[0]) && !char.IsUpper(name[1]) ? char.ToLowerInvariant(name[0]) + name[1..] : name;
+
+    /// <summary>
     /// Reads the model's answer, keeping only ids that actually exist.
     /// </summary>
     /// <remarks>
@@ -108,7 +152,16 @@ public static class ProfileTailoring
     /// nothing usable falls back to the profile in its own order — the person
     /// gets their honest CV rather than an error.
     /// </remarks>
-    public static TailoringChoice Parse(string? answer, CareerProfile profile)
+    public static TailoringChoice Parse(string? answer, CareerProfile profile) => Parse(answer, profile, spec: null);
+
+    /// <summary>As above, and held to the advert it was about.</summary>
+    /// <remarks>
+    /// THE BRAIN DECIDES WHAT LEADS, NOT WHAT IS LEFT OUT OF WHAT THEY ASKED FOR (2026-12-17). Aiming a manager's CV on
+    /// AngelDust, the 9B led with the right three skills and dropped "SAP and Excel" - which the advert asks for in those
+    /// words. A skill the advert names is on the page whatever the brain says, after the ones it chose; and an answer that
+    /// names no skill of theirs at all leaves the advert's own words to decide (<see cref="ByWords"/>).
+    /// </remarks>
+    public static TailoringChoice Parse(string? answer, CareerProfile profile, JobSpec? spec)
     {
         ArgumentNullException.ThrowIfNull(profile);
 
@@ -135,6 +188,11 @@ public static class ProfileTailoring
         // CV — just not a tailored one — and that is a far better failure than a
         // blank screen at the moment they were promised a document.
         if (work.Count == 0) work = profile.History.Select(h => h.Id).ToList();
+        if (spec is not null)
+        {
+            if (skills.Count == 0) return ByWords(profile, spec);
+            skills.AddRange(AskedFor(profile, spec).Select(s => s.Id));
+        }
         if (skills.Count == 0) skills = profile.Skills.Select(s => s.Id).ToList();
 
         return new TailoringChoice(
@@ -144,6 +202,16 @@ public static class ProfileTailoring
             Reasoning: string.IsNullOrWhiteSpace(why)
                 ? "Kept everything — this is your full history."
                 : why);
+    }
+
+    /// <summary>What to call the CV made for an advert: the job, without what follows it, and never half a word.</summary>
+    internal static string ShortTitle(string title)
+    {
+        var job = title.Split([" - ", " – ", " — ", ", ", ": ", " (", " | "], 2, StringSplitOptions.None)[0].Trim();
+        if (job.Length == 0) job = title.Trim();
+        if (job.Length <= 40) return job;
+        var cut = job.LastIndexOf(' ', 40);
+        return job[..(cut > 0 ? cut : 40)];
     }
 
     /// <summary>The ids a choice selected, for storing beside an approval.</summary>

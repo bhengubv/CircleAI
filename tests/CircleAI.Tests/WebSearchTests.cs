@@ -114,4 +114,72 @@ public sealed class WebSearchTests
         Assert.Equal("The search service answered 503. Try again shortly.", text);
         Assert.Equal(1, pages.Fetched);
     }
+
+    // ── what came back, in the device's log ────────────────────────────────
+    //
+    // STARDUST, 2026-12-15: a search came back empty and the answer began "I was unable to retrieve the search results"; the
+    // only line was "tool ran: web_search (ok)", whatever the reply had been. Each search now says what kind of reply it got,
+    // and never what was asked or found: the log stays on the device, and the query is the person's.
+
+    // The web search's lines, as the log has them; other tests may write theirs meanwhile, so only these are kept.
+    private sealed class SearchLines : CircleAI.Core.Logging.ICircleLogSink
+    {
+        public readonly System.Collections.Generic.List<string> Said = [];
+
+        public void Write(in CircleAI.Core.Logging.CircleLogLine line)
+        {
+            if (line.Area == "Tools" && line.Message.StartsWith("web search: ", StringComparison.Ordinal)) lock (Said) Said.Add(line.Message);
+        }
+    }
+
+    // A query no other test asks, so a line that carries it can only be this one's.
+    private static readonly string Asked = "zebra crossings " + Guid.NewGuid().ToString("N")[..8];
+
+    private static async Task<string> Logged(Func<string, CancellationToken, Task<(HttpStatusCode Status, string Html)>> fetch, string kind)
+    {
+        var lines = new SearchLines();
+        using (CircleAI.Core.Logging.CircleLog.AddSink(lines))
+            await WebSearch.SearchAsync(Asked, fetch, TimeSpan.Zero, CancellationToken.None);
+        lock (lines.Said)
+        {
+            Assert.DoesNotContain(lines.Said, s => s.Contains("zebra", StringComparison.OrdinalIgnoreCase) || s.Contains("Lions do not purr", StringComparison.Ordinal));
+            return Assert.Single(lines.Said, s => s.Contains(kind, StringComparison.Ordinal));
+        }
+    }
+
+    [Theory]
+    [InlineData("results", "1 result, ", "(status 200)")]
+    [InlineData("check-results", "1 result, ", "after a bot check and a second ask (status 202, then 200)")]
+    [InlineData("check-check", "showed its bot check twice", "(status 202, then 202)")]
+    [InlineData("none", "no result blocks on a page of 69 characters", "(status 200)")]
+    [InlineData("error", "answered with an error", "(status 503)")]
+    public async Task Each_search_says_what_kind_of_reply_came_back_and_never_what_was_asked_or_found(string replies, string kind, string statuses)
+    {
+        var pages = new Pages(replies switch
+        {
+            "results" => [(HttpStatusCode.OK, Results)],
+            "check-results" => [(HttpStatusCode.Accepted, BotCheck), (HttpStatusCode.OK, Results)],
+            "check-check" => [(HttpStatusCode.Accepted, BotCheck), (HttpStatusCode.Accepted, BotCheck)],
+            "none" => [(HttpStatusCode.OK, NoResults)],
+            _ => [(HttpStatusCode.ServiceUnavailable, string.Empty)],
+        });
+        var line = await Logged(pages.Fetch, kind);
+        Assert.Contains(statuses, line, StringComparison.Ordinal);
+        Assert.Matches(@", in \d+ ms$", line);
+    }
+
+    [Fact]
+    public async Task A_search_that_reaches_nothing_says_why_in_the_log()
+    {
+        // No connection: what kind of failure, not its message, which can carry the address and so the query.
+        var line = await Logged((_, _) => throw new System.Net.Http.HttpRequestException(System.Net.Http.HttpRequestError.NameResolutionError, "No such host is known."),
+            "could not reach the search service");
+        Assert.Contains("NameResolutionError", line, StringComparison.Ordinal);
+
+        // No answer in time: our own limit, not the turn being stopped.
+        await Logged((_, _) => throw new OperationCanceledException(), "no answer within 10 s");
+
+        // Anything else, by its kind.
+        Assert.Contains("InvalidOperationException", await Logged((_, _) => throw new InvalidOperationException("odd"), "failed"), StringComparison.Ordinal);
+    }
 }

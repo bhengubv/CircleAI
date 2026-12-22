@@ -147,6 +147,7 @@ public sealed class HealingKnobsTests : IDisposable
 
             KernelChoice.ScalarOnly = tuning.ScalarKernels;   // what BrainFactory does with it
             Assert.False(KernelChoice.IsVector(Ptq1.Best));
+            Assert.Equal(KernelPath.Scalar, WeightMatrix.Best);   // a picture's products, which took vectors whatever this said
             Assert.All(Enum.GetValues<KernelPath>().Where(KernelChoice.IsVector), p => Assert.False(Ptq1.CanRun(p)));
             Assert.True(Ptq1.CanRun(KernelPath.Lut));         // the model's own path has no vector instructions
         }

@@ -185,10 +185,56 @@ public static class ConcurrentMinds
     }
 
     /// <summary>
-    /// Whether background work goes to the deep brain NOW, on a device that runs one
-    /// (<see cref="RunsASecondMind"/>): not when its brain has just failed to come up
-    /// (<paramref name="deep"/>). Then the floor does the work, in its background lane.
+    /// The brains the two slots pick from <paramref name="usableInstalled"/> - the brains installed and usable here - by the
+    /// rules the supervisor picks them with (InferenceSupervisor.Choose): the floor's, the best brain this device keeps whole
+    /// in RAM, else the best there is; the deep slot's, the brain the selector fits here (<paramref name="bestFit"/>) when it
+    /// is one of them, else the best there is. The best there is is named as well: it is what a slot stands in with when its
+    /// own pick cannot be had. Each name once; none for an empty phone.
     /// </summary>
+    /// <param name="usableInstalled">The brains installed here that a slot may load: not retired, not refused, all on disk.</param>
+    /// <param name="couldKeepInRam">ModelFit.CouldKeepInRam with the device's probe. A reading that throws says no.</param>
+    /// <param name="bestFit">The selector's best fit here (DeviceAwareModelSelector.BestFit), or null.</param>
+    /// <remarks>
+    /// HOUSEKEEPING NEVER REMOVES ONE OF THESE (the owner, 2026-12-22: "Housekeeping needs to follow model selector rules
+    /// too"). Its own rule - a smaller brain goes once a better one has loaded here and answers - is older than the two slots
+    /// (2026-11-13 against 2026-12-06), and so it still thought a phone ran one brain: on AngelDust it removed the floor's 4B
+    /// because the deep slot's 9B had loaded there, and setup, which follows the selector, fetched the 4B straight back.
+    /// Ranked by the one rule every pick uses (ModelChoice.Best: the Bonsai 2 fleet first, then rank).
+    /// </remarks>
+    public static IReadOnlyList<string> Picks(
+        IReadOnlyList<ModelEntry> usableInstalled, Func<ModelEntry, bool> couldKeepInRam, string? bestFit = null)
+    {
+        ArgumentNullException.ThrowIfNull(usableInstalled);
+        ArgumentNullException.ThrowIfNull(couldKeepInRam);
+
+        bool KeptInRam(ModelEntry m)
+        {
+            try { return couldKeepInRam(m); }
+            catch { return false; }
+        }
+
+        var best = CircleAI.Inference.ModelChoice.Best(usableInstalled);
+        var floor = CircleAI.Inference.ModelChoice.Best(usableInstalled.Where(KeptInRam)) ?? best;
+        var deep = usableInstalled.FirstOrDefault(m => string.Equals(m.Name, bestFit, StringComparison.OrdinalIgnoreCase)) ?? best;
+
+        var picks = new List<string>();
+        foreach (var pick in new[] { floor, deep, best })
+        {
+            if (pick is not null && !picks.Contains(pick.Name, StringComparer.OrdinalIgnoreCase)) picks.Add(pick.Name);
+        }
+        return picks;
+    }
+
+    /// <summary>
+    /// Whether background work goes to the deep brain NOW, on a device that runs one
+    /// (<see cref="RunsASecondMind"/>): when its brain is up, or on its way and known to serve here
+    /// (<paramref name="servedHere"/>). Else the floor does the work, in its background lane.
+    /// </summary>
+    /// <param name="deep">Where the deep brain has got to.</param>
+    /// <param name="servedHere">
+    /// Whether that brain has ever answered on this device at a rate worth having
+    /// (<see cref="Inference.Residency.CapabilityLadder.HasServed"/>).
+    /// </param>
     /// <remarks>
     /// A DRAFT THE BIG BRAIN CANNOT WRITE IS STILL A DRAFT SOMEBODY ASKED FOR (2026-12-16). On the P30
     /// the 27B never came up: at the service's start it ran out of time, and asked for a draft it ran
@@ -199,9 +245,20 @@ public static class ConcurrentMinds
     /// NOT A VERDICT ON THE MODEL (the owner, 2026-11-15: "no models should be blocked"): it is tried
     /// again, paced by its hold-off, with nobody waiting on it - and takes the work back once it is up.
     /// </para>
+    /// <para>
+    /// NOR IS ANYBODY KEPT WAITING FOR A BRAIN THAT HAS NEVER SERVED HERE (2026-12-17). "On its way" was counted as there:
+    /// on the P30 a letter asked for while the 27B was being tried again waited two minutes and thirty-nine seconds for it,
+    /// until the load was ended, and was told "that took me too long" - where the letter before it had taken the 2B twelve
+    /// seconds. A brain that has answered here before is worth the wait for its load; one that never has shows that it can
+    /// with nobody waiting on it.
+    /// </para>
     /// </remarks>
-    public static bool DeepTakesWorkNow(Lifecycle.BrainPhase deep) =>
-        deep is not (Lifecycle.BrainPhase.Failed or Lifecycle.BrainPhase.Paused or Lifecycle.BrainPhase.NoModel);
+    public static bool DeepTakesWorkNow(Lifecycle.BrainPhase deep, bool servedHere) => deep switch
+    {
+        Lifecycle.BrainPhase.Ready => true,
+        Lifecycle.BrainPhase.Failed or Lifecycle.BrainPhase.Paused or Lifecycle.BrainPhase.NoModel => false,
+        _ => servedHere,
+    };
 
     /// <summary>
     /// What the FLOOR does on <paramref name="e"/>, given what each mind is doing (<paramref name="now"/>):

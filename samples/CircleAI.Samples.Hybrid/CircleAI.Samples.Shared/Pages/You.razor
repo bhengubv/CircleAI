@@ -26,6 +26,8 @@
 *@
 @page "/you"
 @inject IProfile Store
+@inject ForgetMe Everything
+@inject IServiceProvider Services
 @inject NavigationManager Nav
 
 <div class="you">
@@ -94,7 +96,7 @@
                     no reason to go and add one.
                 *@
                 <p class="nothing">@part.Nothing</p>
-                <button class="ask" @onclick="Interview">Tell it about this</button>
+                <button class="ask" @onclick="() => Ask(part.Key)">Tell it about this</button>
             }
             else
             {
@@ -123,6 +125,10 @@
                                 aria-label="@($"Remove {entry.Title}")">Remove</button>
                     </div>
                 }
+
+                @* A SECOND JOB HAD NO WAY IN. Once there was one, this list could only be taken from: "Add to this" went
+                   to an interview that had everything it needed, and said so. *@
+                <button class="ask" @onclick="() => Ask(part.Key)">Add another</button>
             }
         }
     }
@@ -148,9 +154,9 @@
     @if (_confirming)
     {
         <div class="confirm">
-            <span class="confirm-text">Delete everything it knows about you? This cannot be undone.</span>
-            <button class="danger" @onclick="Forget">Delete it</button>
-            <button class="strike" @onclick="() => _confirming = false">Keep it</button>
+            <span class="confirm-text">Delete everything it knows about you? That is your profile and CV, what you have told it and asked it, the words of your recordings, and this conversation. This cannot be undone.</span>
+            <button class="danger" @onclick="Forget" disabled="@_forgetting">@(_forgetting ? "Deleting…" : "Delete it")</button>
+            <button class="strike" @onclick="() => _confirming = false" disabled="@_forgetting">Keep it</button>
         </div>
     }
     else
@@ -179,6 +185,7 @@
     int _open = -1;
 
     bool _confirming;
+    bool _forgetting;
     string? _said;
 
     /// <summary>The name, for the closed heading.</summary>
@@ -232,11 +239,31 @@
     /// </remarks>
     void Interview() => Nav.NavigateTo("career");
 
+    /// <summary>The interview, opened at the question for one section.</summary>
+    void Ask(string section) => Nav.NavigateTo($"career?about={section}");
+
+    /// <summary>Deletes everything, everywhere, and says what it found when it looked again.</summary>
+    /// <remarks>
+    /// IT SAID "Everything it knew about you is gone from this phone" AFTER DELETING ONE FILE (2026-12-16). The profile went;
+    /// what the person had told the assistant, their recordings' words and the conversation stayed. ForgetMe empties every
+    /// place that holds any of it and looks again, and what is said here is what it found.
+    /// </remarks>
     async Task Forget()
     {
-        await Store.ForgetAsync();
-        _profile = await Store.LoadAsync();
-        _confirming = false;
-        _said = "Everything it knew about you is gone from this phone.";
+        if (_forgetting) return;
+        _forgetting = true;
+        _said = null;
+        try
+        {
+            var left = await Everything.EverythingAsync();
+
+            // What the screens themselves remember of the last few turns (ConversationState).
+            (Services.GetService(typeof(Fluxor.IDispatcher)) as Fluxor.IDispatcher)?.Dispatch(new ConversationCleared());
+
+            _profile = await Store.LoadAsync();
+            _said = ForgetMe.Say(left);
+            _confirming = left.Count > 0;     // something is left: the button stays, to try again
+        }
+        finally { _forgetting = false; }
     }
 }

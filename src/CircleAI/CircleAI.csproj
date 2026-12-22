@@ -216,7 +216,13 @@
     <PackageReference Include="Fluxor" Version="6.9.0" />
     <PackageReference Include="Grpc.Net.Client" Version="2.65.0" />
     <PackageReference Include="MQTTnet" Version="4.3.6.1152" />
-    <PackageReference Include="MailKit" Version="4.7.1.1" />
+    <!-- 4.18.2, NOT 4.7.1.1 (2026-12-22). MailKit before 4.16.0 has a STARTTLS injection advisory
+         (GHSA-9j88-vvj5-vhgr), the MimeKit 4.7.1 it brought a CRLF one (GHSA-g7hc-96xr-gvvx), and that
+         MimeKit pulled in System.Security.Cryptography.Pkcs 8.0.1, which has two .NET DoS advisories
+         (GHSA-846f-f764-76mx, GHSA-2fmv-rv2c-59x7). 4.18.2's MimeKit asks for Pkcs 10.0.13, the first
+         patched 10.0 version, and PDFsharp's ">= 8.0.1" is satisfied by it - so no Pkcs pin of our own.
+         On net9.0 that Pkcs brings Microsoft.Bcl.Cryptography with it: pinned on that leg, below. -->
+    <PackageReference Include="MailKit" Version="4.18.2" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.11" />
     <PackageReference Include="Microsoft.Extensions.Configuration.Abstractions" Version="10.*" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.*" />
@@ -235,6 +241,15 @@
          SourceGear.sqlite3 in beside Microsoft.Data.Sqlite's 2.1: one process running
          2.1 start-up code against a 3.0 core, and two libe_sqlite3.so in every APK.
          Without it the graph is the one SQLitePCLRaw line Microsoft.Data.Sqlite asks for. -->
+  </ItemGroup>
+
+  <!-- .NET 9 ONLY: Microsoft.Bcl.Cryptography 10.0.16, NOT the 10.0.13 that comes in (2026-12-22). On
+       net9.0 the Pkcs 10.0.13 that MimeKit asks for brings Microsoft.Bcl.Cryptography 10.0.13, which has
+       a .NET DoS advisory (GHSA-jhxf-6qff-p2jg, CVE-2026-128145) fixed in 10.0.16. Pkcs asks for it on
+       net9.0 and below only - net10.0 and the platform legs never see it - so the pin sits on this leg
+       alone, and goes when net9.0 does, in 3.9.5. MIT, with no dependencies of its own on net9.0. -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net9.0'">
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
   </ItemGroup>
 
   <!-- The ASP.NET Core shared framework, where an app can get its runtime pack (the

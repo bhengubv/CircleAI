@@ -115,13 +115,13 @@ public sealed class EveryModelArrivesByDefaultTests : IDisposable
     [Theory]
     [InlineData(ModelModality.Asr)]
     [InlineData(ModelModality.WakeWord)]
-    [InlineData(ModelModality.Vision)]
     public void Every_other_ability_arrives_in_full(ModelModality modality)
     {
         // Each of these is additive too: better ears hear more, another wake word is
-        // another phrase, better eyes see more. None of them was fetched beyond the
-        // first - "Seeing" in particular sat behind a Turn on button on a phone that
-        // had already fetched the voice, the ears, the wake word and the brain.
+        // another phrase. None of them was fetched beyond the first.
+        //
+        // NOT SEEING, since 2026-12-16 ("Yes, swap them"): a brain that sees for itself needs no
+        // picture model beside it, and its own file arrives with it (TheBrainsOwnEyesTests).
         var probe = Roomy();
         var planned = Plan(probe)
             .Where(s => s.Modality == modality)
@@ -140,6 +140,40 @@ public sealed class EveryModelArrivesByDefaultTests : IDisposable
         var missing = runnable.Where(n => !planned.Contains(n)).ToList();
         Assert.True(missing.Count == 0,
             $"{modality}: {missing.Count} model(s) this phone can run are not fetched: {string.Join(", ", missing.Take(8))}");
+    }
+
+    [Fact]
+    public void The_extras_stop_before_the_phone_is_left_with_too_little_room()
+    {
+        // ANGELDUST, 2026-12-17: 12.5 GB free of 118, and 77 downloads that each fitted by themselves left it with 3.5.
+        const long Keep = 10_000_000_000;
+        var abilities = FirstRun.WantedFor(speech: true).Select(w => w.Title).Append("the brain's eyes").Append("faster answers").ToHashSet(StringComparer.Ordinal);
+        (int Extras, long Left, List<string> Titles) With(long free, long total = 118_000_000_000)
+        {
+            var plan = Plan(P30() with { StorageFreeBytes = free, StorageTotalBytes = total });
+            return (plan.Count(s => !abilities.Contains(s.Title)), free - plan.Sum(s => s.Model.TotalBytes), plan.Select(s => s.Title).ToList());
+        }
+
+        var before = 0;
+        foreach (var free in new[] { 9, 12, 14, 16, 18, 24 })
+        {
+            var (extras, left, titles) = With(free * 1_000_000_000L);
+            Assert.True(extras == 0 || left >= Keep, $"{free} GB free: {extras} extras would leave {left / 1e9:0.0} GB");
+            Assert.True(extras >= before, $"{free} GB free gets fewer extras than less room did");
+            before = extras;
+
+            // A nearly full phone still gets its assistant.
+            Assert.Contains("the brain", titles);
+            Assert.Contains("the ears", titles);
+            Assert.Contains("the wake word", titles);
+            Assert.Contains("the English voice", titles);
+        }
+
+        Assert.Equal(0, With(9_000_000_000).Extras);
+        Assert.True(before > 40, $"a phone with room gets only {before}");
+
+        // And ten gigabytes is a third of a 32 GB phone: there a tenth is kept.
+        Assert.True(With(9_000_000_000, total: 32_000_000_000).Extras > 0);
     }
 
     [Fact]

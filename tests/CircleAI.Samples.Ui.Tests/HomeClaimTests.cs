@@ -24,6 +24,8 @@ namespace CircleAI.Samples.Ui.Tests;
 // beats a using-alias declared outside it.
 using Home = CircleAI.Samples.Shared.Pages.Home;
 
+// One after the other with PairingNoticeTests: both bring the app back (AppLifecycle), and every screen alive hears it.
+[Collection("the app comes back")]
 public class HomeClaimTests : TestContext
 {
     private void Wire(
@@ -41,7 +43,7 @@ public class HomeClaimTests : TestContext
         Services.AddSingleton<IConversation>(new FakeConversation());
         // Home shows PairingNotice, which asks whether the other half of Circle AI
         // is installed. Complete by default here, so it renders nothing.
-        Services.AddSingleton<IAppPairing>(new FakePairing());
+        Services.AddSingleton<IAppPairing>(_pairing);
         Services.AddSingleton<IVoiceHost>(new FakeVoiceHost
         {
             Catalogue = catalogue ?? [],
@@ -56,8 +58,52 @@ public class HomeClaimTests : TestContext
         Services.AddSingleton<IWhereAmI>(new FakeWhereAmI());
     }
 
+    private IAppPairing _pairing = new FakePairing();
+
     private static VoiceRow[] Voices(params string[] tags)
         => tags.Select(t => new VoiceRow(t, 1024)).ToArray();
+
+    /// <summary>A phone with the app and not the service, and a release page that has it.</summary>
+    private sealed class HalfAPhone : IAppPairing
+    {
+        public int Fetches { get; private set; }
+        public PairingFacts Facts { get; set; } = new(Complete: false, MayInstall: true, CanOffer: false);
+        public IReadOnlyList<OfferableApp> Offerable => [];
+        public Task<bool> OfferAsync(CancellationToken ct = default) => Task.FromResult(false);
+        public bool OpenInstallPermission() => false;
+        public Task<ServiceOffer?> FindServiceAsync(CancellationToken ct = default) => Task.FromResult<ServiceOffer?>(new ServiceOffer("3.9.4", 76_926_696));
+        public Task<InstallStep> InstallServiceAsync(IProgress<double>? progress = null, CancellationToken ct = default)
+        {
+            Fetches++;
+            return Task.FromResult(InstallStep.AskingThePhone);
+        }
+    }
+
+    [Fact]
+    public void Without_its_brain_the_circle_says_so_and_pressing_it_fetches_it()
+    {
+        // ON ANGELDUST ON 2026-12-17 it read "Pick a language to hear - the shared CircleAI voice, over the cross-app link",
+        // and pressing it went to a list of languages nothing there could speak.
+        var phone = new HalfAPhone();
+        _pairing = phone;
+        Wire(availability: VoiceAvailability.Unavailable, stage: ReadyStage.NeedsSetup);
+
+        var home = RenderComponent<Home>();
+        home.WaitForAssertion(() => Assert.Contains("Circle AI Service, 77 MB", home.Markup));
+        Assert.Contains("It needs its brain first", home.Markup);
+        Assert.DoesNotContain("cross-app link", home.Markup);
+        Assert.DoesNotContain("Pick a language", home.Markup);
+
+        home.Find("button.hero").Click();
+        home.WaitForAssertion(() => Assert.Equal(1, phone.Fetches));
+        home.WaitForAssertion(() => Assert.Contains("Its brain is on its way", home.Markup));
+        Assert.DoesNotContain("Tap to add it", home.Markup);    // it said so all the while it was being added
+
+        phone.Facts = new(Complete: true, MayInstall: true, CanOffer: false);
+        AppLifecycle.RaiseResumed();
+        home.WaitForAssertion(() => Assert.DoesNotContain("It needs its brain first", home.Markup));
+        Assert.DoesNotContain("not on this phone yet", home.Markup);
+    }
 
     [Fact]
     public void Counts_the_voices_the_host_actually_offers()

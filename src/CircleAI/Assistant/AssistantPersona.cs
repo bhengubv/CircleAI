@@ -172,6 +172,9 @@ public static class AssistantPersona
     /// <param name="what">The thing they need help with, already said back ("the government office").</param>
     public static string AskWhatTheyNeed(string what) => $"Sure. What do you need to sort out with {what}?";
 
+    /// <summary>What it says to "Help me plan a trip": a plan starts with where and when.</summary>
+    public const string AskWhereAndWhen = "Sure. Where do you want to go, and when?";
+
     /// <summary>What it says to "Help me with something at home": ask what the something is.</summary>
     /// <param name="where">Where it is, already said back ("at home"); empty when they did not say.</param>
     public static string AskWhatTheyNeedHelpWith(string where) =>

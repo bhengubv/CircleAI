@@ -141,6 +141,20 @@ public sealed class DeviceModelAssessor : IModelAssessor
     /// </remarks>
     public const double FreeStorageReserveBytes = 10_000_000_000d;
 
+    /// <summary>
+    /// What may still be taken by downloads nobody asked for: what is free, less <see cref="FreeStorageReserveBytes"/> - or
+    /// less a tenth of a device too small to spare that. Null when the free space is not known.
+    /// </summary>
+    public static long? RoomToSpare(DeviceProbe probe)
+    {
+        ArgumentNullException.ThrowIfNull(probe);
+        if (probe.StorageFreeBytes <= 0) return null;       // unknown, not none (as everywhere here)
+        var keep = probe.StorageTotalBytes > 0
+            ? Math.Min(FreeStorageReserveBytes, probe.StorageTotalBytes * CircleAI.Assistant.MemoryBudget.FreeFloorFraction)
+            : FreeStorageReserveBytes;
+        return probe.StorageFreeBytes - (long)keep;
+    }
+
     /// <summary>The weight budget for this device: the share, less the reserve.</summary>
     /// <remarks>
     /// The LOWER of two limits, because either one alone permits a bad outcome. On the
@@ -302,7 +316,9 @@ public sealed class DeviceModelAssessor : IModelAssessor
         // every time, forever. What the device learned by trying outranks what the
         // catalogue predicts, so a refused row is left refused and never re-ranked
         // back into contention.
-        foreach (var a in _catalog.AllAssessed())
+        var rows = _catalog.AllAssessed().ToList();
+        var brains = rows.Where(ReadsWithTheEngine).ToList();   // what a brain's picture file is judged by (TowerFits)
+        foreach (var a in rows)
         {
             var e = a.Entry;
             assessed++;
@@ -315,12 +331,45 @@ public sealed class DeviceModelAssessor : IModelAssessor
                 continue;
             }
 
-            var compatible = IsCompatible(e, probe, usableRamGb, storageFreeGb, budgetBytes, a.Installed);
+            var compatible = e.Engine == ModelEngine.Managed && BrainCompanions.IsTower(e)
+                ? TowerFits(e, probe, storageFreeGb, budgetBytes, a.Installed, brains)
+                : IsCompatible(e, probe, usableRamGb, storageFreeGb, budgetBytes, a.Installed);
             var rank = compatible ? RankFor(e, usableRamGb, a.Installed) : 0.0;
             _catalog.SetAssessment(e.Name, compatible, rank);
             if (compatible) compatibleCount++;
         }
         return new AssessmentResult(assessed, compatibleCount);
+    }
+
+    /// <summary>What a device still has free once a brain's picture file has landed on it, where the 10 GB are not asked: 0.5 GB.</summary>
+    public const double TowerLeavesGb = 0.5;
+
+    // A brain the C# engine reads, so one its picture file could serve.
+    private bool ReadsWithTheEngine(AssessedModel a) =>
+        a.Entry.Modality == ModelModality.Chat && a.Entry.Engine == ModelEngine.Managed && !a.Entry.Retired && !a.Refused
+        && _shippedEngines.Contains(ModelEngine.Managed)
+        && Managed.ManagedChatGenerator.Reads(a.Entry.Architecture, a.Entry.Quantization);
+
+    // A BRAIN'S PICTURE FILE IS JUDGED BY ITS BRAIN, because it is never opened as a model of its own: the engine maps it
+    // beside the brain at the first picture (ManagedChatGenerator.FindTower). Judged by itself it ran nowhere - no engine
+    // here reads "clip" as a model - so ModelOffer called it not worth offering, the setup plan left it out, and no phone
+    // ever fetched the eyes of the brain it had. Found on 2026-12-16, after SmolVLM failed three of the owner's pictures.
+    //
+    // THE 10 GB RESERVE IS NOT ASKED OF THE FILE OF A BRAIN THAT IS HERE, and of no other kind of file (the owner, that day:
+    // "Yes, swap them"): it takes the place of the picture model it makes needless, 365 MB for 311 (CatalogueHousekeeping).
+    // It is still held to the share of the disk, as every model is, and to room to land beside the one it replaces.
+    //
+    // NOR THE MEMORY FREE NOW: its pages are the file's, read as a picture needs them and dropped when the device wants the
+    // room. Whether it and its brain go together here is the plan's question (BrainCompanions.ThatFit).
+    private bool TowerFits(ModelEntry tower, DeviceProbe probe, double storageFreeGb, double budgetBytes, bool installed,
+        IReadOnlyList<AssessedModel> brains)
+    {
+        var served = brains.Where(b => BrainCompanions.Belongs(tower, b.Entry)).ToList();
+        if (served.Count == 0) return false;
+
+        var budget = installed || served.Any(b => b.Installed) ? _maxModelBytesOverride ?? ShareBytesFor(probe) : budgetBytes;
+        if (tower.TotalBytes > 0 && tower.TotalBytes > budget) return false;
+        return installed || storageFreeGb <= 0 || tower.MinStorageGb + TowerLeavesGb <= storageFreeGb + Eps;
     }
 
     // A MODEL ALREADY ON THE DEVICE IS NOT ASKED FOR ROOM TO LAND (2026-11-13). The budget's reserve and the free-storage

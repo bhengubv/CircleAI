@@ -14,8 +14,11 @@
 // is far worse than the disk it reclaims.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using CircleAI.Inference;
+using CircleAI.Inference.Managed.Store;
 using Xunit;
 
 namespace CircleAI.Tests;
@@ -280,4 +283,175 @@ public class HousekeepingSweepTests : IDisposable
         Assert.Equal(0, freed);
         Assert.True(Directory.Exists(empty));
     }
+
+    // ── the brain's working files ────────────────────────────────────────────
+    //
+    // THE CASE THESE COME FROM (the owner, 2026-12-22: "housekeeping should be doing its job - the full phone means it has
+    // been failing"). The P30 stood at 99% full; 5.1 GB of its 22.4 GB was the engine's working files - the stores, the
+    // index, copies a load began - in a folder every tidy walks around since 2026-12-12, and a model's stores went only with
+    // the model. The engine's own lines named 724 MB of it; nothing named the rest.
+
+    private const string TwoB = "Ternary-Bonsai-2-2B-PTQ1_0.gguf";
+    private const string NineB = "Ternary-Bonsai-2-9B-PTQ1_0.gguf";
+    private const string TwentySevenB = "Ternary-Bonsai-2-27B-PTQ1_0.gguf";
+
+    private static readonly DateTime Now = new(2026, 12, 22, 4, 0, 0, DateTimeKind.Utc);
+
+    private static WorkingFile Working(string name, long bytes = 1000, TimeSpan? age = null)
+        => new(name, bytes, Now - (age ?? TimeSpan.FromDays(3)));
+
+    [Theory]
+    [InlineData(TwoB + ".head", TwoB)]
+    [InlineData(TwoB + ".ffn", TwoB)]
+    [InlineData(TwentySevenB + ".ffn.partial", TwentySevenB)]
+    [InlineData(NineB + ".ffn-fired", NineB)]
+    [InlineData("model.GGUF.head", "model.GGUF")]
+    [InlineData("flash-profile.txt", null)]
+    [InlineData(".gguf.head", null)]
+    [InlineData("notes.gguf", null)]
+    [InlineData("", null)]
+    public void A_working_file_names_the_model_it_was_made_of(string name, string? model)
+        => Assert.Equal(model, CatalogueHousekeeping.ModelFileOf(name));
+
+    [Fact]
+    public void What_was_made_of_a_model_no_brain_runs_goes_and_the_record_of_its_index_stays()
+    {
+        var record = IndexingQueue.RecordName(NineB);
+        var files = new[]
+        {
+            Working(NineB + ".head", 275_000_000),
+            Working(NineB + ".ffn", 1_296_000_000),
+            Working(NineB + ".ffn-fired", 4_000),
+            Working(record, 300),
+        };
+
+        var plan = CatalogueHousekeeping.PlanWorkingFiles(files, model => model == TwoB, Now, TimeSpan.FromHours(1));
+
+        Assert.Equal(new[] { NineB + ".head", NineB + ".ffn", NineB + ".ffn-fired" }, plan.Select(p => p.Name));
+        Assert.Equal(1_571_004_000, plan.Sum(p => p.Bytes));
+        Assert.DoesNotContain(plan, p => p.Name == record);
+        Assert.All(plan, p => Assert.Contains("no brain here runs", p.Reason, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_brain_in_use_keeps_its_working_files()
+    {
+        // The P30's floor: the 2B's head and feed-forward, read every turn.
+        var files = new[] { Working(TwoB + ".head", 138_000_000), Working(TwoB + ".ffn", 243_000_000) };
+
+        Assert.Empty(CatalogueHousekeeping.PlanWorkingFiles(files, model => model == TwoB, Now, TimeSpan.FromHours(1)));
+    }
+
+    [Fact]
+    public void A_copy_a_load_began_and_stopped_writing_goes_even_for_a_brain_in_use()
+    {
+        // The watchdog ends a load mid-write and the clean-up beside the write never runs: a .partial nothing writes to.
+        var files = new[]
+        {
+            Working(TwentySevenB + ".head", 343_000_000),
+            Working(TwentySevenB + ".ffn.partial", 4_400_000_000, TimeSpan.FromHours(30)),
+            Working(TwentySevenB + ".head.partial", 100_000_000, TimeSpan.FromHours(2)),
+        };
+
+        var plan = CatalogueHousekeeping.PlanWorkingFiles(files, model => model == TwentySevenB, Now, TimeSpan.FromHours(1));
+
+        Assert.Equal(new[] { TwentySevenB + ".ffn.partial", TwentySevenB + ".head.partial" }, plan.Select(p => p.Name));
+        Assert.All(plan, p => Assert.Contains("stopped writing", p.Reason, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_copy_being_written_now_stays()
+    {
+        var files = new[] { Working(TwentySevenB + ".ffn.partial", 2_000_000_000, TimeSpan.FromMinutes(2)) };
+
+        Assert.Empty(CatalogueHousekeeping.PlanWorkingFiles(files, model => model == TwentySevenB, Now, TimeSpan.FromHours(1)));
+    }
+
+    [Fact]
+    public void An_index_piece_the_indexing_carries_on_from_is_never_swept_for_a_brain_in_use()
+    {
+        // THE 8.6 GB LESSON, IN THE ENGINE'S FOLDER. The indexing opens its core's .partial to go on, the way a download goes
+        // on from its .tmp: idle is what a paused index looks like, not a cut-off copy.
+        var files = new[] { Working(NineB + ".core.partial", 3_000_000_000, TimeSpan.FromDays(5)) };
+
+        Assert.Empty(CatalogueHousekeeping.PlanWorkingFiles(files, model => model == NineB, Now, TimeSpan.FromHours(1)));
+    }
+
+    [Fact]
+    public void The_device_s_own_files_are_never_swept()
+    {
+        // The flash's measured speeds and the kernels' are made of no model: nothing removes them.
+        var files = new[] { Working("flash.profile"), Working("kernels.txt"), Working("ffn-surface") };
+
+        Assert.Empty(CatalogueHousekeeping.PlanWorkingFiles(files, _ => false, Now, TimeSpan.FromHours(1)));
+    }
+
+    [Fact]
+    public void A_reading_of_what_is_in_use_that_fails_keeps_the_files()
+    {
+        var files = new[] { Working(TwoB + ".head"), Working(TwoB + ".ffn.partial", age: TimeSpan.FromDays(2)) };
+
+        var plan = CatalogueHousekeeping.PlanWorkingFiles(files, _ => throw new IOException("catalogue busy"), Now, TimeSpan.FromHours(1));
+
+        // In use, so the head stays; the cut-off copy still goes - it is begun again from nothing either way.
+        Assert.Equal(new[] { TwoB + ".ffn.partial" }, plan.Select(p => p.Name));
+    }
+
+    [Fact]
+    public void The_sweep_removes_what_serves_nobody_and_says_what_the_brain_s_folders_held()
+    {
+        var store = Path.Combine(_dir, "store");
+        var primed = Path.Combine(_dir, "primed");
+        Directory.CreateDirectory(store);
+        Directory.CreateDirectory(primed);
+
+        string Put(string folder, string name, int bytes, TimeSpan age)
+        {
+            var path = Path.Combine(folder, name);
+            File.WriteAllBytes(path, new byte[bytes]);
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow - age);
+            return path;
+        }
+
+        var keptHead = Put(store, TwoB + ".head", 4096, TimeSpan.FromDays(3));
+        var goneHead = Put(store, NineB + ".head", 2048, TimeSpan.FromDays(3));
+        var record = Put(store, IndexingQueue.RecordName(NineB), 64, TimeSpan.FromDays(3));
+        var cutOff = Put(store, TwoB + ".ffn.partial", 1024, TimeSpan.FromHours(5));
+        var device = Put(store, "flash.profile", 128, TimeSpan.FromDays(30));
+        var start = Put(primed, "0123456789abcdef.primed", 512, TimeSpan.FromDays(1));
+        var said = new List<string>();
+
+        var freed = CatalogueHousekeeping.SweepWorkingFiles(store, model => model == TwoB, TimeSpan.FromHours(1), said.Add, [primed]);
+
+        Assert.Equal(2048 + 1024, freed);
+        Assert.False(File.Exists(goneHead));
+        Assert.False(File.Exists(cutOff));
+        Assert.True(File.Exists(keptHead));
+        Assert.True(File.Exists(record));
+        Assert.True(File.Exists(device));
+        Assert.True(File.Exists(start), "a primed start is the engine's to let go, never this sweep's");
+
+        // SAID EVERY TIME: what each model's files hold, each file that went and why, and the total.
+        Assert.Contains(said, s => s.StartsWith($"working files of {TwoB}:", StringComparison.Ordinal));
+        Assert.Contains(said, s => s.StartsWith($"removed {NineB}.head", StringComparison.Ordinal));
+        Assert.Contains(said, s => s.StartsWith("working files in primed:", StringComparison.Ordinal));
+        Assert.Contains(said, s => s.StartsWith("the brain's working files held", StringComparison.Ordinal) && s.Contains("2 to remove", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_sweep_of_working_files_that_are_not_there_is_not_an_error()
+    {
+        var said = new List<string>();
+        Assert.Equal(0, CatalogueHousekeeping.SweepWorkingFiles(Path.Combine(_dir, "nope"), _ => false, TimeSpan.FromHours(1), said.Add));
+        Assert.Equal(0, CatalogueHousekeeping.SweepWorkingFiles(null, _ => false, TimeSpan.FromHours(1), said.Add));
+        Assert.Contains(said, s => s.StartsWith("the brain's working files held 0 MB", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(1_800_000_000L, 108_000_000_000L, true)]    // the P30: 1.8 GB free of 108, a tenth is 10.8
+    [InlineData(11_000_000_000L, 108_000_000_000L, false)]
+    [InlineData(1_800_000_000L, 0L, false)]                 // the total unknown: not hurried on a guess
+    [InlineData(0L, 108_000_000_000L, false)]               // the free space unknown
+    public void A_phone_below_a_tenth_free_is_short_of_space(long free, long total, bool shortOfSpace)
+        => Assert.Equal(shortOfSpace, CatalogueHousekeeping.ShortOfSpace(free, total));
 }

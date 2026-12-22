@@ -14,6 +14,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -38,6 +39,7 @@ public sealed class OnnxTextEmbedder : ITextEmbedder, IEmbeddingEncoder, IDispos
     private readonly SentencePieceUnigram _pieces;
     private readonly object _gate = new();
     private InferenceSession? _session;
+    private long _lastUsed;
     private int _dimension;
     private bool _disposed;
 
@@ -140,7 +142,21 @@ public sealed class OnnxTextEmbedder : ITextEmbedder, IEmbeddingEncoder, IDispos
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            _lastUsed = Stopwatch.GetTimestamp();
             return _session ??= OnnxSessionFactory.Open(_modelPath);
+        }
+    }
+
+    /// <summary>Closes the graph when no sentence has come for <paramref name="idle"/>; true when it did. It opens again on use.</summary>
+    internal bool LetGoAfter(TimeSpan idle)
+    {
+        if (!IsOpen) return false;          // and without the gate: a sentence being embedded holds it
+        lock (_gate)
+        {
+            if (_session is null || Stopwatch.GetElapsedTime(_lastUsed) < idle) return false;
+            _session.Dispose();
+            _session = null;
+            return true;
         }
     }
 

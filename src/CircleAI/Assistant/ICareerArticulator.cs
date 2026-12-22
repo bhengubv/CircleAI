@@ -25,4 +25,14 @@ public interface ICareerArticulator
     /// only ever a PROPOSAL - the person confirms it before it is stored.
     /// </remarks>
     Task<string?> SuggestAsync(string rawAnswer, CancellationToken ct = default);
+
+    /// <summary>
+    /// A clearer, CV-ready wording of an answer that was kept, whatever question has come since; or null to leave it as it is.
+    /// </summary>
+    /// <remarks>
+    /// AFTER, NOT INSTEAD OF (2026-12-17). Asked for before the answer was kept, the offer stood between somebody and the next
+    /// question: on AngelDust, with a brain that writes a word or two a second, one line of a manager's CV was still "being
+    /// worded better" after five minutes. The person goes on; the offer comes when it comes.
+    /// </remarks>
+    Task<string?> SuggestAsync(KeptAnswer kept, CancellationToken ct = default) => SuggestAsync(kept.Said, ct);
 }

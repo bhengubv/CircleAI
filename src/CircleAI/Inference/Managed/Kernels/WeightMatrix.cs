@@ -8,8 +8,8 @@
 //   Q8_0  activations quantised to Q8_0 exactly as Q8Activations rounds them. Each block's 32
 //         products are summed as an exact integer, then sum += isum * (dw * dx), block by block:
 //         the order of the fork's generic ggml_vec_dot_q8_0_q8_0, which its shipped Windows build
-//         (compiled without AVX) runs. The AVX2 path sums each block in vector lanes and then
-//         exactly, so it equals the scalar path to the last bit.
+//         (compiled without AVX) runs. The vector paths sum each block in lanes and then
+//         exactly, so they equal the scalar path to the last bit.
 //   F16   activations rounded to fp16, the vec_dot_type of F16. A product of two fp16 values is
 //         exact in fp32; the products are summed in double, as the fork's scalar path sums them.
 //   F32   fp32 products summed in double, as the fork's scalar ggml_vec_dot_f32.
@@ -19,11 +19,17 @@
 // A tile's rows stay in cache while every activation row passes them, and each output is summed
 // in the same order whichever thread takes its tile.
 //
+// A PHONE HAS A PATH OF ITS OWN (2026-12-17). These products ran "scalar or AVX2", and a phone has no
+// AVX2: on the P30 the 2B's eyes took a photo's 1,024 patches one multiplication at a time, were not
+// done after 185 seconds on four big cores, and the person was told "that took me too long". The
+// 128-bit path multiplies with the processor's own dot product or widening multiply where it has one.
+//
 // One product at a time per ProductScratch: it holds the converted activations and the threads'
 // share-out.
 
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 using CircleAI.Inference.Managed.Gguf;
 using CircleAI.Inference.Managed.Runtime;
@@ -35,6 +41,10 @@ public sealed unsafe class WeightMatrix
 {
     /// <summary>Output rows one worker claims at a time.</summary>
     internal const int TileRows = 16;
+
+    // Activation rows a tile's rows are summed against before the next of them: what a core's first cache
+    // holds beside four rows of the widest weight, so neither is fetched again for every product.
+    private const int TokenBlock = 16;
 
     private const int Q8Block = 32;
     private const int Q8BlockBytes = 34;
@@ -88,8 +98,22 @@ public sealed unsafe class WeightMatrix
     /// <summary>Rows: the width of an output row.</summary>
     public int Rows { get; }
 
-    /// <summary>The fastest path for a product on this CPU and runtime.</summary>
-    public static KernelPath Best { get; } = Avx2.IsSupported ? KernelPath.Avx2 : KernelPath.Scalar;
+    /// <summary>
+    /// The fastest path for a product on this CPU and runtime - or the plain sums while
+    /// <see cref="KernelChoice.ScalarOnly"/> holds vector instructions off (S6).
+    /// </summary>
+    public static KernelPath Best => KernelChoice.Pick(
+        Avx2.IsSupported ? KernelPath.Avx2 : Vector128.IsHardwareAccelerated ? KernelPath.Vector128 : KernelPath.Scalar);
+
+    /// <summary>What <paramref name="path"/> multiplies with here, as a log line names it.</summary>
+    public static string Named(KernelPath path) => path switch
+    {
+        KernelPath.Avx2 => "AVX2",
+        KernelPath.Vector128 when Dp.IsSupported => "dot-product instructions",
+        KernelPath.Vector128 when AdvSimd.Arm64.IsSupported => "widening multiplies",
+        KernelPath.Vector128 => "128-bit vectors",
+        _ => "plain sums",
+    };
 
     /// <summary>
     /// <paramref name="y"/>[t * Rows + r] = row r of the weight dotted with row t of
@@ -97,9 +121,40 @@ public sealed unsafe class WeightMatrix
     /// for the first <paramref name="tokens"/> rows, on <paramref name="path"/> (the fastest here
     /// unless given).
     /// </summary>
-    public void Multiply(float[] x, int tokens, float[] y, float[]? bias, ProductScratch scratch, WorkerPool? pool, KernelPath? path = null)
+    public void Multiply(float[] x, int tokens, float[] y, float[]? bias, ProductScratch scratch, WorkerPool? pool, KernelPath? path = null) =>
+        Multiply(x, tokens, y, bias, scratch, pool, path ?? Best, (Rows + TileRows - 1) / TileRows);
+
+    /// <summary>
+    /// Whether <paramref name="path"/> gives the plain sums' answers on this weight here: its first rows against five
+    /// made-up activation rows - four together and one over - both ways. To the last bit for Q8_0, whose blocks are whole
+    /// numbers.
+    /// </summary>
+    /// <remarks>
+    /// A PHONE CHECKS ITS OWN VECTORS BEFORE IT TRUSTS THEM. The instructions a phone multiplies with run on no machine this is
+    /// built on, so nothing there can say they are right; this says it on the phone itself, in well under a millisecond, and
+    /// a wrong answer costs the speed and never the picture.
+    /// </remarks>
+    internal bool Agrees(KernelPath path)
     {
-        var kernel = path ?? Best;
+        const int tokens = 5;
+        var random = new Random(Columns);
+        var x = new float[tokens * Columns];
+        for (var i = 0; i < x.Length; i++) x[i] = (float)(random.NextDouble() * 2 - 1);
+        var plain = new float[tokens * Rows];
+        var quick = new float[tokens * Rows];
+        var scratch = new ProductScratch();
+        Multiply(x, tokens, plain, null, scratch, null, KernelPath.Scalar, tiles: 1);
+        Multiply(x, tokens, quick, null, scratch, null, path, tiles: 1);
+        for (var i = 0; i < plain.Length; i++)
+        {
+            var near = Type == GgmlType.Q8_0 ? plain[i] == quick[i] : MathF.Abs(plain[i] - quick[i]) <= 1e-5f * MathF.Max(1f, MathF.Abs(plain[i]));
+            if (!near) return false;
+        }
+        return true;
+    }
+
+    private void Multiply(float[] x, int tokens, float[] y, float[]? bias, ProductScratch scratch, WorkerPool? pool, KernelPath kernel, int tiles)
+    {
         ArgumentNullException.ThrowIfNull(x);
         ArgumentNullException.ThrowIfNull(y);
         ArgumentNullException.ThrowIfNull(scratch);
@@ -107,7 +162,8 @@ public sealed unsafe class WeightMatrix
         if (x.Length < (long)tokens * Columns) throw new ArgumentException($"{tokens} rows of {Columns} do not fit {x.Length} values.", nameof(x));
         if (y.Length < (long)tokens * Rows) throw new ArgumentException($"{tokens} rows of {Rows} do not fit {y.Length} values.", nameof(y));
         if (bias is not null && bias.Length != Rows) throw new ArgumentException($"A bias takes {Rows} values.", nameof(bias));
-        if (kernel is not (KernelPath.Scalar or KernelPath.Avx2)) throw new ArgumentOutOfRangeException(nameof(path), kernel, "Products run Scalar or Avx2.");
+        if (kernel is not (KernelPath.Scalar or KernelPath.Vector128 or KernelPath.Avx2))
+            throw new ArgumentOutOfRangeException(nameof(kernel), kernel, "Products run Scalar, Vector128 or Avx2.");
         if (kernel == KernelPath.Avx2 && !Avx2.IsSupported) throw new PlatformNotSupportedException("AVX2 is not available here.");
         if (tokens == 0) return;
 
@@ -130,7 +186,7 @@ public sealed unsafe class WeightMatrix
         }
 
         var work = scratch.Job;
-        work.Set(this, Type == GgmlType.F32 ? x : scratch.Rounded, tokens, y, bias, kernel);
+        work.Set(this, Type == GgmlType.F32 ? x : scratch.Rounded, tokens, y, bias, kernel, tiles);
         try
         {
             if (pool is null) work.Execute(0, 1);
@@ -165,26 +221,47 @@ public sealed unsafe class WeightMatrix
                 }
                 fixed (sbyte* xq = job.Scratch.Quants)
                 fixed (float* xs = job.Scratch.Scales)
+                fixed (float* add = bias)   // null when there is none
                 {
-                    for (var tok = 0; tok < tokens; tok++)
+                    // FOUR ROWS OF THE WEIGHT AGAINST A FEW ACTIVATION ROWS, then the next four: the widest weight's tile is
+                    // 70 KB, more than a phone's first cache, and a whole tile for each activation row fetched it every time.
+                    for (var from = 0; from < tokens; from += TokenBlock)
                     {
-                        var xrow = xq + (long)tok * Columns;
-                        var xsc = xs + (long)tok * blocks;
-                        var yrow = y + (long)tok * Rows;
+                        var to = Math.Min(tokens, from + TokenBlock);
                         var r = r0;
-                        if (job.Path == KernelPath.Avx2)
+                        for (; job.Path != KernelPath.Scalar && r + 4 <= r1; r += 4)
                         {
-                            for (; r + 4 <= r1; r += 4)
+                            var rows4 = data + r * _rowBytes;
+                            var ws = t + (r - r0) / 4 * blocks * 4;
+                            if (job.Path == KernelPath.Avx2)
                             {
-                                var sums = DotQ8Avx2x4(data + r * _rowBytes, _rowBytes, xrow, xsc, t + (r - r0) / 4 * blocks * 4, blocks);
-                                for (var k = 0; k < 4; k++) yrow[r + k] = bias is null ? sums.GetElement(k) : sums.GetElement(k) + bias[r + k];
+                                for (var tok = from; tok < to; tok++)
+                                {
+                                    var sums = DotQ8Avx2x4(rows4, _rowBytes, xq + (long)tok * Columns, xs + (long)tok * blocks, ws, blocks);
+                                    if (add != null) sums = Sse.Add(sums, Sse.LoadVector128(add + r));
+                                    Sse.Store(y + (long)tok * Rows + r, sums);
+                                }
+                                continue;
+                            }
+                            for (var tok = from; tok < to; tok += 4)
+                            {
+                                // Four activation rows together; where fewer are left, the last goes in again in their place.
+                                int b = Math.Min(tok + 1, to - 1), c = Math.Min(tok + 2, to - 1), d = Math.Min(tok + 3, to - 1);
+                                DotQ8x4x4(rows4, _rowBytes, ws, blocks, add == null ? null : add + r,
+                                    new(xq + (long)tok * Columns, xs + (long)tok * blocks, y + (long)tok * Rows + r),
+                                    new(xq + (long)b * Columns, xs + (long)b * blocks, y + (long)b * Rows + r),
+                                    new(xq + (long)c * Columns, xs + (long)c * blocks, y + (long)c * Rows + r),
+                                    new(xq + (long)d * Columns, xs + (long)d * blocks, y + (long)d * Rows + r));
                             }
                         }
                         for (; r < r1; r++)
                         {
                             var ws = t + (r - r0) / 4 * blocks * 4 + (r - r0) % 4;
-                            var sum = DotQ8Scalar(data + r * _rowBytes, xrow, xsc, ws, blocks);
-                            yrow[r] = bias is null ? sum : sum + bias[r];
+                            for (var tok = from; tok < to; tok++)
+                            {
+                                var sum = DotQ8Scalar(data + r * _rowBytes, xq + (long)tok * Columns, xs + (long)tok * blocks, ws, blocks);
+                                y[(long)tok * Rows + r] = add == null ? sum : sum + add[r];
+                            }
                         }
                     }
                 }
@@ -217,7 +294,12 @@ public sealed unsafe class WeightMatrix
                     for (var r = r0; r < r1; r++)
                     {
                         var w = rows + (long)(r - r0) * Columns;
-                        var sum = job.Path == KernelPath.Avx2 ? DotFloatAvx(w, xrow, Columns) : DotFloatScalar(w, xrow, Columns);
+                        var sum = job.Path switch
+                        {
+                            KernelPath.Avx2 => DotFloatAvx(w, xrow, Columns),
+                            KernelPath.Vector128 => DotFloat128(w, xrow, Columns),
+                            _ => DotFloatScalar(w, xrow, Columns),
+                        };
                         yrow[r] = bias is null ? sum : sum + bias[r];
                     }
                 }
@@ -272,6 +354,120 @@ public sealed unsafe class WeightMatrix
         return sum;
     }
 
+    // One activation row: its quantised values, its blocks' scales, and where its four sums go.
+    private readonly struct ActivationRow(sbyte* values, float* scales, float* sums)
+    {
+        public readonly sbyte* Values = values;
+        public readonly float* Scales = scales;
+        public readonly float* Sums = sums;
+    }
+
+    // Four rows against four activation rows on 128-bit vectors, a phone's width: each block's 32 products a row summed exactly
+    // (Dot32), the rows' totals brought side by side, then scaled and added to each row's own running sum block by block, in
+    // the scalar order - so every sum equals DotQ8Scalar's to the last bit. The bias is added as the sums are written.
+    //
+    // FETCHING IS WHAT A PHONE PAYS FOR. Measured on the P30's A73 on 2026-12-17 a widening multiply takes 1.25 cycles and a
+    // vector load about two, and it is a multiply a cycle at best whatever else is done. Two activation rows to a fetch of the
+    // weights left a photo's tower thirty seconds there, so four share it; more would not stay in the registers. Each local is
+    // assigned once, because the JIT copies a register to take the lower half of one assigned twice (Ptq1Pair).
+    private static void DotQ8x4x4(byte* w, long rowBytes, float* ws, int blocks, float* bias,
+        ActivationRow a, ActivationRow b, ActivationRow c, ActivationRow d)
+    {
+        sbyte* xa = a.Values, xb = b.Values, xc = c.Values, xd = d.Values;
+        float* sa = a.Scales, sb = b.Scales, sc = c.Scales, sd = d.Scales;
+        var sumA = Vector128<float>.Zero;
+        var sumB = Vector128<float>.Zero;
+        var sumC = Vector128<float>.Zero;
+        var sumD = Vector128<float>.Zero;
+        for (var k = 0; k < blocks; k++)
+        {
+            var at = k * Q8Block;
+            var a0 = Vector128.Load(xa + at);
+            var a1 = Vector128.Load(xa + at + 16);
+            var b0 = Vector128.Load(xb + at);
+            var b1 = Vector128.Load(xb + at + 16);
+            var c0 = Vector128.Load(xc + at);
+            var c1 = Vector128.Load(xc + at + 16);
+            var d0 = Vector128.Load(xd + at);
+            var d1 = Vector128.Load(xd + at + 16);
+
+            // The weight's rows, one after another: each against all four, then folded with the row before it.
+            var row0 = (sbyte*)(w + k * Q8BlockBytes + 2);
+            var row1 = row0 + rowBytes;
+            var row2 = row1 + rowBytes;
+            var row3 = row2 + rowBytes;
+
+            var lo0 = Vector128.Load(row0);
+            var hi0 = Vector128.Load(row0 + 16);
+            var pa0 = Dot32(lo0, hi0, a0, a1);
+            var pb0 = Dot32(lo0, hi0, b0, b1);
+            var pc0 = Dot32(lo0, hi0, c0, c1);
+            var pd0 = Dot32(lo0, hi0, d0, d1);
+            var lo1 = Vector128.Load(row1);
+            var hi1 = Vector128.Load(row1 + 16);
+            var a01 = Pairs(pa0, Dot32(lo1, hi1, a0, a1));
+            var b01 = Pairs(pb0, Dot32(lo1, hi1, b0, b1));
+            var c01 = Pairs(pc0, Dot32(lo1, hi1, c0, c1));
+            var d01 = Pairs(pd0, Dot32(lo1, hi1, d0, d1));
+
+            var lo2 = Vector128.Load(row2);
+            var hi2 = Vector128.Load(row2 + 16);
+            var pa2 = Dot32(lo2, hi2, a0, a1);
+            var pb2 = Dot32(lo2, hi2, b0, b1);
+            var pc2 = Dot32(lo2, hi2, c0, c1);
+            var pd2 = Dot32(lo2, hi2, d0, d1);
+            var lo3 = Vector128.Load(row3);
+            var hi3 = Vector128.Load(row3 + 16);
+            var a23 = Pairs(pa2, Dot32(lo3, hi3, a0, a1));
+            var b23 = Pairs(pb2, Dot32(lo3, hi3, b0, b1));
+            var c23 = Pairs(pc2, Dot32(lo3, hi3, c0, c1));
+            var d23 = Pairs(pd2, Dot32(lo3, hi3, d0, d1));
+
+            var scales = Vector128.Load(ws + k * 4);
+            sumA += Vector128.ConvertToSingle(Pairs(a01, a23)) * (scales * sa[k]);
+            sumB += Vector128.ConvertToSingle(Pairs(b01, b23)) * (scales * sb[k]);
+            sumC += Vector128.ConvertToSingle(Pairs(c01, c23)) * (scales * sc[k]);
+            sumD += Vector128.ConvertToSingle(Pairs(d01, d23)) * (scales * sd[k]);
+        }
+        if (bias != null)
+        {
+            var add = Vector128.Load(bias);
+            sumA += add;
+            sumB += add;
+            sumC += add;
+            sumD += add;
+        }
+        sumA.Store(a.Sums);
+        sumB.Store(b.Sums);
+        sumC.Store(c.Sums);
+        sumD.Store(d.Sums);
+    }
+
+    // 32 signed products summed four ways, exactly: by the dot-product instruction (ARMv8.2), else by the widening multiply
+    // every 64-bit ARM has - two products of at most 128 x 127 fit in 16 bits, so a pair is added there before it is widened -
+    // else by widening first, on any 128-bit vectors. What a lane holds differs; the four together are the same whole number.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<int> Dot32(Vector128<sbyte> q0, Vector128<sbyte> q1, Vector128<sbyte> v0, Vector128<sbyte> v1)
+    {
+        if (Dp.IsSupported) return Dp.DotProduct(Dp.DotProduct(Vector128<int>.Zero, q0, v0), q1, v1);
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            var lo = AdvSimd.MultiplyWideningUpperAndAdd(AdvSimd.MultiplyWideningLower(q0.GetLower(), v0.GetLower()), q0, v0);
+            var hi = AdvSimd.MultiplyWideningUpperAndAdd(AdvSimd.MultiplyWideningLower(q1.GetLower(), v1.GetLower()), q1, v1);
+            return AdvSimd.AddPairwiseWideningAndAdd(AdvSimd.AddPairwiseWidening(lo), hi);
+        }
+        var p0 = Vector128.WidenLower(q0) * Vector128.WidenLower(v0) + Vector128.WidenUpper(q0) * Vector128.WidenUpper(v0);
+        var p1 = Vector128.WidenLower(q1) * Vector128.WidenLower(v1) + Vector128.WidenUpper(q1) * Vector128.WidenUpper(v1);
+        return Vector128.WidenLower(p0) + Vector128.WidenUpper(p0) + Vector128.WidenLower(p1) + Vector128.WidenUpper(p1);
+    }
+
+    // Each neighbouring pair of two vectors added: a's two sums, then b's.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<int> Pairs(Vector128<int> a, Vector128<int> b) =>
+        AdvSimd.Arm64.IsSupported ? AdvSimd.Arm64.AddPairwise(a, b)
+        : Ssse3.IsSupported ? Ssse3.HorizontalAdd(a, b)
+        : Vector128.Create(a.GetElement(0) + a.GetElement(1), a.GetElement(2) + a.GetElement(3), b.GetElement(0) + b.GetElement(1), b.GetElement(2) + b.GetElement(3));
+
     // fp32 products summed in double, as the fork's scalar ggml_vec_dot_f32 and _f16.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float DotFloatScalar(float* w, float* x, int n)
@@ -297,6 +493,31 @@ public sealed unsafe class WeightMatrix
         }
         var s = Avx.Add(lo, hi);
         double sum = s.GetElement(0) + s.GetElement(1) + s.GetElement(2) + s.GetElement(3);
+        for (; i < n; i++) sum += w[i] * x[i];
+        return (float)sum;
+    }
+
+    // The AVX path's sums on 128-bit vectors: the same eight products a step in the same lanes, so the same answer to the bit.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float DotFloat128(float* w, float* x, int n)
+    {
+        var s0 = Vector128<double>.Zero;
+        var s1 = Vector128<double>.Zero;
+        var s2 = Vector128<double>.Zero;
+        var s3 = Vector128<double>.Zero;
+        var i = 0;
+        for (; i + 8 <= n; i += 8)
+        {
+            var lo = Vector128.Load(w + i) * Vector128.Load(x + i);
+            var hi = Vector128.Load(w + i + 4) * Vector128.Load(x + i + 4);
+            s0 += Vector128.WidenLower(lo);
+            s1 += Vector128.WidenUpper(lo);
+            s2 += Vector128.WidenLower(hi);
+            s3 += Vector128.WidenUpper(hi);
+        }
+        s0 += s2;
+        s1 += s3;
+        double sum = s0.GetElement(0) + s0.GetElement(1) + s1.GetElement(0) + s1.GetElement(1);
         for (; i < n; i++) sum += w[i] * x[i];
         return (float)sum;
     }
@@ -344,7 +565,7 @@ public sealed class ProductScratch
         public float[]? Bias { get; private set; }
         public KernelPath Path { get; private set; }
 
-        public void Set(WeightMatrix matrix, float[] x, int tokens, float[] y, float[]? bias, KernelPath path)
+        public void Set(WeightMatrix matrix, float[] x, int tokens, float[] y, float[]? bias, KernelPath path, int tiles)
         {
             Matrix = matrix;
             X = x;
@@ -352,7 +573,7 @@ public sealed class ProductScratch
             Y = y;
             Bias = bias;
             Path = path;
-            _tiles = (matrix.Rows + WeightMatrix.TileRows - 1) / WeightMatrix.TileRows;
+            _tiles = tiles;
             _next = 0;
         }
 

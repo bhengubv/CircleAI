@@ -1,7 +1,13 @@
 <?xml version="1.0" encoding="UTF-8" ?>
+<!-- THE WINDOW MAKES ROOM FOR THE KEYBOARD (2026-12-17). Left alone, MAUI asks Android to push the window up instead of
+     making it smaller; from Android 15 a window that reaches behind the bars is not pushed either, and on AngelDust the box
+     in Chat was behind the keyboard altogether: somebody typed without seeing a word of it, or Send. The other half is the
+     page's SafeAreaEdges. -->
 <Application xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
              xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
              xmlns:local="clr-namespace:CircleAI.Samples.App"
+             xmlns:android="clr-namespace:Microsoft.Maui.Controls.PlatformConfiguration.AndroidSpecific;assembly=Microsoft.Maui.Controls"
+             android:Application.WindowSoftInputModeAdjust="Resize"
              x:Class="CircleAI.Samples.App.App">
     <Application.Resources>
         <ResourceDictionary>

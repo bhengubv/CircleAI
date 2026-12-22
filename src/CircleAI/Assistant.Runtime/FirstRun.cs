@@ -246,8 +246,20 @@ public static class FirstRun
             }
         }
 
+        // A BRAIN THAT SEES FOR ITSELF NEEDS NO PICTURE MODEL BESIDE IT (the owner, 2026-12-16: "Yes, swap them"). With its
+        // picture file here or on its way, a picture model of its own is not planned: housekeeping takes that one off the
+        // device, and planned again it would be fetched and removed by turns.
+        bool BrainSees() =>
+            steps.Any(s => CircleAI.Inference.BrainCompanions.IsTower(s.Model))
+            || registry.AllModels.Any(b => b.Modality == ModelModality.Chat && !b.Retired && loader.ModelPresent(b.Name)
+                   && CircleAI.Inference.EngineChoice.CanRun(b, brainEngines)
+                   && CircleAI.Inference.BrainCompanions.EyesHere(b, registry.AllModels, loader.ModelPresent) is not null);
+
         foreach (var (title, modality, named, speaks) in wanted)
         {
+            // After the brain in the list, so its picture file is planned by now where it fits.
+            if (named is null && modality == ModelModality.Vision && BrainSees()) continue;
+
             ModelEntry? pick;
             if (named is not null)
             {
@@ -395,8 +407,12 @@ public static class FirstRun
 
                     if (runs is not null)
                     {
-                        // THE BRAIN IS HERE; ITS EYES AND ITS DRAFTER MAY NOT BE (Step 4).
-                        AddCompanions(runs);
+                        // THE BRAIN IS HERE; ITS EYES AND ITS DRAFTER MAY NOT BE (Step 4). AND THEY ARE THE TALKING BRAIN'S: a
+                        // picture goes to the brain that holds the conversation, the best one the device keeps whole in RAM
+                        // (the supervisor's rule for its floor), not to a bigger one beside it that is read from flash. The
+                        // P30 holds the 2B, the 9B and the 27B, and each of them has eyes of its own.
+                        AddCompanions(CircleAI.Inference.ModelChoice.Best(
+                            presentHoldable.Where(m => CircleAI.Inference.ModelFit.CouldKeepInRam(m, probe))) ?? runs);
                         continue;
                     }
 
@@ -487,9 +503,11 @@ public static class FirstRun
         var planned = new HashSet<string>(steps.Select(s => s.Model.Name), StringComparer.OrdinalIgnoreCase);
 
         // AND NO COMPANION OF ANOTHER BRAIN: a tower or a drafter is fetched for the brain this
-        // device runs, above, and is dead weight beside any other.
+        // device runs, above, and is dead weight beside any other. Nor a picture model beside a brain that sees.
+        var brainSees = BrainSees();
         var rest = registry.AllModels
             .Where(m => !m.Retired)
+            .Where(m => !brainSees || !CircleAI.Inference.BrainCompanions.IsStandaloneEyes(m))
             .Where(m => m.Modality != ModelModality.Chat)
             .Where(m => !CircleAI.Inference.BrainCompanions.IsCompanion(m))
             .Where(m => CircleAI.Inference.EngineChoice.Opens(m, brainEngines))
@@ -500,7 +518,19 @@ public static class FirstRun
             .OrderBy(m => m.TotalBytes)
             .ToList();
 
-        foreach (var m in rest) steps.Add(new SetupStep(TitleFor(m), m.Modality, m));
+        // AND ONLY WHILE THEY FIT TOGETHER (2026-12-17). Each was asked whether it fits by itself, and by itself each one does:
+        // on AngelDust 77 downloads, 8.4 GB of them, were planned for a phone with 12.5 GB free, most of them voices for
+        // languages nobody there speaks. What the phone can spare is shared out: the list above first, then these, smallest
+        // first, until it is used up. THE LIST ABOVE IS NOT HELD TO IT: a phone that is nearly full still gets its brain, its
+        // ears and its voice. A language left out here arrives when somebody chooses it.
+        var room = CircleAI.Inference.DeviceModelAssessor.RoomToSpare(probe) is { } spare
+            ? spare - steps.Sum(s => s.Model.TotalBytes)
+            : long.MaxValue;
+        foreach (var m in rest)
+        {
+            if ((room -= m.TotalBytes) < 0) break;
+            steps.Add(new SetupStep(TitleFor(m), m.Modality, m));
+        }
 
         return steps;
     }

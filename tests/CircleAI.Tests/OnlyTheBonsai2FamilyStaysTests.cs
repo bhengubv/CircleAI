@@ -199,7 +199,7 @@ public sealed class OnlyTheBonsai2FamilyStaysTests : IDisposable
             "SmolVLM-256M-Instruct-MNN", "Piper-en_US-lessac-medium", "Whisper-tiny-ggml", "KWS-Zipformer-HeyB",
             "Granite-Embedding-107M-Multilingual",
         };
-        using var cat = Holding([NineB, TwoB, "Ternary-Bonsai-2-2B-Vision", OldQwen, .. others]);
+        using var cat = Holding([NineB, TwoB, OldQwen, .. others]);   // with no brain that sees (TheBrainsOwnEyesTests)
         new DeviceModelAssessor(cat, Shipped).Assess(device);
         foreach (var id in new[] { NineB, TwoB, OldQwen }) cat.RecordLoad(id);
 

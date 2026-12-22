@@ -359,7 +359,7 @@ public sealed class KimiVlGenerator : IChatGenerator, ISeeingGenerator
                     &MnnTokenRouter.OnTokenNative, GCHandle.ToIntPtr(sinkHandle));
 
                 if (rc < 0)
-                    throw new InvalidOperationException($"MNN vision generation failed with code {rc}.");
+                    throw new PictureNotReadException($"MNN vision generation failed with code {rc}.");
 
                 MnnTokenRouter.DrainRemainder(sink);
             }

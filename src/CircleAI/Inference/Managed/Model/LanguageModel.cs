@@ -4,7 +4,7 @@
 // the pinned fork's graph runs it (src/models/qwen35.cpp, delta-net-base.cpp, ggml-cpu ops):
 //
 //   x = the token's embedding row, turned back from the table's rotation - or, for an image token,
-//       the vision tower's output as it comes (ForwardImageToken), placed by its row and column
+//       the vision tower's output as it comes (ForwardImageToken, ForwardImageBatch), placed by its row and column
 //       through the h and w sections of the interleaved multi-section RoPE
 //   each layer:  h = rms(x) * attn_norm
 //                three of every four - Gated DeltaNet: qkv and z from h, beta and alpha from h
@@ -706,6 +706,48 @@ public sealed class LanguageModel
         if (index == columns * rows - 1) state.RopePosition = p + Math.Max(columns, rows);
     }
 
+    /// <summary>
+    /// Runs several of an image's tokens at the state's next positions, each placed as <see cref="ForwardImageToken"/> places
+    /// it and with its result to the last bit, but layer by layer: every product reads its weights once for all of them
+    /// (<see cref="ForwardBatch"/>).
+    /// </summary>
+    /// <remarks>
+    /// A PHOTO IS 256 TOKENS, AND THEY WENT IN ONE AT A TIME (2026-12-17) where words are read eight together - and on a device
+    /// that streams its layers from flash, every one of them was a pass over all the layers.
+    /// </remarks>
+    /// <param name="embeddings">The tokens' values, one token after another.</param>
+    /// <param name="first">The first one's place in the image.</param>
+    /// <param name="columns">The image's tokens across.</param>
+    /// <param name="rows">The image's tokens down.</param>
+    /// <param name="state">The state they extend.</param>
+    /// <param name="logits">Per token: its next-token logits, or null when nobody reads them.</param>
+    public void ForwardImageBatch(ReadOnlySpan<float> embeddings, int first, int columns, int rows, ModelState state, IReadOnlyList<float[]?> logits)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(logits);
+        var c = Config;
+        if (embeddings.Length % c.Embedding != 0) throw new ArgumentException($"Image tokens are {c.Embedding} values each; {embeddings.Length} is not whole tokens.", nameof(embeddings));
+        var n = embeddings.Length / c.Embedding;
+        if (n == 0) return;
+        if (columns <= 0 || rows <= 0) throw new ArgumentOutOfRangeException(nameof(columns), $"A grid of {columns}x{rows} holds no tokens.");
+        if (first < 0 || first + n > columns * rows) throw new ArgumentOutOfRangeException(nameof(first), first, $"The image holds {columns * rows} tokens.");
+        if (logits.Count != n) throw new ArgumentException("One logits slot per token.", nameof(logits));
+        if (state.Position + n > state.Capacity) throw new InvalidOperationException($"The state holds {state.Capacity} tokens; {n} more do not fit.");
+        CheckFfn();
+
+        var started = Stopwatch.GetTimestamp();
+        var faults = PageFaults.Now();
+        var b = Batch(n);
+        var p = state.RopePosition; // where the image starts, until its last token has run
+        for (var i = 0; i < n; i++)
+        {
+            embeddings.Slice(i * c.Embedding, c.Embedding).CopyTo(b.X[i]);
+            b.Place[i] = (p, p + (first + i) / columns, p + (first + i) % columns);
+        }
+        RunBatch(b, n, state, logits, null, started, faults);
+        if (first + n == columns * rows) state.RopePosition = p + Math.Max(columns, rows);
+    }
+
     private void Check(ModelState state, Span<float> logits)
     {
         if (state.Position >= state.Capacity && state.Spill is null) throw new InvalidOperationException($"The state holds {state.Capacity} tokens and is full.");
@@ -914,9 +956,22 @@ public sealed class LanguageModel
         var started = Stopwatch.GetTimestamp();
         var faults = PageFaults.Now();
         var b = Batch(n);
-        for (var i = 0; i < n; i++) Embed(tokens[i], b.X[i]);
-        var position = state.Position;
         var rope = state.RopePosition; // text: each token one further, as Forward places it
+        for (var i = 0; i < n; i++)
+        {
+            Embed(tokens[i], b.X[i]);
+            b.Place[i] = (rope + i, rope + i, rope + i);
+        }
+        RunBatch(b, n, state, logits, nextn, started, faults);
+        state.RopePosition = rope + n;
+    }
+
+    // The batch's n tokens, their inputs in b.X and their rotary places in b.Place, through every layer and - for those whose
+    // logits or h_nextn are wanted - the head. The state stands after them; where the next token turns is the caller's to say.
+    private void RunBatch(BatchBuffers b, int n, ModelState state, IReadOnlyList<float[]?> logits, IReadOnlyList<float[]?>? nextn, long started, (long Minor, long Major)? faults)
+    {
+        var c = Config;
+        var position = state.Position;
         for (var il = 0; il < c.Layers; il++)
         {
             // WORK THAT STANDS ASIDE (the indexing queue's Watch): asked before each layer, so whoever is waiting for the
@@ -954,7 +1009,7 @@ public sealed class LanguageModel
                         b.Qg[i].CopyTo(_qg, 0);
                         b.K[i].CopyTo(_k, 0);
                         b.V[i].CopyTo(_v, 0);
-                        RopeAngles(rope + i, rope + i, rope + i);
+                        RopeAngles(b.Place[i].T, b.Place[i].H, b.Place[i].W);
                         AttentionCore(il, layer, state, position + i);
                         _attn.CopyTo(b.Attn[i], 0);
                     }
@@ -1014,7 +1069,6 @@ public sealed class LanguageModel
             }
         }
         state.Position += n;
-        state.RopePosition = rope + n;
 
         var head = Stopwatch.GetTimestamp();
         var heads = 0;
@@ -1103,6 +1157,7 @@ public sealed class LanguageModel
             Head = new int[size];
             Keys = new long[size];
             Order = new int[size];
+            Place = new (int, int, int)[size];
         }
 
         public int Size { get; }
@@ -1121,6 +1176,7 @@ public sealed class LanguageModel
         public int[] Head { get; }
         public long[] Keys { get; }   // the index's words in the order it serves them: group, then place (Grouped)
         public int[] Order { get; }
+        public (int T, int H, int W)[] Place { get; }   // each token's rotary position: the same three for a word
     }
 
     // The products of several weights that read the same activations, for each of the first n

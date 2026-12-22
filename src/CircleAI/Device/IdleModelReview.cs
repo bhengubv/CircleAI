@@ -19,6 +19,11 @@
 // on its cable was never idle by the screen. Doze would be stricter and wrong - a phone in
 // doze will not run this timer at all, so waiting for it means waiting for the phone to
 // wake, which is the moment the person IS using it.
+//
+// AND IT TIDIES BEFORE IT ASKS (2026-12-22). The host's housekeeping runs first at every
+// review (CircleNeuronService.Housekeep), and on a phone below its free-space floor at most
+// once an hour whether or not it is idle: on the P30 housekeeping had run at start-up alone
+// while the phone filled to 99%.
 
 using Android.App;
 using Android.Content;
@@ -36,6 +41,7 @@ public static class IdleModelReview
     private static readonly object Gate = new();
     private static System.Threading.Timer? _timer;
     private static DateTimeOffset _lastReview = DateTimeOffset.MinValue;
+    private static DateTimeOffset _lastHousekeeping = DateTimeOffset.MinValue;
 
     /// <summary>
     /// The last Wolverine status line written, so the same one is not written again.
@@ -71,8 +77,9 @@ public static class IdleModelReview
             // THE FIRST REVIEW IS AN HOUR AWAY, NOT NOW. Start-up already asks what is
             // owed - ModelFetchService is launched from the same place this is - and a
             // second answer to the same question, computed seconds later from the same
-            // numbers, would only walk the model store again.
+            // numbers, would only walk the model store again. Housekeeping has just run at start-up too.
             _lastReview = DateTimeOffset.UtcNow;
+            _lastHousekeeping = _lastReview;
 
             _timer = new System.Threading.Timer(_ => Review(app), null, Tick, Tick);
         }
@@ -132,7 +139,21 @@ public static class IdleModelReview
                 }
             }
 
-            if (!CircleAI.Assistant.ModelReview.Due(idle, busy, since)) return;
+            // HOUSEKEEPING ON THE SAME CLOCK, AND BEFORE ANYTHING IS PULLED (the owner, 2026-12-22: "housekeeping should be
+            // doing its job - the full phone means it has been failing"). It ran at start-up alone, and this review fetched
+            // without ever tidying. Each review now tidies first - the owner's rule of 2026-10-23, housekeeping before
+            // pulling models. And a phone below its free-space floor is not left until somebody puts it down: it is tidied on
+            // this tick, once an hour at most, whoever holds it - a tidy removes only what no brain uses.
+            var due = CircleAI.Assistant.ModelReview.Due(idle, busy, since);
+            var tight = !due && !busy && ShortOfSpace()
+                        && DateTimeOffset.UtcNow - _lastHousekeeping >= CircleAI.Assistant.ModelReview.Every;
+            if (due || tight)
+            {
+                _lastHousekeeping = DateTimeOffset.UtcNow;
+                Housekeep(due ? "the hourly review" : "the phone is below its free-space floor");
+            }
+
+            if (!due) return;
             _lastReview = DateTimeOffset.UtcNow;
 
             var root = ModelFetchService.StorageDirectory;
@@ -163,6 +184,39 @@ public static class IdleModelReview
             // review that quietly stopped happening is indistinguishable from a phone
             // that has everything.
             global::Android.Util.Log.Warn(LogTag, "the review failed: " + ex.Message);
+        }
+    }
+
+    /// <summary>Runs the host's housekeeping, saying why; says so when no host has wired one.</summary>
+    private static void Housekeep(string why)
+    {
+        if (CircleNeuronService.Housekeep is not { } housekeep)
+        {
+            global::Android.Util.Log.Info(LogTag, $"no housekeeping is wired in this process; nothing tidied for {why}");
+            return;
+        }
+
+        try
+        {
+            housekeep(why);
+        }
+        catch (Exception ex)
+        {
+            global::Android.Util.Log.Warn(LogTag, $"housekeeping for {why} failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>Whether the phone is below its free-space floor (CatalogueHousekeeping.ShortOfSpace); false when it cannot say.</summary>
+    private static bool ShortOfSpace()
+    {
+        try
+        {
+            var probe = CircleAI.Core.DeviceProbe.Snapshot();
+            return CatalogueHousekeeping.ShortOfSpace(probe.StorageFreeBytes, probe.StorageTotalBytes);
+        }
+        catch
+        {
+            return false;   // a reading that fails is no sign the phone is short
         }
     }
 

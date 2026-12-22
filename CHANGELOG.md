@@ -6,6 +6,156 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [3.9.4] — 2026-12-22 — **It sees on a cheap phone, writes your CV, and stops filling the phone**
+
+Since 3.9.3 the P30 Lite describes a photo with its own brain, Circle AI writes a CV and a cover letter that are ready to
+send, the app can install its own service from our release, and the service tidies the phone while it runs. On the P30
+the first tidy removed a half-written 4.66 GB file that had stopped growing five days before, and the phone went from
+1.7 GB free to 4.9 GB.
+
+### Added — pictures on a cheap phone
+
+- **The brain's own eyes:** phones fetch the 2B's picture file (365 MB) with the brain, in place of SmolVLM, which failed
+  on every picture on the P30. With the brain on the phone, the 10 GB free-space rule is waived for that one file, which
+  must still leave 0.5 GB free. A brain that loaded before its file arrived starts seeing without a restart, and SmolVLM
+  is removed once the brain has loaded and its file is there.
+- **Looking at a picture on ARM:** the picture model multiplies 128 bits at a time and attends four by four, and a
+  picture's tokens go into the brain in batches. When the file opens, the fast path is checked against plain sums, and
+  plain sums are used if they differ. On the P30 the owner's first photo took 55 s, 31 s of it looking; after the faster
+  kernels a smaller picture took 26 s, 12 s of it looking.
+- **A photo is not cut off while it is looked at:** each layer counts as progress, so the two-minute limit on an ask that
+  makes none no longer ends it, and a stop lands between two layers.
+
+### Added — a CV and a cover letter
+
+- **The questions an employer wants answered:** an email address, earlier jobs (up to five) and referees (up to three).
+  A skipped question or a "no" is remembered and not asked again; only the name is asked for until it is given.
+- **Your own words, kept whole:** Next keeps the answer as it was said and brings the next question at once. Dates are read
+  as dates, a school answer is split into qualification, institution and year, and a dictated email address ("at … dot
+  com") is understood. On AngelDust 26 answers in a row went through without one wait for the brain.
+- **A clearer way to say it, later:** a suggestion arrives under the question after the answer is kept, one to three
+  minutes later on AngelDust, with "Keep mine" and "Use this". A suggestion that loses or adds a figure is dropped.
+- **The page that is sent is the page on the screen:** a skills cloud, largest for what the CV shows most (on a CV aimed at
+  a job, what the advert asks for), and references, on the screen and in the PDF.
+- **Aimed at a job advert:** a first version from the advert's own words comes at once, and the brain's reading replaces it
+  when it is ready (about three minutes on AngelDust). A skill the advert names is never dropped.
+- **A cover letter:** written at once from the person's own facts, and theirs to change. "Word it better" offers new words
+  paragraph by paragraph, keeping every figure, and changes made meanwhile are not written over. "Send CV and letter"
+  shares both PDFs at once.
+- **Saved where you can find it:** CV-<name>.pdf, CV-<name>-<job>.pdf and Cover-Letter-<name>-<job>.pdf open in the share
+  sheet and are listed under Settings > Documents.
+- **More later:** every section of You has "Add another", which opens the interview at that section; You shows the email
+  address and the referees.
+
+### Added — the app installs its own service
+
+- **No service, no dead end:** on a phone without Circle AI Service the app finds it in our latest release and offers it
+  with its size, for the phone's own processor (64-bit or 32-bit). One press downloads it with a percentage and a Stop
+  button, carries on after a broken connection, checks the file's SHA-256 against the release's list and that it is
+  signed with the app's own key, and hands it to Android's own installer. The app comes back by itself afterwards. Home's
+  circle says "It needs its brain first", and pressing it does the same.
+- **One question at a time on a new phone:** the microphone question waits until the lock's question is answered, and
+  coming back from Android's installer is not taken for turning the lock down.
+
+### Added — elsewhere
+
+- **Find has a tile** in Services, beside "Look it up".
+- **Web search writes one line to the log for each search:** the kind of reply, its status and its time, never what was
+  asked or found.
+
+### Changed
+
+- **Home's circle is sized by the screen:** four fifths of its width, and never taller than two fifths of its height. On
+  the P30 and AngelDust it went from 581 px and 508 px to about 834 px, 77% of the width.
+- **The CV's chores are work, not questions:** they go to the brain without showing in Chat, without a shortcut answer,
+  without being cut to an answer's length, and without the conversation, so each one reads 150 to 215 tokens where nine
+  in a row had grown to 2,721.
+- **The Windows service's file and product version** follow its version: 3.9.3's files said 1.1.0.0 for 1.2.0.
+- **For developers:** `IBrain.WorkAsync`; a work flag on asks (`AskSubmission.Work`, and a `work` column in asks.db that an
+  older file is given when it opens); a `Forget` verb on the link, for our own app past the device lock; `CareerInterviewer`;
+  `ProfileToCv.Render(profile, ids)` is obsolete. `SubmitAskAsync` and `AskDurablyAsync` take `work` before the
+  cancellation token, and `VisionTower.Load` and `Encode` take new optional parameters, so code built against 3.9.3 has to
+  be built again. The release script writes SHA256SUMS, which is how the app finds the service.
+
+### Deprecated
+
+- **.NET 9:** 3.9.4 is the last release that targets it. From 3.9.5 CircleAI targets .NET 10 only.
+
+### Security
+
+- **MailKit 4.18.2,** from 4.7.1.1: a STARTTLS injection (GHSA-9j88-vvj5-vhgr). It brings MimeKit 4.18.2, for a CRLF
+  injection (GHSA-g7hc-96xr-gvvx), and System.Security.Cryptography.Pkcs 10.0.13 in place of 8.0.1, for two denials of
+  service (GHSA-846f-f764-76mx, GHSA-2fmv-rv2c-59x7).
+- **Microsoft.Bcl.Cryptography 10.0.16 on .NET 9,** in place of the 10.0.13 that Pkcs brings there: a denial of service
+  (GHSA-jhxf-6qff-p2jg).
+- **The sample's Microsoft.AspNetCore.Components.Web 10.0.16,** from 10.0.9: a denial of service in
+  Microsoft.Extensions.Validation (GHSA-rqwp-67g9-2w53).
+
+### Fixed
+
+- **The phone filled up and nothing tidied it:** housekeeping ran only when the service started, never weighed free space,
+  and never looked at the brain's working files. It now runs a minute after a download lands, every hour while the phone
+  is idle before anything is fetched, and every hour while the phone has less than a tenth free. The working files of a
+  brain no slot runs go, and so does a half-written copy that has not grown for an hour, even for a brain in use. That is
+  the P30's 4.66 GB above.
+- **A brain that never finishes loading kept trying:** after the watchdog ended a load, the next try came 5 s later, and
+  never more than 5 minutes later. The wait now grows to 30 s, 2 minutes, 10, 30 and an hour. A brain that has never
+  finished a load on the phone is refused after five stopped loads in a row, removed, and not fetched again, as long as
+  another brain there answers.
+- **AngelDust deleted its 4B and fetched it again, over and over:** housekeeping took the floor's brain because the deep
+  slot's 9B is better, and setup fetched it back, 950 MB a time. Housekeeping now keeps whatever either slot would pick.
+- **A brain whose working files were emptied under it stopped answering:** on a 98% full AngelDust the 9B's 1.3 GB file
+  went from the cache, and every question was told "Part of my brain needs repairing. I'm fixing it" while nothing fixed
+  it. The next question is now answered from the model's own file while the store is written again; on AngelDust both
+  stores were written again with no row differing, and the answer ended as it should.
+- **A letter waited for a big brain that was still loading:** 2 min 39 s, against 12 s on the small one. Background work
+  goes to the big brain only when it is ready, or on its way and has answered on this phone before.
+- **Setup filled the phone:** it fetched every extra that fitted on its own, and AngelDust went from 12.5 GB free to 3.5 GB
+  in 40 minutes. The extras come only while together they leave 10 GB free, or a tenth of a smaller phone; the brain, the
+  ears, the wake word and the English voice always come.
+- **Forget me forgot the profile alone** and said everything was gone (3.9.1 to 3.9.3). It now also deletes the CV and
+  letter files, the words of every recording and their index, the chat and the draft on the screen, and pictures and sound
+  on their way, and has the service forget what it was told, its questions, the pictures and recordings it was sent, and
+  how you say your words. Whatever could not be deleted is named, and the button stays. Settings and logs stay.
+- **The keyboard hid the chat box on Android 16:** the window makes room for the keyboard now, and the bottom menu steps
+  aside while you type.
+- **"Say it" never listened where the microphone had not been allowed,** and said "I did not catch that." The circle, "Say
+  it" and recordings bring up Android's own question first, and a refusal says "Not allowed. It can still be typed to."
+- **The ears heard commands as names:** every listen was primed with a meeting's list of names, so "Search my memory" came
+  out as "Sechwa, Minari." A spoken turn is primed with what people say to an assistant: of 56 recorded commands, 52 open
+  their screen, against 46.
+- **A voice command Whisper heard as a loop did not open its screen:** a word or phrase said over and over is kept once.
+- **"Draft a document" offered help instead of the document** for a request such as "A short letter to my landlord about a
+  broken tap". The brain is told to write it out in full: 8 of 8 everyday requests were written, against 3.
+- **"Help me plan a trip" thought for a minute and then asked where to.** With no place or dates in it, it is asked "Where
+  do you want to go, and when?" at once.
+- **"How do you say good morning in French?" thought for 31 s first:** "How do you say…" and short requests to plan
+  something no longer make the brain think first.
+- **A picture the old picture model could not read was answered "Could you ask me again?"** Asking again cannot help, and
+  it now says "I can't read pictures on this phone yet, so I won't guess what's in this one."
+- **The search model held 416 to 459 MB for as long as the service ran.** It lets go after three quiet minutes, as the
+  brain does.
+- **A half-written optimised copy of a voice or of the search model stayed broken:** a copy is written under another name
+  and renamed when it is whole.
+- **A Wolverine tab's count was squeezed** by a long tab name.
+
+### Known limits
+
+- 3.9.3's limits still hold, except pictures on the P30: timers, alarms, reminders, music and calls are not there yet,
+  and it says so; the voice is a small model and sounds it; the live ears are English only and side-loaded; on a very
+  hot watch there can be room for one sentence only; and on Android 15 and later Android ends the service after six
+  hours when it runs without the microphone.
+- On the P30 the 27B still tries to load once an hour and never finishes. It loaded once in November, to build its index,
+  so the rule that refuses a brain that never finishes loading does not reach it. Its first try after the tidy wrote
+  2.8 GB of a new working file before it was stopped; that file goes at the first tidy after it has not grown for an hour.
+- "Write my CV in" is stored and used by nothing: the CV, the letter and their PDFs are in English.
+- On a phone where the big brain writes slowly, "Word it better" takes minutes: 5 min 19 s on AngelDust.
+- A suggestion can put a current job in the past tense ("I managed two shifts"); "Keep mine" keeps the person's words.
+- A download of the service waits for as long as a connection stays open without sending; Stop ends it. The downloaded
+  file stays in the app's cache after the install. "This phone can't reach our download page" is also what it says when
+  the release has no file for the phone.
+- On the web version, Forget me deletes the profile only.
+
 ## [3.9.3] — 2026-12-16 — **A C# engine of our own, and an assistant you can talk to on a cheap phone**
 
 Since 3.9.2 CircleAI has its own language model engine, written in C#, and the spoken assistant on top of

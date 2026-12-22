@@ -7,11 +7,18 @@
     and until now nothing on it said why - the link just reported that Circle AI was
     not installed, to somebody looking straight at the Circle AI they had installed.
 
-    AND THE WAY OUT IS A FILE, NOT A LINK. A phone with nothing on it cannot reach a
-    store or a mesh - fetching the brain over Aether would need AetherNetService,
-    which is itself another install, which is the same problem one step along. What
-    needs nothing at all is somebody who already has Circle AI handing over the
-    installer through Android's own share sheet. Bluetooth is the floor.
+    IT LOOKS FOR THE OTHER HALF ITSELF, AND OFFERS IT. This said what was missing, that
+    another phone could send it, and where a switch was - and on AngelDust on 2026-12-17
+    that read as a crash. The owner: "it should have found the repo and asked to install
+    the service." So it asks our release page as it appears, says what it found and how
+    big it is, and one press fetches it and opens Android's own installer.
+
+    THE OTHER WAY STAYS, FOR A PHONE WITH NO DATA. Somebody who already has Circle AI can
+    hand over the installer through Android's own share sheet. Bluetooth is the floor.
+
+    ANDROID ASKS, NOT A SETTINGS SCREEN. A button here used to open the switch that lets an
+    app install another. Handed an installer, Android asks for that itself, in place, and
+    goes on once it is given.
 
     THE BLOCKING STATE ONLY, NOT THE FEATURE. Sending Circle AI to somebody is a
     thing a person DOES, so it lives in Services with the other things they can do -
@@ -22,30 +29,62 @@
     so this can sit at the top of Home without becoming furniture.
 *@
 @inject IAppPairing Pairing
+@inject NavigationManager Nav
+@implements IDisposable
 
 @if (!_facts.Complete)
 {
     <section class="pairing" aria-labelledby="pairing-title">
         <h2 class="pairing-title" id="pairing-title">@Missing is not on this phone yet</h2>
         <p class="pairing-why">@AssistantPairingCopy.Why</p>
-        <p class="pairing-how">@AssistantPairingCopy.HowToGet</p>
 
-        @* THE PERMISSION IS A SETTINGS SCREEN, NOT A DIALOG. From Android 8 it
-           cannot be asked for inline, so the honest thing is to say so and take
-           them to their own switch rather than a list of every app on the phone. *@
-        @if (!_facts.MayInstall)
+        @* One line for wherever it has got to, read out as it changes. *@
+        <p class="pairing-step" role="status">@Said</p>
+
+        @if (_step == Step.Fetching)
         {
-            <p class="pairing-gate">
-                This phone also has to allow Circle AI to add it. That is one switch,
-                in Android's own settings.
-            </p>
-            <button class="pairing-go" @onclick="OpenPermission">Open that setting</button>
+            <div class="pairing-bar" role="progressbar" aria-label="@AssistantPairingCopy.InstalledAs"
+                 aria-valuemin="0" aria-valuemax="100" aria-valuenow="@Percent">
+                <span style="width:@(Percent)%"></span>
+            </div>
+            <button class="pairing-go pairing-stop" @onclick="Pairing.StopInstalling">Stop</button>
         }
+        else if (_step != Step.Looking)
+        {
+            <button class="pairing-go" @onclick="PressAsync">@(_offer is null ? "Look again" : AssistantPairingCopy.Install)</button>
+        }
+
+        <p class="pairing-how">@AssistantPairingCopy.HowToGet</p>
     </section>
 }
 
 @code {
+    private enum Step { Looking, Offered, Fetching, AskingThePhone, Unreachable, NotOurs, NoRoom }
+
     private PairingFacts _facts;
+    private ServiceOffer? _offer;
+    private Step _step;
+    private double _down;
+    private readonly CancellationTokenSource _gone = new();
+
+    /// <summary>Told at each step, so what stands around the notice can say the same.</summary>
+    [Parameter] public EventCallback OnStep { get; set; }
+
+    /// <summary>Whether it is coming down, or down and waiting for the person's yes.</summary>
+    public bool OnItsWay => _step is Step.Fetching or Step.AskingThePhone;
+
+    private int Percent => (int)(Math.Clamp(_down, 0, 1) * 100);
+
+    private string Said => _step switch
+    {
+        Step.Looking => AssistantPairingCopy.Looking,
+        Step.Offered => AssistantPairingCopy.Offer(_offer?.Bytes ?? 0),
+        Step.Fetching => AssistantPairingCopy.Fetching(_down),
+        Step.AskingThePhone => AssistantPairingCopy.AskingThePhone,
+        Step.NotOurs => AssistantPairingCopy.NotOurs,
+        Step.NoRoom => AssistantPairingCopy.NoRoom(_offer?.Bytes ?? 0),
+        _ => AssistantPairingCopy.Unreachable,
+    };
 
     /// <summary>What is missing, named the way the product names it.</summary>
     /// <remarks>
@@ -60,10 +99,95 @@
         // half, and come back - so the answer is read when the component appears
         // rather than cached for the life of the app.
         _facts = Pairing.Facts;
+
+        // AND WHEN THE APP COMES BACK, which is what it does after Android's installer: the
+        // component never went away, so nothing asked again and the notice stayed up over a
+        // phone that had everything.
+        AppLifecycle.Resumed += OnResumed;
+        if (_facts.Complete) return;
+
+        // ALREADY ON ITS WAY, for somebody who looked at another screen meanwhile.
+        _ = Pairing.Installing ? FetchAsync() : LookAsync();
     }
 
-    private void OpenPermission()
+    /// <summary>The button here, and Home's big circle: look for it, or fetch what was found.</summary>
+    public Task PressAsync() => _step == Step.Fetching ? Task.CompletedTask : _offer is null ? LookAsync() : FetchAsync();
+
+    private async Task LookAsync()
     {
-        Pairing.OpenInstallPermission();
+        await ShowAsync(Step.Looking);
+        ServiceOffer? found = null;
+        try { found = await Pairing.FindServiceAsync(_gone.Token); }
+        catch (OperationCanceledException) { return; }
+        catch { /* a page that could not be asked is one that could not be reached */ }
+        _offer = found ?? _offer;
+        await ShowAsync(_offer is null ? Step.Unreachable : Step.Offered);
+    }
+
+    private async Task FetchAsync()
+    {
+        _down = 0;
+        await ShowAsync(Step.Fetching);
+        InstallStep step;
+        try { step = await Pairing.InstallServiceAsync(new Told(this), _gone.Token); }
+        catch (OperationCanceledException) { return; }   // this screen went away; the fetch goes on
+        catch { step = InstallStep.NotReached; }
+        await ShowAsync(step switch
+        {
+            InstallStep.AskingThePhone => Step.AskingThePhone,
+            InstallStep.Stopped => _offer is null ? Step.Unreachable : Step.Offered,
+            InstallStep.NotOurs => Step.NotOurs,
+            InstallStep.NoRoom => Step.NoRoom,
+            _ => Step.Unreachable,
+        });
+    }
+
+    private Task ShowAsync(Step step) => InvokeAsync(async () =>
+    {
+        if (_gone.IsCancellationRequested) return;
+        _step = step;
+        StateHasChanged();
+        await OnStep.InvokeAsync();
+    });
+
+    private async void OnResumed()
+    {
+        try
+        {
+            var facts = Pairing.Facts;
+            await InvokeAsync(() =>
+            {
+                // IT ARRIVED, SO THE APP STARTS AS IT DOES ON A FRESH PHONE: the loading screen watches the models come down,
+                // asks for the microphone, and hands over to Home the moment it can talk. Left here, Home had a phone with
+                // everything still to fetch and nobody had asked for any of it.
+                var arrived = facts.Complete && !_facts.Complete;
+                _facts = facts;
+                if (arrived) Nav.NavigateTo("");
+                // BACK FROM ANDROID'S QUESTION WITHOUT A YES: it is still here to be said yes to.
+                if (_step == Step.AskingThePhone) _step = Step.Offered;
+                StateHasChanged();
+            });
+            if (!facts.Complete && _step == Step.Unreachable) await LookAsync();   // the signal may be what they went to turn on
+        }
+        catch { /* a phone that will not say leaves the notice as it was */ }
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        AppLifecycle.Resumed -= OnResumed;
+        _gone.Cancel();
+    }
+
+    // How much is down, a whole per cent at a time: it is told several times a second, and a screen need not be drawn for
+    // what it would not show.
+    private sealed class Told(PairingNotice notice) : IProgress<double>
+    {
+        public void Report(double down)
+        {
+            if ((int)(down * 100) == notice.Percent && down < 1) return;
+            notice._down = down;
+            _ = notice.InvokeAsync(notice.StateHasChanged);
+        }
     }
 }

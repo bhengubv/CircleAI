@@ -86,9 +86,21 @@ public sealed class EffortRouter
     private static readonly string[] HardCues =
     [
         "why ", "why?", "explain", "how does", "how do ", "how would", "compare", "difference between",
-        "pros and cons", "work out", "figure out", "plan ", "a plan", "analyse", "analyze", "puzzle",
+        "pros and cons", "work out", "figure out", "analyse", "analyze", "puzzle",
         "riddle", "what would happen", "what if", "should i", "reason through", "think through",
     ];
+
+    /// <summary>The words that ask for a plan: worth a thought once there is something to plan with.</summary>
+    /// <remarks>
+    /// "HELP ME PLAN MEALS" GIVES NOTHING TO THINK ABOUT YET - no days, no people, no money - and a question weighed hard
+    /// thinks for most of a minute on the P30 before its first word. One tile that said as little, "Help me plan a trip",
+    /// spent sixty-five of its hundred and one seconds that way on 2026-12-16 (QuestionOpenerShortcut answers that one now).
+    /// With more in it, "Plan a three-day trip to Durban for a family of four", a plan is still hard.
+    /// </remarks>
+    private static readonly string[] PlanCues = ["plan ", "a plan"];
+
+    // The fewest words that give a plan something to start from.
+    private const int WordsToPlanWith = 8;
 
     /// <summary>Weighs a question: hard when it asks for reasoning, quick otherwise.</summary>
     /// <remarks>
@@ -103,8 +115,13 @@ public sealed class EffortRouter
         var text = question.ToLowerInvariant();
         if (CircleAI.Hosting.Neuron.HeuristicNeuronRouter.ReasoningCues.Any(c => text.Contains(c, StringComparison.Ordinal)))
             return TurnWeight.Hard;
-        if (HardCues.Any(c => text.Contains(c, StringComparison.Ordinal))) return TurnWeight.Hard;
-        if (Words(text).Count >= 30) return TurnWeight.Hard;
+        // "HOW DO YOU SAY GOOD MORNING IN FRENCH" ASKS FOR WORDS, not for reasoning: on the P30 on 2026-12-16 it thought for
+        // half a minute over "Bonjour". Anything else in the same question still counts.
+        var beyondTheWords = text.Replace("how do you say", "", StringComparison.Ordinal).Replace("how do i say", "", StringComparison.Ordinal);
+        if (HardCues.Any(c => beyondTheWords.Contains(c, StringComparison.Ordinal))) return TurnWeight.Hard;
+        var words = Words(text).Count;
+        if (words >= WordsToPlanWith && PlanCues.Any(c => text.Contains(c, StringComparison.Ordinal))) return TurnWeight.Hard;
+        if (words >= 30) return TurnWeight.Hard;
         if (text.Count(c => c == '?') >= 2) return TurnWeight.Hard;
         return TurnWeight.Quick;
     }

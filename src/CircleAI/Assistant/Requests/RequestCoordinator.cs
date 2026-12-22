@@ -282,6 +282,20 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
         lock (_gate) return _runningId == askId ? _runningProgress : null;
     }
 
+    /// <summary>
+    /// Withdraws whatever is waiting or being answered, then forgets every question, answer and conversation held here.
+    /// True when none is left.
+    /// </summary>
+    public bool ForgetEverything()
+    {
+        foreach (var ask in _store.Open()) Cancel(ask.CallerKey, ask.Id);
+        if (_conversations is { } conversations)
+            foreach (var caller in _store.List(null, int.MaxValue).Select(a => a.CallerKey).Distinct(StringComparer.Ordinal))
+                conversations.ForgetCaller(caller);
+        lock (_gate) _lastAnswered.Clear();     // the last thing each session asked, kept to know a question asked again
+        return _store.ForgetEverything();
+    }
+
     // A running ask's record with how far it has got: the store keeps where it is, this says how far along.
     private AskRecord WithProgress(AskRecord ask) =>
         ask.State == AskState.Running && ProgressOf(ask.Id) is { } progress ? ask with { Progress = progress } : ask;
@@ -566,7 +580,9 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
         // 1. ANSWERS THAT NEED NO MODEL. A greeting, the date, a sound that was not
         //    speech: answered at once, from the queue, whatever the brain is doing.
         //    NOT FOR A PLAIN ASK: "hello" there is a word to translate, not a greeting.
-        foreach (var shortcut in ask.Plain ? Array.Empty<IAskShortcut>() : _shortcuts)
+        //    NOR FOR WORK (AskSubmission.Work): "Which of my skills does this job ask for" is an app's request about an
+        //    advert, and the memory shortcut answered it "You told me ..." (AngelDust, 2026-12-18).
+        foreach (var shortcut in ask.Plain || ask.Work ? Array.Empty<IAskShortcut>() : _shortcuts)
         {
             string? said;
             try { said = await shortcut.TryAnswerAsync(ask, stop).ConfigureAwait(false); }
@@ -640,7 +656,9 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
 
         // THE ANSWER'S END (ServiceLimits.AnswerLimit): where an answer somebody waits for stops, however it gets on. The
         // stretch without progress is the deadline's, given again by every step of progress below.
-        DateTimeOffset? until = _limits.AnswerLimitFor(entry.Lane) is { } limit ? started + limit : null;
+        // NOT FOR WORK (AskSubmission.Work), which nobody stands waiting to hear: it has the time it takes, as background work
+        // has, its progress still watched. Sized to eight minutes on a hot AngelDust, a letter was given 53 tokens (2026-12-18).
+        DateTimeOffset? until = !ask.Work && _limits.AnswerLimitFor(entry.Lane) is { } limit ? started + limit : null;
 
         // AFTER A MEMORY KILL, A SMALLER JOB (2026-12-12): no history and no tools to read, and half the answer. The same
         // job again asks the same of a phone that has just shown it could not give it.
@@ -845,7 +863,7 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
             var timing = Merge(workerTiming, ask, working, started, loadWaitMs, ttftMs, finished) with
             {
                 Finish = "deadline",
-                PromptTokens = workerTiming?.PromptTokens is int tokens and > 0 ? tokens : (progressed?.ToRead ?? -1),
+                PromptTokens = workerTiming?.PromptTokens is int tokens and > 0 ? tokens : ReadingOf(progressed),
                 OutputTokens = workerTiming?.OutputTokens is int written and >= 0 ? written : (progressed?.Written ?? -1),
             };
             var partial = Final(ask, text.ToString(), cutShort: true);
@@ -872,7 +890,7 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
             OnGenerationFailed(entry, ask, ex.Failure, Merge(workerTiming, ask, working, started, loadWaitMs, ttftMs, _clock.GetUtcNow()) with
             {
                 Finish = "error",
-                PromptTokens = progressed?.ToRead ?? -1,
+                PromptTokens = ReadingOf(progressed),
                 OutputTokens = progressed?.Written ?? -1,
             });
         }
@@ -882,6 +900,10 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
             lock (_gate) { _runningId = null; _runningCts = null; _backgroundCts = null; _gaveWay = false; _runningCancelledByCaller = false; _runningChoice = null; _runningProgress = null; }
         }
     }
+
+    // The tokens a turn that did not finish had to read, or -1: the steps of looking at a picture are not tokens.
+    private static int ReadingOf(TurnProgress? progress) =>
+        progress is { Phase: not TurnProgress.Looking } p ? p.ToRead : -1;
 
     /// <summary>Whether a refusal is the worker still letting go of an answer that was stopped, not a refusal of this one.</summary>
     private static bool StillLettingGo(Failure failure) =>
@@ -928,8 +950,14 @@ public sealed class RequestCoordinator : IAskFront, IAsyncDisposable
     /// <see cref="AnswerGuard"/>. A plain ask's text is the service's product and is not guarded:
     /// a translation that comes out as "No." is a translation, not a guess at a sound.
     /// </summary>
+    /// <remarks>
+    /// NOR IS WORK'S (AskSubmission.Work): its text is the app's to read - a letter, a line of a CV - and nobody hears it as it
+    /// comes. The guard is for what a person hears: it takes "Based on my background," out of a cover letter as it would out
+    /// of a spoken answer, and it cut a letter that stopped mid-sentence back to 62 characters (AngelDust, 2026-12-18). The
+    /// app judges what it got.
+    /// </remarks>
     private string Final(AskRecord ask, string text, bool cutShort) =>
-        ask.Plain ? PlainReply.Clean(text) : Guarded(ask, PlainReply.Clean(text), cutShort);
+        ask.Plain || ask.Work ? PlainReply.Clean(text) : Guarded(ask, PlainReply.Clean(text), cutShort);
 
     /// <summary>The model's answer after <see cref="AnswerGuard"/>, logged (never the text) when it changed it.</summary>
     /// <remarks>

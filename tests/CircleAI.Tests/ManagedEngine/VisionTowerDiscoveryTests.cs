@@ -80,7 +80,7 @@ public sealed class VisionTowerDiscoveryTests : IDisposable
 
     // A tower's header as the fleet's towers carry it, at toy size: width 8, 2 heads, a 2x2
     // position table.
-    private static byte[] Tower(string name, int projection, string projector = "qwen3vl_merger", bool deepstack = false, bool gelu = true)
+    internal static byte[] Tower(string name, int projection, string projector = "qwen3vl_merger", bool deepstack = false, bool gelu = true)
     {
         static void U32(BinaryWriter w, int v) => w.Write((uint)v);
         var builder = new GgufBuilder()

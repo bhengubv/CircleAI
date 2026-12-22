@@ -37,6 +37,7 @@
 @inject IWiringProbe Probe
 @* THE BRAIN, because warming the voice and leaving the model cold is half a job. *@
 @inject IBrain Brain
+@inject IAppPairing Pairing
 @implements IDisposable
 
 <div class="loading">
@@ -146,6 +147,16 @@
 
     protected override async Task OnInitializedAsync()
     {
+        // WITHOUT THE SERVICE THERE IS NOTHING HERE TO WAIT FOR. This screen said "CircleAI is not installed" three times over,
+        // with nothing to press, and then asked a brain that was not there whether it was ready yet, twice a second for the
+        // whole forty seconds it allows a slow one. On AngelDust on 2026-12-17 that read as a crash. Home has the offer.
+        if (!Pairing.Facts.Complete)
+        {
+            _started = _left = true;
+            Nav.NavigateTo("home");
+            return;
+        }
+
         // OFFLINE, AND FAST. The census reads an embedded catalogue and checks
         // which anchor files are on disk by size - no network, no hashing. It
         // used to hash 470 MB of chat model on every launch, which is where the

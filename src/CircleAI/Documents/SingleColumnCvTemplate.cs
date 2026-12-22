@@ -11,6 +11,7 @@
 // template never invents content.
 
 using System.Collections.Generic;
+using System.Linq;
 using MigraDoc.DocumentObjectModel;
 
 // Aliased because this file shares one assembly with the MAUI-targeting android
@@ -50,6 +51,7 @@ internal static class SingleColumnCvTemplate
         AddSkills(section, cv);
         AddCertifications(section, cv);
         AddLanguages(section, cv);
+        AddReferences(section, cv);
 
         return doc;
     }
@@ -106,12 +108,14 @@ internal static class SingleColumnCvTemplate
             if (!string.IsNullOrWhiteSpace(role.Organisation))
                 line.AddText($" — {role.Organisation}");
 
-            var period = $"{role.StartDate} – {(string.IsNullOrWhiteSpace(role.EndDate) ? "Present" : role.EndDate)}";
-            if (!string.IsNullOrWhiteSpace(role.Location)) period += $"  •  {role.Location}";
-            var meta = section.AddParagraph(period);
-            meta.Format.Font.Size = 9;
-            meta.Format.Font.Italic = true;
-            meta.Format.SpaceAfter = Unit.FromPoint(2);
+            var period = string.Join("  •  ", new[] { role.Period, role.Location }.Where(s => !string.IsNullOrWhiteSpace(s)));
+            if (period.Length > 0)
+            {
+                var meta = section.AddParagraph(period);
+                meta.Format.Font.Size = 9;
+                meta.Format.Font.Italic = true;
+                meta.Format.SpaceAfter = Unit.FromPoint(2);
+            }
 
             foreach (var bullet in role.Highlights)
                 Bullet(section, bullet);
@@ -151,8 +155,42 @@ internal static class SingleColumnCvTemplate
     {
         if (cv.Skills is not { Count: > 0 }) return;
         Heading(section, "Skills");
-        section.AddParagraph(string.Join("  •  ", cv.Skills));
+        if (cv.Cloud.Count == 0) { section.AddParagraph(string.Join("  •  ", cv.Skills)); return; }
+
+        // A CLOUD OF REAL WORDS, not a picture of one. The machine that reads a CV before anybody does gets the same line it
+        // always got, a mark between one skill and the next; what a person gets is which of them count most.
+        var cloud = section.AddParagraph();
+        cloud.Format.Alignment = ParagraphAlignment.Center;
+        cloud.Format.LineSpacingRule = LineSpacingRule.AtLeast;
+        cloud.Format.LineSpacing = Unit.FromPoint(21);
+        cloud.Format.SpaceBefore = Unit.FromPoint(2);
+        var used = 0.0;
+        foreach (var skill in cv.Cloud)
+        {
+            var size = skill.Weight switch { >= 3 => 15, 2 => 11.5, _ => 9 };
+            var wide = Wide(skill.Name, size, bold: skill.Weight >= 2);
+            if (cloud.Elements.Count > 0)
+            {
+                var mark = cloud.AddFormattedText("  •  ");
+                mark.Font.Size = 8;
+                mark.Font.Color = Colors.Gray;
+
+                // A SKILL IS NEVER CUT IN TWO: one that does not fit on this line begins the next.
+                used += MarkWide;
+                if (used + wide > TextWide) { cloud.AddLineBreak(); used = 0; }
+            }
+            var word = cloud.AddFormattedText(skill.Name);
+            word.Font.Size = size;
+            word.Font.Bold = skill.Weight >= 2;
+            if (skill.Weight >= 3) word.Font.Color = new Color(0x2C, 0x3E, 0x50);      // the house's dark blue: prints as black does
+            used += wide;
+        }
     }
+
+    // How much room there is between the margins set above, and how much of it a piece of text takes, in points. NEAR ENOUGH, AND
+    // ON THE WIDE SIDE: DejaVu's letters measured on the printed page are 0.60 to 0.64 of their size in bold and 0.52 otherwise.
+    private const double TextWide = (21.0 - 2 * 1.8) / 2.54 * 72, MarkWide = 16;
+    private static double Wide(string text, double size, bool bold) => text.Length * size * (bold ? 0.64 : 0.56);
 
     private static void AddCertifications(Section section, CvDocument cv)
     {
@@ -172,6 +210,22 @@ internal static class SingleColumnCvTemplate
         if (cv.Languages is not { Count: > 0 }) return;
         Heading(section, "Languages");
         section.AddParagraph(string.Join("  •  ", cv.Languages));
+    }
+
+    private static void AddReferences(Section section, CvDocument cv)
+    {
+        if (cv.References.Count == 0) return;
+        Heading(section, "References");
+        foreach (var person in cv.References)
+        {
+            var line = section.AddParagraph();
+            line.Format.SpaceBefore = Unit.FromPoint(3);
+            line.AddFormattedText(person.Name, TextFormat.Bold);
+            if (!string.IsNullOrWhiteSpace(person.Relation)) line.AddText($" — {person.Relation}");
+
+            var reach = string.Join("  •  ", new[] { person.Phone, person.Email }.Where(s => !string.IsNullOrWhiteSpace(s)));
+            if (reach.Length > 0) section.AddParagraph(reach).Format.Font.Size = 9;
+        }
     }
 
     // ── primitives ───────────────────────────────────────────────────────────

@@ -107,6 +107,21 @@ public sealed class MeaningIndex : IAsyncDisposable
         finally { _gate.Release(); }
     }
 
+    /// <summary>
+    /// Forgets every line: in memory, where the next search would write them back from, and in the file. True when it is gone.
+    /// </summary>
+    public async Task<bool> ForgetEverythingAsync(CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_store is not null) await _store.DisposeAsync().ConfigureAwait(false);
+            _store = null;
+            return _path is null || CircleAI.Assistant.Erase.File(_path);
+        }
+        finally { _gate.Release(); }
+    }
+
     private async Task<InMemoryEmbeddingStore> StoreAsync(CancellationToken ct)
     {
         if (_store is not null) return _store;

@@ -352,6 +352,111 @@ public class PersonGateTests
     }
 
     [Fact]
+    public void Coming_back_from_Androids_installer_is_not_taken_for_turning_the_lock_down()
+    {
+        // AngelDust, 2026-12-17: an answer held while the installer was in front asked for the lock from behind it. Android
+        // refused in 0.1 s, the person came back 0.4 s later, and the app left as if they had said no.
+        var dir = AppContext.BaseDirectory;
+        while (dir is not null && !File.Exists(Path.Combine(dir, "CircleAI.sln"))) dir = Path.GetDirectoryName(dir);
+        Assert.NotNull(dir);
+        var head = Path.Combine(dir!, "samples", "CircleAI.Samples.Hybrid", "CircleAI.Samples.App");
+        var app = File.ReadAllText(Path.Combine(head, "Platforms", "Android", "MainActivity.cs")).ReplaceLineEndings("\n");
+
+        // Asked for from the front and from nowhere else.
+        Assert.Contains("OnPause()\n    {\n        _front = false;", app);
+        Assert.Contains("OnResume()\n    {\n        _front = true;", app);
+        var ensure = app.IndexOf("private void EnsureUnlocked()", StringComparison.Ordinal);
+        var front = app.IndexOf("if (!_front) return;", ensure, StringComparison.Ordinal);
+        Assert.True(front > ensure && front < app.IndexOf("_ = UnlockAsync();", ensure, StringComparison.Ordinal), "the lock is asked for from behind another screen");
+
+        // And a resume is the lock closing only on Android 10, where it is a screen of its own.
+        Assert.Contains("if (!OperatingSystem.IsAndroidVersionAtLeast(30))\n                    System.Threading.Interlocked.Exchange(ref _turnedDownAt,", app);
+
+        // The microphone's question waits for the lock's, before it spends its one offer.
+        var setup = File.ReadAllText(Path.Combine(head, "Services", "ServiceSetup.cs"));
+        var waits = setup.IndexOf("MainActivity.AskingForTheLock", StringComparison.Ordinal);
+        Assert.True(waits > 0 && waits < setup.IndexOf("if (!OfferedOnce.Take()) return null;", StringComparison.Ordinal), "the microphone is asked for over the lock");
+    }
+
+    [Fact]
+    public void The_window_makes_room_for_the_keyboard()
+    {
+        // ANGELDUST, 2026-12-17: with the keyboard up, the box in Chat was behind it - what was typed, and Send, out of sight.
+        // SOURCE-LEVEL, because only a phone has a keyboard over its screen. Both halves are needed: the window's, so that
+        // Android says how tall the keyboard is, and the page's, which steps aside by that much.
+        var dir = AppContext.BaseDirectory;
+        while (dir is not null && !File.Exists(Path.Combine(dir, "CircleAI.sln"))) dir = Path.GetDirectoryName(dir);
+        var app = Path.Combine(dir!, "samples", "CircleAI.Samples.Hybrid", "CircleAI.Samples.App");
+        Assert.Contains("android:Application.WindowSoftInputModeAdjust=\"Resize\"", File.ReadAllText(Path.Combine(app, "App.xaml")));
+        Assert.Contains("SafeAreaEdges=\"None,None,None,SoftInput\"", File.ReadAllText(Path.Combine(app, "MainPage.xaml")));
+
+        // And the bottom menu is put away meanwhile, or it would stand on the keyboard in place of the conversation.
+        var shared = Path.Combine(dir!, "samples", "CircleAI.Samples.Hybrid", "CircleAI.Samples.Shared", "wwwroot");
+        Assert.Contains("_content/CircleAI.Samples.Shared/keyboard.js", File.ReadAllText(Path.Combine(app, "wwwroot", "index.html")));
+        Assert.Contains("'data-keyboard'", File.ReadAllText(Path.Combine(shared, "keyboard.js")));
+        Assert.Contains(":root[data-keyboard] .tabbar { display: none; }", File.ReadAllText(Path.Combine(shared, "app.css")));
+
+        // AND A CHANGE OF FOCUS NEVER BRINGS IT BACK (2026-12-18). Send took the focus as the finger went down, the menu came
+        // back under the finger and pushed Send up, and the press landed on nothing: on both phones Send closed the keyboard
+        // and sent nothing. The menu waits for the keyboard to go.
+        var js = File.ReadAllText(Path.Combine(shared, "keyboard.js"));
+        Assert.Contains("document.addEventListener('focusin', function () { look(true); });", js);
+        Assert.Contains("if (on || byFocus !== true) document.documentElement.toggleAttribute('data-keyboard', on);", js);
+    }
+
+    [Fact]
+    public void Work_the_app_gives_the_brain_is_no_part_of_the_conversation()
+    {
+        // ANGELDUST, 2026-12-17: after making a CV, the chat showed the CV's own instructions to the brain as something the
+        // person had typed. SOURCE-LEVEL: the link is Android's.
+        var brain = ClientCode("LinkedBrain.cs");
+        var work = brain.IndexOf("public async Task<string> WorkAsync(", StringComparison.Ordinal);
+        Assert.True(work > 0);
+        var body = brain[work..brain.IndexOf("\n    }", work, StringComparison.Ordinal)];
+        Assert.DoesNotContain("Journal(", body);                 // nothing is owed to anybody
+        Assert.DoesNotContain("_session", body);                 // and the conversation does not carry it,
+        Assert.Contains("sessionId: string.Empty", body);        // which is how the service is told that it stands alone
+        Assert.Contains("throw new InvalidOperationException(reply.Error", body);      // a refusal is not words for a CV
+        Assert.Contains("await OnceUnlockedAsync(\"work\",", body);                    // held at the lock, it waits like any other
+
+        // The CV and the letter are all such work, and go no other way.
+        var dir = AppContext.BaseDirectory;
+        while (dir is not null && !File.Exists(Path.Combine(dir, "CircleAI.sln"))) dir = Path.GetDirectoryName(dir);
+        foreach (var file in new[] { "CareerArticulator.cs", "JobSpecTailor.cs" })
+        {
+            var code = File.ReadAllText(Path.Combine(dir!, "src", "CircleAI", "Assistant.Device", file));
+            Assert.Contains("_brain.WorkAsync(", code);
+            Assert.DoesNotContain("_brain.AskAsync(", code);
+        }
+    }
+
+    [Fact]
+    public void Nothing_in_the_app_listens_before_Android_has_been_asked()
+    {
+        // ANGELDUST, 2026-12-17: the microphone had never been allowed, nothing asked for it, and every press of "Say it"
+        // recorded nothing and answered "I did not catch that." SOURCE-LEVEL: the recorder is Android's.
+        var dir = AppContext.BaseDirectory;
+        while (dir is not null && !File.Exists(Path.Combine(dir, "CircleAI.sln"))) dir = Path.GetDirectoryName(dir);
+        Assert.NotNull(dir);
+        var services = Path.Combine(dir!, "samples", "CircleAI.Samples.Hybrid", "CircleAI.Samples.App", "Services");
+        var talk = File.ReadAllText(Path.Combine(services, "ServiceConversation.cs")).ReplaceLineEndings("\n");
+
+        foreach (var entry in new[] { "public async Task TurnAsync(", "public async Task<string?> DictateAsync(", "public async Task<string> SessionAsync(" })
+        {
+            var starts = talk.IndexOf(entry, StringComparison.Ordinal);
+            Assert.True(starts > 0, $"no {entry}");
+            var asks = talk.IndexOf("await MayListenAsync(updates, ct)", starts, StringComparison.Ordinal);
+            var listens = new[] { "ListenOnceAsync(updates", "new AndroidAudioCapture()" }
+                .Select(l => talk.IndexOf(l, starts, StringComparison.Ordinal)).Where(i => i > 0).Min();
+            Assert.True(asks > starts && asks < listens, $"{entry} opens the microphone without asking for it");
+        }
+
+        // And no other file of the app opens one by itself.
+        foreach (var file in Directory.EnumerateFiles(services, "*.cs").Where(f => !f.EndsWith("ServiceConversation.cs", StringComparison.Ordinal)))
+            Assert.DoesNotContain("new AndroidAudioCapture()", File.ReadAllText(file));
+    }
+
+    [Fact]
     public void A_picture_refused_at_the_lock_says_it_was_the_lock()
         => Assert.Contains("\"Circle AI could not take that picture.\", reply.Reason)", ClientCode("CircleAiLinkClient.cs"));
 

@@ -24,6 +24,15 @@ public static class MeaningModel
     private static readonly object Gate = new();
     private static OnnxTextEmbedder? _open;
     private static string? _openPath;
+    private static Timer? _idle;
+
+    /// <summary>How long the model stays open after the last sentence it was given: three minutes, as the brain does.</summary>
+    /// <remarks>
+    /// IT STAYED OPEN FOR AS LONG AS THE SERVICE RAN, 416 to 459 MB of a phone's memory after one search. A search embeds its
+    /// lines one after another and people search in runs, so the next one finds it open; after a rest it opens again (1.2 to
+    /// 1.6 s on a PC, where the first open, which writes the optimised copy, took twelve).
+    /// </remarks>
+    public static TimeSpan OpenAfterItsLastSentence { get; set; } = TimeSpan.FromMinutes(3);
 
     /// <summary>The memory a device must have available before the model is opened, in sizes of its graph.</summary>
     /// <remarks>
@@ -96,7 +105,17 @@ public static class MeaningModel
             _open?.Dispose();
             _open = new OnnxTextEmbedder(graph, pieces);
             _openPath = graph;
+            _idle ??= new Timer(static _ => LetGo(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
             return _open;
         }
+    }
+
+    // Once a minute: a model nobody has used for its three minutes gives its memory back. It opens again when it is next asked.
+    private static void LetGo()
+    {
+        OnnxTextEmbedder? open;
+        lock (Gate) open = _open;
+        if (open?.LetGoAfter(OpenAfterItsLastSentence) == true)
+            CircleLog.Info("Search", FormattableString.Invariant($"embedding model let go: nothing searched for {OpenAfterItsLastSentence.TotalMinutes:F0} minutes"));
     }
 }

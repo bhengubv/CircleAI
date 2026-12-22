@@ -55,10 +55,10 @@ public interface IMemoryService
 public sealed class MemoryService : IMemoryService, IDisposable
 {
     private readonly MemoryFolder _folder;
-    private readonly MemorySync _sync;
-    private readonly MemoryWear _wear;
-    private readonly SqliteAtomStore _store;
-    private readonly Recall _recall;
+    private MemorySync _sync;
+    private MemoryWear _wear;
+    private SqliteAtomStore _store;
+    private Recall _recall;
     private readonly AtomLearner _learner;
 
     // ONE AT A TIME. Not for throughput - a memory is asked a few times a minute
@@ -76,7 +76,14 @@ public sealed class MemoryService : IMemoryService, IDisposable
     {
         _folder = new MemoryFolder(folderPath, machine);
         _folder.EnsureGitIgnore();
+        _learner = new AtomLearner();
+        Open();
+    }
 
+    // Opens what is in the folder: at the start, and again once everything in it has been forgotten.
+    [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(_sync), nameof(_wear), nameof(_store), nameof(_recall))]
+    private void Open()
+    {
         _sync = new MemorySync(_folder);
         _wear = new MemoryWear(_folder);
 
@@ -94,7 +101,6 @@ public sealed class MemoryService : IMemoryService, IDisposable
         if (fresh || _store.Stale) _sync.RebuildAsync(_store).GetAwaiter().GetResult();
 
         _recall = new Recall(_store, _wear);
-        _learner = new AtomLearner();
     }
 
     /// <summary>Where this memory lives.</summary>
@@ -209,6 +215,38 @@ public sealed class MemoryService : IMemoryService, IDisposable
         {
             ThrowIfDisposed();
             return await _store.CountAsync(ct).ConfigureAwait(false);
+        }
+        finally { _one.Release(); }
+    }
+
+    // ------------------------------------------------------------------
+    // Forgetting
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Forgets everything, for good: what was remembered, every log it was written to, its index and how worn it was. The
+    /// memory is open and empty afterwards.
+    /// </summary>
+    /// <returns>True when nothing is left, looked for again in the folder and in the index.</returns>
+    /// <remarks>
+    /// THE ONE THING AN APPEND-ONLY LOG COULD NOT DO. A correction supersedes and what is stale sinks, but every word stays in
+    /// the file; "delete everything it knows about you" has to take the files (2026-12-16). Under the gate, like every other
+    /// call: one that was waiting finds an empty memory, never a closed one.
+    /// </remarks>
+    public async Task<bool> ForgetEverythingAsync(CancellationToken ct = default)
+    {
+        static bool Held(string file) =>
+            file.StartsWith("atoms.", StringComparison.Ordinal) || file.StartsWith("index.", StringComparison.Ordinal)
+            || file.StartsWith("wear.", StringComparison.Ordinal);
+
+        await _one.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+            _store.Dispose();
+            var gone = CircleAI.Assistant.Erase.Files(_folder.Path, Held);
+            Open();
+            return gone && _folder.AllLogs.Length == 0 && await _store.CountAsync(ct).ConfigureAwait(false) == 0;
         }
         finally { _one.Release(); }
     }

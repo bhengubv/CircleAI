@@ -69,8 +69,10 @@ public sealed class LinkReachTests
     {
         // A verb travels by name, but the enum's order is still what an older reader assumed;
         // appending keeps every verb it knows meaning what it meant.
+        // Forget came after them (2026-12-16), so they end where it begins.
         var all = Enum.GetValues<LinkVerb>();
-        Assert.Equal(NewVerbs, all.Skip(all.Length - NewVerbs.Length).ToArray());
+        LinkVerb[] since = [.. NewVerbs, LinkVerb.Forget];
+        Assert.Equal(since, all.Skip(all.Length - since.Length).ToArray());
     }
 
     [Theory]

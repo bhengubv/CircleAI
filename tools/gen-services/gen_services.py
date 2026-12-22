@@ -70,7 +70,8 @@ INFRASTRUCTURE = (
     "SelfBench", "SelfKnowledge", "Security", "Simulation", "Skills", "Spatial", "Speech", "Sync",
     "Telephony", "Testing", "Tools", "Voice", "Wearable", "Web",
     "WindowsAutomation", "Workflows", "Vision.Cloud", "Companion", "Knowledge",
-    "Memory", "Collaboration", "MediaHub", "Commerce.Integration",
+    # The same store on a server's database. The memory itself is something a person asks for: Find.
+    "Memory.Sql", "Collaboration", "MediaHub", "Commerce.Integration",
     "Inference.Server", "InferenceServer", "Safety.Child", "Personal",
 )
 
@@ -133,6 +134,9 @@ SERVICES = {
     "Visualization":     ("Making things", "Show me", "\U0001F5BC", "Draw me a picture of this"),
     "Vision":            ("Making things", "Read a picture", "\U0001F4F7", "Look at a picture and tell me what it says", "seeing"),
     "Search":            ("Making things", "Look it up", "\U0001F50D", "Look something up for me"),
+    # BESIDE "LOOK IT UP": one searches the web, the other what this phone was told and what it recorded. The screen was
+    # there with nothing but a spoken word leading to it, and a person who tapped looked for it in vain (2026-12-16).
+    "Memory":            ("Making things", "Find", "\U0001F5C2", "Find something I told you", "find"),
     "Creative":          ("Making things", "Make something up", "✨", "Help me write something creative"),
 
     # Getting by

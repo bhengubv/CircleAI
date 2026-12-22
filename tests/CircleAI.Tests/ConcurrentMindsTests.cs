@@ -46,15 +46,31 @@ public sealed class ConcurrentMindsTests
     #region a deep brain that would not come up
 
     [Theory]
-    [InlineData(BrainPhase.Failed, false)]     // ran out of time loading: the P30's 27B at the service's start
-    [InlineData(BrainPhase.Paused, false)]     // ran out of memory
-    [InlineData(BrainPhase.NoModel, false)]
-    [InlineData(BrainPhase.Ready, true)]
-    [InlineData(BrainPhase.Loading, true)]     // on its way: the work waits for it, as it always did
-    [InlineData(BrainPhase.Installed, true)]   // never asked yet
-    [InlineData(BrainPhase.Unknown, true)]
-    public void Background_work_goes_to_the_deep_brain_unless_it_has_just_failed_to_come_up(BrainPhase deep, bool takesIt)
-        => Assert.Equal(takesIt, ConcurrentMinds.DeepTakesWorkNow(deep));
+    [InlineData(BrainPhase.Failed)]     // ran out of time loading: the P30's 27B at the service's start
+    [InlineData(BrainPhase.Paused)]     // ran out of memory
+    [InlineData(BrainPhase.NoModel)]
+    public void Background_work_never_goes_to_a_deep_brain_that_failed_to_come_up(BrainPhase deep)
+    {
+        Assert.False(ConcurrentMinds.DeepTakesWorkNow(deep, servedHere: false));
+        Assert.False(ConcurrentMinds.DeepTakesWorkNow(deep, servedHere: true));
+    }
+
+    [Fact]
+    public void It_goes_to_one_that_is_up_whether_or_not_it_has_served_here_before()
+    {
+        Assert.True(ConcurrentMinds.DeepTakesWorkNow(BrainPhase.Ready, servedHere: false));
+        Assert.True(ConcurrentMinds.DeepTakesWorkNow(BrainPhase.Ready, servedHere: true));
+    }
+
+    [Theory]
+    [InlineData(BrainPhase.Loading)]     // on the P30 a letter waited 159 s on a load that was then ended
+    [InlineData(BrainPhase.Installed)]   // never asked yet
+    [InlineData(BrainPhase.Unknown)]
+    public void It_waits_for_one_on_its_way_only_where_that_brain_has_served_before(BrainPhase deep)
+    {
+        Assert.False(ConcurrentMinds.DeepTakesWorkNow(deep, servedHere: false));
+        Assert.True(ConcurrentMinds.DeepTakesWorkNow(deep, servedHere: true));
+    }
 
     [Fact]
     public void The_service_asks_that_before_it_sends_a_draft_to_the_deep_brain()
@@ -66,7 +82,7 @@ public sealed class ConcurrentMindsTests
         Assert.NotNull(dir);
         var service = File.ReadAllText(Path.Combine(dir!, "src", "CircleAIService", "ServiceApplication.cs"));
 
-        Assert.Contains("ConcurrentMinds.DeepTakesWorkNow(deepSupervisor.Status.Phase)", service);
+        Assert.Contains("ConcurrentMinds.DeepTakesWorkNow(deepIs, deepSupervisor.SecondMindHasServedHere())", service);
         Assert.Contains("TryTheDeepBrainAgain();", service);      // and it is not given up on
     }
 
@@ -130,6 +146,74 @@ public sealed class ConcurrentMindsTests
     [Fact]
     public void An_empty_phone_runs_one_mind_rather_than_throwing()
         => Assert.False(ConcurrentMinds.RunsASecondMind([], _ => true));
+
+    #endregion
+
+    #region the brains the two slots pick, which housekeeping never removes
+
+    // The owner, 2026-12-22: "Housekeeping needs to follow model selector rules too". On AngelDust housekeeping removed the
+    // floor's 4B because the deep slot's 9B had loaded there, and setup, which follows the selector, fetched it straight back.
+
+    private static ModelEntry Bonsai(string name, int rank) => Brain(name, rank) with { Engine = ModelEngine.Managed };
+
+    [Fact]
+    public void AngelDust_picks_the_4B_for_the_floor_and_the_9B_for_the_deep_slot()
+    {
+        var installed = new List<ModelEntry> { Bonsai("Ternary-Bonsai-2-4B", 10), Bonsai("Ternary-Bonsai-2-9B", 12) };
+
+        var picks = ConcurrentMinds.Picks(installed, e => e.Name == "Ternary-Bonsai-2-4B", bestFit: "Ternary-Bonsai-2-9B");
+
+        Assert.Equal(new[] { "Ternary-Bonsai-2-4B", "Ternary-Bonsai-2-9B" }, picks);
+    }
+
+    [Fact]
+    public void The_P30_picks_the_2B_and_the_27B_and_the_9B_once_the_27B_is_refused()
+    {
+        var installed = new List<ModelEntry>
+        {
+            Bonsai("Ternary-Bonsai-2-2B", 9), Bonsai("Ternary-Bonsai-2-9B", 12), Bonsai("Ternary-Bonsai-2-27B", 16),
+        };
+        Assert.Equal(new[] { "Ternary-Bonsai-2-2B", "Ternary-Bonsai-2-27B" },
+            ConcurrentMinds.Picks(installed, e => e.Name == "Ternary-Bonsai-2-2B", bestFit: "Ternary-Bonsai-2-27B"));
+
+        // REFUSED HERE (CrashVerdict.RecordNeverLoads), the 27B is not among the usable brains, and the 9B becomes the deep
+        // slot's: kept, where housekeeping's own rule would have nothing to say about it.
+        var usable = installed.FindAll(e => e.Name != "Ternary-Bonsai-2-27B");
+        Assert.Equal(new[] { "Ternary-Bonsai-2-2B", "Ternary-Bonsai-2-9B" },
+            ConcurrentMinds.Picks(usable, e => e.Name == "Ternary-Bonsai-2-2B", bestFit: "Ternary-Bonsai-2-27B"));
+    }
+
+    [Fact]
+    public void A_best_fit_that_is_not_on_the_phone_leaves_the_deep_slot_the_best_there_is()
+    {
+        var installed = new List<ModelEntry> { Bonsai("Ternary-Bonsai-2-2B", 9), Bonsai("Ternary-Bonsai-2-4B", 10) };
+
+        Assert.Equal(new[] { "Ternary-Bonsai-2-2B", "Ternary-Bonsai-2-4B" },
+            ConcurrentMinds.Picks(installed, e => e.Name == "Ternary-Bonsai-2-2B", bestFit: "Ternary-Bonsai-2-27B"));
+    }
+
+    [Fact]
+    public void A_phone_that_keeps_no_brain_in_ram_picks_its_best_for_both_and_says_it_once()
+        => Assert.Equal(new[] { "Ternary-Bonsai-2-2B" },
+            ConcurrentMinds.Picks([Bonsai("Ternary-Bonsai-2-2B", 9)], _ => false));
+
+    [Fact]
+    public void The_picks_follow_the_one_rule_every_pick_uses_the_fleet_first()
+    {
+        // ModelChoice.Best: a Bonsai 2 brain comes before any other engine's, whatever their ranks.
+        var installed = new List<ModelEntry> { Brain("qwen-big", 20), Bonsai("Ternary-Bonsai-2-2B", 9) };
+
+        Assert.Equal(new[] { "Ternary-Bonsai-2-2B" }, ConcurrentMinds.Picks(installed, _ => true));
+    }
+
+    [Fact]
+    public void An_empty_phone_picks_nothing_and_a_reading_that_throws_keeps_nothing_in_ram()
+    {
+        Assert.Empty(ConcurrentMinds.Picks([], _ => true));
+        Assert.Equal(new[] { "Ternary-Bonsai-2-4B" },
+            ConcurrentMinds.Picks([Bonsai("Ternary-Bonsai-2-2B", 9), Bonsai("Ternary-Bonsai-2-4B", 10)],
+                                  _ => throw new InvalidOperationException("no probe")));
+    }
 
     #endregion
 

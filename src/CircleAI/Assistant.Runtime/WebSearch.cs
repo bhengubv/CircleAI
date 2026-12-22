@@ -31,10 +31,22 @@
 // searches that day, and 2 of 8 from a PC, at random. The person was told the web
 // knew nothing. Now a check is tried once more after a moment, and a second check
 // is said for what it is.
+//
+// WHAT CAME BACK IS LOGGED, AND WHAT WAS ASKED IS NOT (2026-12-17). On StarDust a
+// search came back empty, the answer began "I was unable to retrieve the search
+// results", and the only line said "tool ran: web_search (ok)" whatever the reply
+// had been. Every search now says in one line what kind of reply it got - how many
+// results, an empty page and its size, the bot check, an error status, no answer in
+// time, no connection - with the status of each page and the time it took. Never the
+// query and never what was found: the line stays in the device's log, and the query
+// is the person's.
 
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
+using CircleAI.Core.Logging;
+using static System.FormattableString;
 
 namespace CircleAI.Assistant;
 
@@ -107,7 +119,18 @@ public static class WebSearch
         TimeSpan pauseAfterBotCheck, CancellationToken ct)
     {
         query = (query ?? string.Empty).Trim();
-        if (query.Length == 0) return "No search query was given.";
+        var clock = Stopwatch.StartNew();
+        var statuses = new List<int>();   // each page's status, in the order asked
+
+        // The reply, after its one line in the log (see the top of this file).
+        string Said(string reply, string what)
+        {
+            var pages = statuses.Count == 0 ? string.Empty : $" (status {string.Join(", then ", statuses)})";
+            CircleLog.Info(LogArea, Invariant($"web search: {what}{pages}, in {clock.ElapsedMilliseconds} ms"));
+            return reply;
+        }
+
+        if (query.Length == 0) return Said("No search query was given.", "no query was given, so nothing was asked");
 
         try
         {
@@ -115,42 +138,53 @@ public static class WebSearch
             for (var attempt = 1; ; attempt++)
             {
                 var (status, html) = await fetch(url, ct).ConfigureAwait(false);
+                statuses.Add((int)status);
 
                 if ((int)status is < 200 or > 299)
-                    return $"The search service answered {(int)status}. Try again shortly.";
+                    return Said($"The search service answered {(int)status}. Try again shortly.", "the search service answered with an error");
 
                 var hits = Parse(html);
                 if (hits.Count > 0)
                 {
                     var sb = new StringBuilder();
                     sb.Append("Web results for \"").Append(query).Append("\":\n");
-                    for (var i = 0; i < hits.Count && i < MaxResults; i++)
+                    var given = Math.Min(hits.Count, MaxResults);
+                    for (var i = 0; i < given; i++)
                         sb.Append(i + 1).Append(". ").Append(hits[i]).Append('\n');
-                    return sb.ToString().TrimEnd();
+                    var reply = sb.ToString().TrimEnd();
+                    return Said(reply, Invariant($"{given} result{(given == 1 ? "" : "s")}, {reply.Length:N0} characters handed on")
+                                       + (attempt > 1 ? ", after a bot check and a second ask" : string.Empty));
                 }
 
+                // AN EMPTY PAGE'S SIZE TELLS TWO THINGS APART: the site finding nothing, and the site's markup changing so that
+                // what it found is no longer recognised here (Parse) - which looks exactly the same to the person.
                 if (!IsBotCheck(status, html))
-                    return $"No results found for \"{query}\".";
+                    return Said($"No results found for \"{query}\".",
+                                Invariant($"no result blocks on a page of {html.Length:N0} characters: none found, or the site's markup has changed"));
 
-                if (attempt >= 2) return BotCheckTwice;
+                if (attempt >= 2) return Said(BotCheckTwice, "the search service showed its bot check twice, so there was nothing to read");
                 await Task.Delay(pauseAfterBotCheck, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             // Our own timeout, not the caller cancelling the turn.
-            return "The search took too long to answer. The connection may be slow.";
+            return Said("The search took too long to answer. The connection may be slow.", Invariant($"no answer within {Timeout.TotalSeconds:0} s"));
         }
         catch (HttpRequestException ex)
         {
-            // The common case on a phone: no signal, aeroplane mode, captive portal.
-            return "Could not reach the internet — " + Innermost(ex);
+            // The common case on a phone: no signal, aeroplane mode, captive portal. Logged by its kind: its message can
+            // carry the address asked, and so the query.
+            return Said("Could not reach the internet — " + Innermost(ex), $"could not reach the search service: {ex.HttpRequestError}");
         }
         catch (Exception ex)
         {
-            return "The search failed — " + Innermost(ex);
+            return Said("The search failed — " + Innermost(ex), $"failed: {ex.GetType().Name}");
         }
     }
+
+    /// <summary>The log area a search's line goes to: beside the tool bridge's own "tool ran" line.</summary>
+    internal const string LogArea = "Tools";
 
     static async Task<(HttpStatusCode Status, string Html)> FetchAsync(string url, CancellationToken ct)
     {

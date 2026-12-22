@@ -134,6 +134,18 @@ public sealed partial class CircleNeuronService : Service
     /// </remarks>
     public static System.Threading.Tasks.Task? HousekeepingDone { get; set; }
 
+    /// <summary>
+    /// Runs housekeeping now - the sweeps, the catalogue's tidy and the brain's working files - saying why. Set by the
+    /// host that owns the models; null where none does, and then nothing runs.
+    /// </summary>
+    /// <remarks>
+    /// HOUSEKEEPING RAN AT START-UP ALONE (the owner, 2026-12-22: "housekeeping should be doing its job - the full phone
+    /// means it has been failing"). The hourly review fetched and never tidied, and what a model's landing made redundant
+    /// waited for the service's next start. The review asks for a pass through this before it pulls anything
+    /// (IdleModelReview), and the host runs one after a model lands.
+    /// </remarks>
+    public static Action<string>? Housekeep { get; set; }
+
     /// <summary>The longest a brain start waits for <see cref="CatalogueReady"/>.</summary>
     /// <remarks>
     /// Bounded because a catalogue that never finishes must not cost the phone its

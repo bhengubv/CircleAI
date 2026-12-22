@@ -226,3 +226,11 @@ if ($Only -in @('all','android')) {
 Write-Host ''
 Write-Host "=== $($built.Count) artefact(s) in $OutDir ==="
 $built | ForEach-Object { Write-Host ("  {0,-46} {1,14:N0} bytes   {2}" -f $_.Name, $_.Bytes, $_.Detail) }
+
+# THE LIST THE APP READS. Circle AI on a phone without its service finds it in our latest release by this file, and by it
+# alone (ServiceRelease): a line for each artefact, its SHA-256 and its name. A release without one is a release no app can
+# install from. Whatever joins the folder after this - the NuGet package - has to be added to it before it is uploaded.
+$sums = Get-ChildItem $OutDir -File | Where-Object { $_.Name -ne 'SHA256SUMS' -and $_.Extension -ne '.log' } | Sort-Object Name |
+    ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)" }
+[IO.File]::WriteAllText((Join-Path $OutDir 'SHA256SUMS'), (@($sums) -join "`n") + "`n")
+Write-Host "  SHA256SUMS lists $(@($sums).Count) file(s)"

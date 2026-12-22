@@ -139,6 +139,18 @@ public sealed class SqliteCareerStore : IDisposable
                 level TEXT
             );
 
+            -- People an employer can ask. (REFERENCES is a word of SQL's own.)
+            CREATE TABLE IF NOT EXISTS referee (
+                id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                name     TEXT NOT NULL,
+                relation TEXT,
+                phone    TEXT,
+                email    TEXT
+            );
+
+            -- What was asked and answered with "I have none", so it is asked once.
+            CREATE TABLE IF NOT EXISTS passed (what TEXT PRIMARY KEY);
+
             -- Specs are kept, not consumed. Applying to a similar job later
             -- should start from one that already worked.
             CREATE TABLE IF NOT EXISTS job_spec (
@@ -185,7 +197,7 @@ public sealed class SqliteCareerStore : IDisposable
 
         return new CareerProfile(
             identity, LoadHistory(), LoadSkills(), LoadEducation(),
-            LoadCertifications(), LoadLanguages());
+            LoadCertifications(), LoadLanguages()) { Passed = LoadPassed(), References = LoadReferences() };
     }
 
     /// <summary>Replaces the identity fields, leaving everything else alone.</summary>
@@ -209,25 +221,78 @@ public sealed class SqliteCareerStore : IDisposable
         cmd.ExecuteNonQuery();
     }
 
-    /// <summary>Adds a period of work and returns its id.</summary>
-    public long AddHistory(ProfileHistory h)
+    /// <summary>Adds a period of work, as the newest, and returns its id.</summary>
+    public long AddHistory(ProfileHistory h) => Insert(h, "(SELECT COALESCE(MAX(ordinal), 0) + 1 FROM history)");
+
+    /// <summary>Adds a period of work from before all the others, and returns its id.</summary>
+    public long AddEarlierHistory(ProfileHistory h) => Insert(h, "(SELECT COALESCE(MIN(ordinal), 1) - 1 FROM history)");
+
+    private long Insert(ProfileHistory h, string ordinal)
+    {
+        ArgumentNullException.ThrowIfNull(h);
+        ThrowIfDisposed();
+
+        using var cmd = _db.CreateCommand();
+        cmd.CommandText = $"""
+            INSERT INTO history (role, organisation, formal, start_text, end_text, achievements, ordinal)
+            VALUES ($r, $o, $f, $s, $e, $a, {ordinal});
+            SELECT last_insert_rowid();
+            """;
+        Describe(cmd, h);
+        return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>Rewrites one period of work where it stands.</summary>
+    public void UpdateHistory(ProfileHistory h)
     {
         ArgumentNullException.ThrowIfNull(h);
         ThrowIfDisposed();
 
         using var cmd = _db.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO history (role, organisation, formal, start_text, end_text, achievements, ordinal)
-            VALUES ($r, $o, $f, $s, $e, $a, (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM history));
-            SELECT last_insert_rowid();
+            UPDATE history SET role = $r, organisation = $o, formal = $f, start_text = $s, end_text = $e, achievements = $a
+            WHERE id = $id
             """;
+        Describe(cmd, h);
+        cmd.Parameters.AddWithValue("$id", h.Id);
+        cmd.ExecuteNonQuery();
+    }
+
+    private static void Describe(SqliteCommand cmd, ProfileHistory h)
+    {
         cmd.Parameters.AddWithValue("$r", h.Role);
         cmd.Parameters.AddWithValue("$o", (object?)h.Organisation ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$f", h.Formal ? 1 : 0);
         cmd.Parameters.AddWithValue("$s", (object?)h.Start ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$e", (object?)h.End   ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$a", string.Join("\n", h.Achievements ?? Array.Empty<string>()));
-        return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>Remembers that a question was answered with "I have none".</summary>
+    public void PassOver(string what) => Note("INSERT OR IGNORE INTO passed (what) VALUES ($w)", what);
+
+    /// <summary>Lets a question be asked again.</summary>
+    public void AskAgain(string what) => Note("DELETE FROM passed WHERE what = $w", what);
+
+    private void Note(string sql, string what)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(what);
+        ThrowIfDisposed();
+
+        using var cmd = _db.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.Parameters.AddWithValue("$w", what);
+        cmd.ExecuteNonQuery();
+    }
+
+    private IReadOnlySet<string> LoadPassed()
+    {
+        var all = new HashSet<string>(StringComparer.Ordinal);
+        using var cmd = _db.CreateCommand();
+        cmd.CommandText = "SELECT what FROM passed";
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) all.Add(r.GetString(0));
+        return all;
     }
 
     /// <summary>Adds a skill, optionally pointing at where it was used.</summary>
@@ -296,11 +361,38 @@ public sealed class SqliteCareerStore : IDisposable
         return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
     }
 
+    /// <summary>Adds somebody an employer can ask.</summary>
+    public long AddReference(ProfileReference r)
+    {
+        ArgumentNullException.ThrowIfNull(r);
+        ThrowIfDisposed();
+
+        using var cmd = _db.CreateCommand();
+        cmd.CommandText = "INSERT INTO referee (name, relation, phone, email) VALUES ($n, $r, $p, $e); SELECT last_insert_rowid();";
+        cmd.Parameters.AddWithValue("$n", r.Name);
+        cmd.Parameters.AddWithValue("$r", (object?)r.Relation ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$p", (object?)r.Phone ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$e", (object?)r.Email ?? DBNull.Value);
+        return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    private IReadOnlyList<ProfileReference> LoadReferences()
+    {
+        var list = new List<ProfileReference>();
+        using var cmd = _db.CreateCommand();
+        cmd.CommandText = "SELECT name, relation, phone, email, id FROM referee ORDER BY id";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+            list.Add(new ProfileReference(r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1), r.IsDBNull(2) ? null : r.GetString(2),
+                                          r.IsDBNull(3) ? null : r.GetString(3), r.GetInt64(4)));
+        return list;
+    }
+
     /// <summary>Removes one row of one kind. Used by "take that out" during review.</summary>
     public void Remove(string table, long id)
     {
         ThrowIfDisposed();
-        if (table is not ("history" or "skill" or "education" or "certification" or "language"))
+        if (table is not ("history" or "skill" or "education" or "certification" or "language" or "referee"))
             throw new ArgumentException($"Not a removable table: {table}", nameof(table));
 
         using var cmd = _db.CreateCommand();

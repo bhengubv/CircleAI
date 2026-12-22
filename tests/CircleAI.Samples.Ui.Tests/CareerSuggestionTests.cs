@@ -7,7 +7,8 @@ using CareerScreen = CircleAI.Samples.Shared.Pages.Career;
 namespace CircleAI.Samples.Ui.Tests;
 
 // The suggest-and-confirm path on the CV screen: the model only ever PROPOSES, and
-// the person's tap decides which words are stored. Driven with a fake that RETURNS a
+// the person's tap decides whose words are on the CV. What they said is there at once;
+// the offer comes after it. Driven with a fake that RETURNS a
 // suggestion, because the default fake returns null - which renders the screen exactly
 // as before and never exercises the offer at all. That gap is how a feature ships
 // "wired but never run".
@@ -23,21 +24,24 @@ public class CareerSuggestionTests : TestContext
         return career;
     }
 
+    private static void Press(IRenderedComponent<CareerScreen> cut, string label) =>
+        cut.FindAll("button").Single(b => b.TextContent.Trim() == label).Click();
+
     [Fact]
-    public void It_offers_a_clearer_wording_without_storing_anything_yet()
+    public void It_offers_a_clearer_wording_and_puts_none_of_it_on_the_CV()
     {
         var career = Wire("Motor mechanic");
         var cut = RenderComponent<CareerScreen>();
 
         cut.Find("input.answer").Input("i fix cars");
-        cut.Find("button.btn-primary").Click();   // Next
+        Press(cut, "Next");
 
-        // The offer is on screen, their own words are still shown, and nothing has
-        // been committed to the CV - the choice is still theirs.
+        // The offer is on screen with their own words under it, and their own words are
+        // what is on the CV - the choice is still theirs.
         cut.WaitForAssertion(() => Assert.Contains("Motor mechanic", cut.Markup));
         Assert.Contains("A clearer way to say it", cut.Markup);
-        Assert.Contains("i fix cars", cut.Markup);
-        Assert.Null(career.Stored);
+        Assert.Contains("You said: i fix cars", cut.Markup);
+        Assert.Equal("i fix cars", career.Stored);
     }
 
     [Fact]
@@ -47,11 +51,12 @@ public class CareerSuggestionTests : TestContext
         var cut = RenderComponent<CareerScreen>();
 
         cut.Find("input.answer").Input("i fix cars");
-        cut.Find("button.btn-primary").Click();                 // Next -> offer
+        Press(cut, "Next");
         cut.WaitForAssertion(() => Assert.Contains("Motor mechanic", cut.Markup));
-        cut.Find("button.btn-primary").Click();                 // Use this
+        Press(cut, "Use this");
 
         cut.WaitForAssertion(() => Assert.Equal("Motor mechanic", career.Stored));
+        Assert.DoesNotContain("A clearer way to say it", cut.Markup);       // answered, and gone
     }
 
     [Fact]
@@ -61,11 +66,12 @@ public class CareerSuggestionTests : TestContext
         var cut = RenderComponent<CareerScreen>();
 
         cut.Find("input.answer").Input("i fix cars");
-        cut.Find("button.btn-primary").Click();                 // Next -> offer
+        Press(cut, "Next");
         cut.WaitForAssertion(() => Assert.Contains("Motor mechanic", cut.Markup));
-        cut.Find("button.btn-soft").Click();                    // Keep mine
+        Press(cut, "Keep mine");
 
-        cut.WaitForAssertion(() => Assert.Equal("i fix cars", career.Stored));
+        cut.WaitForAssertion(() => Assert.DoesNotContain("A clearer way to say it", cut.Markup));
+        Assert.Equal("i fix cars", career.Stored);
     }
 
     [Fact]

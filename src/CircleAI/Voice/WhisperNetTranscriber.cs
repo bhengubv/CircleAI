@@ -169,6 +169,9 @@ public sealed class WhisperNetTranscriber : IVoiceTranscriber
         return Math.Clamp(bucketed, 128, max);
     }
 
+    // How many times running one word has to be said to be the model's loop and not the person's.
+    private const int WordLoop = 4;
+
     /// <summary>The widest window treated as a spoken question rather than a recording.</summary>
     private const int QuestionWindow = 384;
 
@@ -182,6 +185,12 @@ public sealed class WhisperNetTranscriber : IVoiceTranscriber
     /// a tenth of a second a token. A loop is the same sentence back to back; a person who says
     /// "No. No." is two words and is left alone, and so is anything said once. What a cut-off
     /// loop leaves at the end, the start of the sentence again, goes with it.
+    /// <para>
+    /// ONE WORD LOOPS TOO, AND RUNS LONGER THAN ANYBODY SAYS IT. "Find", spoken to the same model on 2026-12-16 at the level
+    /// a phone hears, came back as "Find." eight to twelve times, which is no command at all. So a word said four times
+    /// running is a loop, and three times is somebody saying "No. No. No." A number is never one: 5. 5. 5. 5. may be a
+    /// number being read out.
+    /// </para>
     /// </remarks>
     internal static string WithoutRepeats(string text)
     {
@@ -197,17 +206,122 @@ public sealed class WhisperNetTranscriber : IVoiceTranscriber
         var tail = text[start..].Trim();
 
         var kept = new List<string>();
-        foreach (var sentence in sentences)
+        for (var i = 0; i < sentences.Count;)
         {
-            var again = kept.Count > 0 && sentence.Contains(' ')
-                && string.Equals(kept[^1], sentence, StringComparison.OrdinalIgnoreCase);
-            if (!again) kept.Add(sentence);
+            var sentence = sentences[i];
+            var run = 1;
+            while (i + run < sentences.Count && string.Equals(sentences[i + run], sentence, StringComparison.OrdinalIgnoreCase)) run++;
+
+            // The word begun again at the very end, and cut off, is one more time round.
+            var times = i + run == sentences.Count && tail.Length > 0 && sentence.StartsWith(tail, StringComparison.OrdinalIgnoreCase) ? run + 1 : run;
+            var loop = sentence.Contains(' ') ? run > 1 : times >= WordLoop && !sentence.Any(char.IsDigit);
+            kept.AddRange(loop ? [sentence] : sentences.GetRange(i, run));
+            i += run;
         }
         var cutOff = kept.Count > 0 && kept.Count < sentences.Count
             && kept[^1].StartsWith(tail, StringComparison.OrdinalIgnoreCase);
         if (tail.Length > 0 && !cutOff) kept.Add(tail);
-        return string.Join(' ', kept);
+        return WithoutPhraseLoops(string.Join(' ', kept));
     }
+
+    // How many words a phrase has to fill, said back to back, to be the model's loop: a word eight times, two words four
+    // times, three words three times. Nobody says that much over by accident, and the loops heard ran to far more.
+    private const int LoopWords = 8;
+
+    // The longest phrase looked for in a loop, in words.
+    private const int LongestPhrase = 12;
+
+    /// <summary>The same words said back to back, however the model joined them, said once.</summary>
+    /// <remarks>
+    /// NOT EVERY LOOP CLOSES ITS SENTENCES. "Search my memory", said once to the P30 on 2026-12-17, was heard word for word and
+    /// written eight times over with a comma between: one long sentence to <see cref="WithoutRepeats"/>, so it opened nothing
+    /// and went to the brain as a question. Others have nothing between them at all ("Click to click to click to"). So it is
+    /// the words that are compared, never what joins them.
+    /// <para>
+    /// Left alone: anything with a figure in it, which may be a number being read out or a sum ("2 times 2 times 2"), and a
+    /// phrase said only twice with more said after it, which is somebody singing or insisting. What a cut-off loop leaves at
+    /// the end, the start of the phrase again, goes with it.
+    /// </para>
+    /// </remarks>
+    private static string WithoutPhraseLoops(string text)
+    {
+        var words = new List<(int Start, int End)>();
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (!InWord(text, i)) continue;
+            var start = i;
+            while (i < text.Length && InWord(text, i)) i++;
+            words.Add((start, i));
+        }
+
+        var said = new System.Text.StringBuilder();
+        var from = 0;   // where the text not yet dealt with begins
+        for (var i = 0; i < words.Count; i++)
+        {
+            for (var length = 1; length <= LongestPhrase && i + 2 * length <= words.Count; length++)
+            {
+                var rounds = 1;
+                while (Again(i, i + rounds * length, length)) rounds++;
+                if (rounds < 2 || rounds * length < LoopWords || HasFigure(i, length)) continue;
+
+                var after = i + rounds * length;
+                var over = CutOffAt(i, after, length);   // nothing else was said
+                if (rounds == 2 && !over) continue;
+
+                said.Append(text, from, words[i + length - 1].End - from);
+                from = words[after - 1].End;
+                if (over)
+                {
+                    // A stop that closed the last round closes the one that is kept; a comma that led to another does not.
+                    var closing = text.AsSpan(from).TrimStart();
+                    if (after == words.Count && closing.Length > 0 && closing[0] is '.' or '?' or '!') said.Append(closing[0]);
+                    return said.ToString();
+                }
+                i = after - 1;
+                break;
+            }
+        }
+        return from == 0 ? text : said.Append(text, from, text.Length - from).ToString();
+
+        ReadOnlySpan<char> Word(int i) => text.AsSpan(words[i].Start, words[i].End - words[i].Start);
+
+        bool Again(int first, int second, int length)
+        {
+            if (second + length > words.Count) return false;
+            for (var k = 0; k < length; k++)
+                if (!Word(first + k).Equals(Word(second + k), StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
+        }
+
+        bool HasFigure(int first, int length)
+        {
+            for (var k = 0; k < length; k++)
+                if (Word(first + k).ContainsAnyInRange('0', '9')) return true;
+            return false;
+        }
+
+        // Whether all that is left from a word on is the start of the phrase again, its last word perhaps cut short.
+        bool CutOffAt(int phrase, int left, int length)
+        {
+            var rest = words.Count - left;
+            if (rest >= length) return false;
+            for (var k = 0; k < rest; k++)
+            {
+                var same = k < rest - 1
+                    ? Word(phrase + k).Equals(Word(left + k), StringComparison.OrdinalIgnoreCase)
+                    : Word(phrase + k).StartsWith(Word(left + k), StringComparison.OrdinalIgnoreCase);
+                if (!same) return false;
+            }
+            return true;
+        }
+    }
+
+    // Whether the character at i is part of a word: a letter, a digit, the marks written on a letter, an apostrophe inside it.
+    private static bool InWord(string text, int i) =>
+        char.IsLetterOrDigit(text[i])
+        || char.GetUnicodeCategory(text[i]) is System.Globalization.UnicodeCategory.NonSpacingMark
+            or System.Globalization.UnicodeCategory.SpacingCombiningMark
+        || (text[i] is '\'' or '\u2019' && i > 0 && i + 1 < text.Length && char.IsLetter(text[i - 1]) && char.IsLetter(text[i + 1]));
 
     /// <param name="modelPath">Path to a whisper.cpp ggml model (e.g. ggml-tiny.bin).</param>
     /// <param name="language">

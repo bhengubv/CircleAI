@@ -416,6 +416,9 @@
     IT KEEPS ITS HEIGHT (2026-12-16). A box that scrolls may be squeezed to nothing by its neighbours, and
     a long conversation is a tall one: on the P30 the letter somebody had asked for was there, behind a
     card one line high. The conversation gives way instead - it scrolls as well, and has the room.
+
+    A THIRD OF THE SCREEN AND NOT MORE (2026-12-17): at two fifths, the next answer on a P30 had two lines to be read in,
+    and with the keyboard up it had none.
 */
 .draft-card {
     flex: none;
@@ -424,9 +427,11 @@
     background: var(--surface);
     border: 1px dashed var(--brand-blue);
     border-radius: 14px;
-    max-height: 40vh;
+    max-height: 32vh;
     overflow-y: auto;
 }
+
+:root[data-keyboard] .draft-card { max-height: 22vh; }
 
 .draft-head {
     display: flex;

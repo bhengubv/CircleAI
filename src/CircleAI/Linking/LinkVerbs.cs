@@ -323,6 +323,18 @@ public enum LinkVerb
 
     /// <summary>Stop writing down a recording, by its job id: the job row.</summary>
     RecordingCancel,
+
+    /// <summary>
+    /// "Forget me" (2026-12-16): forget everything held about the person, for good - what they told the assistant, every
+    /// question and answer, the pictures and recordings they sent, the words they taught it to say, and the conversation the
+    /// brain is carrying on. One row for each thing that could not be deleted, as a person would say it; none when all of it is
+    /// gone.
+    /// </summary>
+    /// <remarks>
+    /// THE PERSON'S OWN APP ONLY, AND PAST THE DEVICE LOCK. There is one memory for every app on the phone, so this takes what
+    /// was told through any of them. Appended: an older service answers "unknown verb", and the app says it could not.
+    /// </remarks>
+    Forget,
 }
 
 /// <summary>One structured call across the link. Flat and string-shaped for the Bundle hop.</summary>
@@ -479,6 +491,9 @@ public static class LinkVerbs
         LinkVerb.RecordingStatus => LinkScope.Voice,
         LinkVerb.RecordingCancel => LinkScope.Voice,
 
+        // It empties what Recall reads and Remember writes. First party only besides (FirstPartyOnly).
+        LinkVerb.Forget          => LinkScope.Memory,
+
         _                       => null,
     };
 
@@ -490,7 +505,8 @@ public static class LinkVerbs
     /// a test instrument, not a feature, and a third party has no business occupying
     /// the brain with it.
     /// </remarks>
-    public static bool FirstPartyOnly(LinkVerb verb) => verb is LinkVerb.QualityRun or LinkVerb.HealingSet or LinkVerb.Unlock;
+    public static bool FirstPartyOnly(LinkVerb verb) =>
+        verb is LinkVerb.QualityRun or LinkVerb.HealingSet or LinkVerb.Unlock or LinkVerb.Forget;
 
     /// <summary>
     /// Whether a verb produces an ANSWER or reads the person's own data — the output the
@@ -499,11 +515,12 @@ public static class LinkVerbs
     /// writing down a recording the caller sent, the voices and the honest manifest are
     /// NOT egress: the engine's upkeep must run with nobody there to authenticate, and
     /// what comes back from the caller's own input is not the person's data leaving.
+    /// DELETING THE PERSON'S DATA is held back the same way: nobody but them may do it.
     /// </summary>
     public static bool IsEgress(LinkVerb verb) => verb switch
     {
         LinkVerb.AskSubmit or LinkVerb.AskStatus or LinkVerb.AskList or LinkVerb.AskCancel => true,
-        LinkVerb.Recall => true,
+        LinkVerb.Recall or LinkVerb.Forget => true,
         _ => false,
     };
 }

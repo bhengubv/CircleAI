@@ -79,12 +79,14 @@ public class MainActivity : MauiAppCompatActivity
     /// </remarks>
     protected override void OnPause()
     {
+        _front = false;
         base.OnPause();
         CircleAI.Assistant.AppLifecycle.RaisePaused();
     }
 
     protected override void OnResume()
     {
+        _front = true;
         base.OnResume();
         CircleAI.Assistant.AppLifecycle.RaiseResumed();
         SubscribeToWithheld();
@@ -121,6 +123,7 @@ public class MainActivity : MauiAppCompatActivity
     private static int _unlocked;     // 1 once the person has passed the lock this process
     private static int _letIn;        // the same, and it stays 1 when the service wants them again
     private volatile bool _asking;    // a sheet is up on this Activity right now
+    private volatile bool _front;     // this screen is the one in front
     private long _turnedDownAt = -1;  // when the last sheet was turned down, in SystemClock.ElapsedRealtime
 
     /// <summary>Whether this resume is the lock closing after it was turned down, rather than somebody opening the app.</summary>
@@ -134,15 +137,24 @@ public class MainActivity : MauiAppCompatActivity
         return at >= 0 && SystemClock.ElapsedRealtime() - at < 2000;
     }
 
+    /// <summary>Whether the lock's sheet is up, so that nothing else asks over it.</summary>
+    internal static bool AskingForTheLock { get; private set; }
+
     private void EnsureUnlocked()
     {
         if (System.Threading.Volatile.Read(ref _unlocked) == 1 || _asking) return;
+
+        // ONLY FROM THE FRONT (2026-12-17). Android refuses the sheet to an app that is not on the screen, at once, and in the
+        // same words as for somebody who turns it down. On AngelDust an answer was held while Android's installer was in front:
+        // the lock was "turned down" in a tenth of a second by nobody, the person came back from installing the service 0.4 s
+        // later, and this app took itself away. Asked for from behind, it waits: the latch is open, and the next resume asks.
+        if (!_front) return;
 
         var keyguard = GetSystemService(KeyguardService) as Android.App.KeyguardManager;
         if (keyguard?.IsDeviceSecure != true) return;                        // no lock: the service says what to do
         if (!CircleAI.Client.CircleAiLinkClient.IsInstalled(this)) return;   // nothing to unlock yet
 
-        _asking = true;
+        _asking = AskingForTheLock = true;
         _ = UnlockAsync();
     }
 
@@ -163,7 +175,10 @@ public class MainActivity : MauiAppCompatActivity
 
             if (!outcome.Succeeded)
             {
-                System.Threading.Interlocked.Exchange(ref _turnedDownAt, SystemClock.ElapsedRealtime());
+                // ONLY WHERE CLOSING THE LOCK RESUMES THIS SCREEN, which is Android 10 (see OnResume). From Android 11 a resume
+                // after it is somebody coming back, and what took the lock down - another question over it - was not their no.
+                if (!OperatingSystem.IsAndroidVersionAtLeast(30))
+                    System.Threading.Interlocked.Exchange(ref _turnedDownAt, SystemClock.ElapsedRealtime());
                 Android.Util.Log.Info("CircleAI.Lock",
                     "device-lock challenge not passed: " + (outcome.FailureReason ?? "declined"));
                 return;
@@ -188,7 +203,7 @@ public class MainActivity : MauiAppCompatActivity
         }
         finally
         {
-            _asking = false;
+            _asking = AskingForTheLock = false;
         }
     }
 

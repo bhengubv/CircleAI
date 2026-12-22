@@ -404,7 +404,9 @@ public sealed class ModelFetchService : Service
         // NO BRAIN IS REFUSED ANY MORE (the owner, 2026-11-15: "no models should be blocked"): a crash
         // is counted and paces the next try (CrashVerdict), every start lifts a refusal an earlier build
         // wrote, and a brain whose index failed its check is tried again listing more of its neurons
-        // (BrainInWaiting.StepOf). So nothing the phone decided leaves a brain out of the climb here.
+        // (BrainInWaiting.StepOf). SAVE ONE (2026-12-22, "Yes, remove it"): a brain that never finishes
+        // loading here is refused (CrashVerdict.RecordNeverLoads), and the declined list leaves it out of
+        // the climb - fetched again, it would never load and be removed again.
         var declined = Declined();
         var chat = registry.AllModels
             .Where(e => e.Modality == CircleAI.Core.ModelModality.Chat && !e.Retired

@@ -214,13 +214,18 @@ public sealed class ServiceSetup(LinkedBrain brain) : ISetup
     /// what makes it true.
     /// </para>
     /// </remarks>
-    public Task<bool?> OfferMicrophoneAsync(CancellationToken ct = default)
+    public async Task<bool?> OfferMicrophoneAsync(CancellationToken ct = default)
     {
-        if (ServiceMicrophone.Granted(Android.App.Application.Context)) return Task.FromResult<bool?>(true);
-        if (!OfferedOnce.Take()) return Task.FromResult<bool?>(null);
+        if (ServiceMicrophone.Granted(Android.App.Application.Context)) return true;
 
-        return ServiceMicrophone.RequestAsync(
-            Microsoft.Maui.ApplicationModel.Platform.CurrentActivity, ct, quietly: true);
+        // ONE QUESTION AT A TIME (2026-12-17). On a fresh phone the lock and the microphone are asked for in the same second,
+        // and the second sheet takes the first one down unanswered. The lock came first; this waits for it to be answered,
+        // and for two minutes at most. Waited for before the one offer is taken, so a phone put down meanwhile is asked later.
+        for (var i = 0; i < 240 && MainActivity.AskingForTheLock; i++) await Task.Delay(500, ct).ConfigureAwait(false);
+        if (!OfferedOnce.Take()) return null;
+
+        return await ServiceMicrophone.RequestAsync(
+            Microsoft.Maui.ApplicationModel.Platform.CurrentActivity, ct, quietly: true).ConfigureAwait(false);
     }
 
     /// <inheritdoc />

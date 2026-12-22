@@ -94,7 +94,7 @@ public sealed class ServiceSpeech : ILinkSpeech, IAsyncDisposable
         // be written down as English on a screen that had the language on its own
         // button.
         if (listener.Transcriber is WhisperNetTranscriber primable)
-            primable.Vocabulary = SpokenVocabulary.For(tag ?? "en");
+            primable.Vocabulary = SpokenVocabulary.ForATurn(tag ?? "en");
 
         var result = await listener.Transcriber
             .TranscribeAsync(audio, ct, tag).ConfigureAwait(false);

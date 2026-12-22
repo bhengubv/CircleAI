@@ -37,6 +37,18 @@
 // files are repaired, and a whole model is tried again, each try waiting longer than the
 // last. Nothing here refuses a model any more, and every start lifts a refusal an
 // earlier rule wrote (LiftRefusals).
+//
+// BUT ONE: A BRAIN THAT NEVER FINISHES LOADING HERE (the owner, 2026-12-22, of the P30's
+// 27B: "Yes, remove it", to "it also has to stay off: otherwise the upgrade check
+// downloads it again once there's room, and housekeeping removes it again"). In every
+// log kept from 16 to 21 Dec the 27B stopped inside its load - fourteen tries, eight
+// ended by the watchdog, five by the phone, one by an update - and never once
+// finished, while it held 5.9 GB of a phone at 99%. The reason why is the phone's,
+// and it does not go away: a brain that has never loaded here, beside one that has,
+// and whose last NeverLoadsAfter loads all stopped, is refused here with a reason of
+// its own (RecordNeverLoads). Neither slot loads it, no download offers it again
+// (ModelOffer), housekeeping removes it (CatalogueHousekeeping), and every start keeps
+// that one refusal (LiftRefusals).
 
 using System;
 using CircleAI.Core.Models;
@@ -52,9 +64,72 @@ public static class CrashVerdict
     /// <summary>The reason the earlier rules refused a model with, and the catalogue stored.</summary>
     /// <remarks>
     /// KEPT, BECAUSE A PHONE UPDATING FROM AN EARLIER BUILD MAY STILL HOLD REFUSALS THAT CARRY IT. Nothing writes it
-    /// now; <see cref="LiftRefusals"/> lifts every refusal, this reason's and any other's.
+    /// now; <see cref="LiftRefusals"/> lifts every refusal, this reason's and any other's but <see cref="NeverLoadsReason"/>.
     /// </remarks>
     public const string Reason = "it stopped this phone the last time";
+
+    /// <summary>How many loads in a row must stop, of a brain that has never loaded here, before this phone tries it no more.</summary>
+    /// <remarks>
+    /// FIVE, BECAUSE EACH WAITS LONGER THAN THE LAST (FailurePolicy.HoldOff: 30 s, 2 min, 10 min, 30 min): the fifth stop
+    /// is three quarters of an hour of tries after the first, so a phone that was busy for a moment is not judged by it.
+    /// </remarks>
+    public const int NeverLoadsAfter = 5;
+
+    /// <summary>
+    /// The reason a brain that never finishes loading here is refused with - the one refusal every start keeps
+    /// (<see cref="LiftRefusals"/>).
+    /// </summary>
+    public const string NeverLoadsReason = "it never finished loading on this phone";
+
+    /// <summary>Whether <paramref name="refusedReason"/> is the refusal of a brain that never finishes loading here.</summary>
+    public static bool NeverLoadsHere(string? refusedReason) =>
+        refusedReason?.StartsWith(NeverLoadsReason, StringComparison.Ordinal) == true;
+
+    /// <summary>
+    /// Refuse <paramref name="modelName"/> on this phone when it is a brain that has never loaded here, another brain has,
+    /// and its last <paramref name="stoppedInARow"/> loads - <see cref="NeverLoadsAfter"/> or more - all stopped.
+    /// </summary>
+    /// <param name="catalog">Where the verdict is kept. Null does nothing.</param>
+    /// <param name="modelName">The brain whose load just stopped.</param>
+    /// <param name="stoppedInARow">Its loads that have stopped in a row (the supervisor's hold-off count; a clean load clears it).</param>
+    /// <param name="say">Where to report, in words safe to show a person.</param>
+    /// <returns>True when it was refused now.</returns>
+    /// <remarks>
+    /// THREE GUARDS, EACH A PHONE LEFT WITHOUT A BRAIN IF IT WERE MISSING. A brain that has loaded here once is one this phone
+    /// can run, whatever stopped it since. One that is the only brain to have loaded here, or the only one at all, stays:
+    /// refusing it would leave the phone with nothing to answer with. And only a brain - a chat model, what the slots load.
+    /// NEVER THROWS: this runs on the path that brings the brain up.
+    /// </remarks>
+    public static bool RecordNeverLoads(IModelCatalog? catalog, string? modelName, int stoppedInARow, Action<string>? say = null)
+    {
+        try
+        {
+            if (catalog is null || string.IsNullOrWhiteSpace(modelName) || stoppedInARow < NeverLoadsAfter) return false;
+
+            var brain = catalog.Assessment(modelName!);
+            if (brain is null || brain.Entry.Modality != CircleAI.Core.ModelModality.Chat) return false;
+            if (brain.Proven || brain.Refused) return false;   // it has loaded here; or it was refused, and said, before
+
+            var answers = false;
+            foreach (var other in catalog.AllAssessed())
+            {
+                if (other.Entry.Modality != CircleAI.Core.ModelModality.Chat || other.Refused || !other.Proven) continue;
+                if (string.Equals(other.Entry.Name, modelName, StringComparison.Ordinal)) continue;
+                answers = true;
+                break;
+            }
+            if (!answers) return false;
+
+            catalog.Refuse(modelName!, $"{NeverLoadsReason}: {stoppedInARow} loads in a row stopped, and none ever finished");
+            say?.Invoke($"{modelName} has never finished loading on this phone - {stoppedInARow} loads in a row stopped: it is not loaded or fetched again here, and housekeeping removes it");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            say?.Invoke($"could not record that {modelName} never finishes loading here: {ex.Message}");
+            return false;
+        }
+    }
 
     /// <summary>The breadcrumb to write before loading <paramref name="modelName"/>.</summary>
     public static string Breadcrumb(string modelName)
@@ -173,8 +248,8 @@ public static class CrashVerdict
     }
 
     /// <summary>
-    /// Lift every refusal this device holds, whatever its reason: no model is refused any more, so one an earlier rule
-    /// wrote is tried again like any other.
+    /// Lift every refusal this device holds but one: no model is refused any more, so one an earlier rule wrote is tried
+    /// again like any other - save a brain that never finishes loading here (<see cref="RecordNeverLoads"/>), which stays off.
     /// </summary>
     /// <returns>How many were lifted; -1 when it could not finish, so the caller tries again at the next start.</returns>
     /// <remarks>
@@ -193,6 +268,11 @@ public static class CrashVerdict
             foreach (var a in catalog.AllAssessed())
             {
                 if (!a.Refused) continue;
+
+                // THE ONE THAT STAYS (the owner, 2026-12-22: "Yes, remove it", and it stays off): lifted here, it would be
+                // offered again, fetched when there is room, never load, and be removed again.
+                if (NeverLoadsHere(a.RefusedReason)) continue;
+
                 catalog.Pardon(a.Entry.Name);
                 n++;
             }
@@ -210,9 +290,9 @@ public static class CrashVerdict
     /// <summary>Does this device hold a refusal of <paramref name="modelName"/>?</summary>
     /// <remarks>
     /// Asked on the load path, so it must be cheap and must never throw. An absent
-    /// catalogue answers false. Nothing writes a refusal any more and every start lifts
-    /// the ones an earlier rule wrote (<see cref="LiftRefusals"/>), so after that this is
-    /// false for every model.
+    /// catalogue answers false. Every start lifts the refusals an earlier rule wrote
+    /// (<see cref="LiftRefusals"/>), so after that this is true only of a brain that never
+    /// finishes loading here (<see cref="RecordNeverLoads"/>) - which neither slot loads.
     /// </remarks>
     public static bool IsRefused(IModelCatalog? catalog, string? modelName)
     {
