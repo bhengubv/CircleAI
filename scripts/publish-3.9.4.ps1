@@ -112,7 +112,9 @@ if (-not $ghKey) { throw 'gh auth token returned nothing - needs write:packages'
 
 Write-Host ""
 Write-Host "=== GitHub Packages ==="
-$log = & dotnet nuget push $pkg.FullName --source $GITHUB --api-key $ghKey --skip-duplicate 2>&1
+# --timeout: dotnet nuget push gives up after 300 s. On 2026-12-23 the 110.6 MB package took longer than
+# that on this line and was cancelled twice ("The operation was canceled.").
+$log = & dotnet nuget push $pkg.FullName --source $GITHUB --api-key $ghKey --skip-duplicate --timeout 1800 2>&1
 $joined = $log | Out-String
 $failed = 0
 if ($LASTEXITCODE -ne 0) {
